@@ -92,8 +92,6 @@ wss.on("connection", (ws) => {
 // --- Etat global ---------------------------------------------------------
 let projectDir = process.cwd();
 let watcher = null;
-const running = { claude: null, codex: null }; // child process handles (mode manuel, non utilise par l'UI actuelle)
-const history = []; // journal des taches lancees
 let orchestration = null; // { master, slave, goal, subtasks, currentIndex, status }
 
 // Toute route qui utilise un "agent" venu de la requete (req.body.agent,
@@ -202,52 +200,9 @@ const AGENT_COMMANDS = {
   ],
 };
 
-
-
-function runAgent(agent, prompt, tools) {
-  if (running[agent]) {
-    return { ok: false, error: `${agent} est deja en train de travailler sur une tache.` };
-  }
-  const [cmd, args] = AGENT_COMMANDS[agent](prompt, tools);
-  let child;
-  try {
-    child = spawn(cmd, args, { cwd: projectDir, stdio: ["ignore", "pipe", "pipe"] });
-  } catch (err) {
-    return { ok: false, error: `Impossible de lancer ${cmd}: ${err.message}` };
-  }
-
-  running[agent] = child;
-  currentChild[agent] = child;
-  const entry = { agent, prompt, startedAt: Date.now(), finishedAt: null, status: "running" };
-  history.push(entry);
-  broadcast({ type: "status", agent, status: "running", prompt });
-
-  child.stdout.on("data", (data) => {
-    broadcast({ type: "log", agent, chunk: data.toString() });
-  });
-  child.stderr.on("data", (data) => {
-    broadcast({ type: "log", agent, chunk: data.toString(), stderr: true });
-  });
-  child.on("close", (code) => {
-    running[agent] = null;
-    if (currentChild[agent] === child) currentChild[agent] = null;
-    entry.finishedAt = Date.now();
-    entry.status = code === 0 ? "done" : "error";
-    broadcast({ type: "status", agent, status: entry.status, code });
-  });
-  child.on("error", (err) => {
-    running[agent] = null;
-    if (currentChild[agent] === child) currentChild[agent] = null;
-    entry.status = "error";
-    broadcast({ type: "status", agent, status: "error", code: null, error: err.message });
-  });
-
-  return { ok: true };
-}
-
 // --- Routes API ------------------------------------------------------------
 app.get("/api/config", (_req, res) => {
-  res.json({ projectDir, running: Object.fromEntries(Object.entries(running).map(([k, v]) => [k, !!v])) });
+  res.json({ projectDir });
 });
 
 // Verite terrain pour savoir si Claude/Codex sont vraiment connectes : on
@@ -392,27 +347,6 @@ app.post("/api/config", (req, res) => {
   broadcast({ type: "config", projectDir });
   res.json({ ok: true, projectDir });
 });
-
-app.post("/api/task", (req, res) => {
-  const { agent, prompt, tools } = req.body || {};
-  if (!prompt || !prompt.trim()) return res.status(400).json({ ok: false, error: "Prompt vide." });
-
-  const targets = agent === "both" ? ["claude", "codex"] : [agent];
-  if (!targets.every(isValidAgent)) {
-    return res.status(400).json({ ok: false, error: "Agent inconnu." });
-  }
-  const paused = targets.filter((t) => agentControl[t]?.paused);
-  if (paused.length) {
-    return res.status(409).json({ ok: false, error: `${paused.map((t) => (t === "claude" ? "Claude" : "Codex")).join(" et ")} en pause — remets en route avant de lancer une tache.` });
-  }
-
-  const results = targets.map((t) => ({ agent: t, ...runAgent(t, prompt, tools) }));
-  const failed = results.filter((r) => !r.ok);
-  if (failed.length) return res.status(409).json({ ok: false, results });
-  res.json({ ok: true, results });
-});
-
-app.get("/api/history", (_req, res) => res.json(history.slice(-100)));
 
 // --- Arret / pause manuels d'un agent ---------------------------------------
 app.post("/api/agent/stop", (req, res) => {
@@ -659,7 +593,7 @@ app.post("/api/chat", async (req, res) => {
 
 // --- Orchestration maitre / esclave -----------------------------------------
 // Lance une commande CLI une seule fois, capture toute sa sortie, et resout
-// quand le processus se termine (au lieu de rester "en ecoute" comme runAgent).
+// quand le processus se termine.
 function writePromptFile(content) {
   // Ecrit DANS le dossier de projet (pas dans le dossier temp de l'OS) :
   // Codex tourne avec un sandbox "read-only" restreint a son workdir, et
