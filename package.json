@@ -1,0 +1,22 @@
+{
+  "name": "agent-dashboard",
+  "version": "1.0.0",
+  "description": "Dashboard local pour orchestrer Claude Code et Codex CLI sur un meme dossier de projet",
+  "main": "main.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "start:electron": "electron .",
+    "package:win": "electron-packager . AgentDashboard --platform=win32 --arch=x64 --out=dist --asar=false --overwrite"
+  },
+  "dependencies": {
+    "chokidar": "^3.6.0",
+    "cross-spawn": "^7.0.6",
+    "express": "^4.19.2",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^31.0.0",
+    "electron-packager": "^17.1.2"
+  }
+}

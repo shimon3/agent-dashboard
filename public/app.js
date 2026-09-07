@@ -1,0 +1,636 @@
+// --- Bandeau d'erreur non bloquant (remplace les popups alert()) -----------
+const errorBanner = document.getElementById("errorBanner");
+const errorBannerText = document.getElementById("errorBannerText");
+document.getElementById("errorBannerClose").addEventListener("click", () => {
+  errorBanner.hidden = true;
+});
+
+function showError(message) {
+  errorBannerText.textContent = message;
+  errorBanner.hidden = false;
+}
+
+const consoles = {
+  claude: document.getElementById("console-claude"),
+  codex: document.getElementById("console-codex"),
+};
+const states = {
+  claude: document.getElementById("state-claude"),
+  codex: document.getElementById("state-codex"),
+};
+const lanes = {
+  claude: document.querySelector(".lane-claude"),
+  codex: document.querySelector(".lane-codex"),
+};
+const roleLabels = {
+  claude: document.getElementById("role-claude"),
+  codex: document.getElementById("role-codex"),
+};
+
+let master = "claude";
+
+function applyRoleLabels() {
+  const slave = master === "claude" ? "codex" : "claude";
+  roleLabels[master].textContent = "maitre";
+  roleLabels[slave].textContent = "esclave";
+  roleLabels[master].classList.add("is-master");
+  roleLabels[slave].classList.remove("is-master");
+}
+applyRoleLabels();
+
+document.querySelectorAll(".pill[data-master]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".pill[data-master]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    master = btn.dataset.master;
+    applyRoleLabels();
+  });
+});
+
+function looksLikeError(text) {
+  return /(^|\s)(error|erreur|rejected|failed|fatal|401 unauthorized|exception)/i.test(text);
+}
+
+function appendLog(agent, chunk, isErr) {
+  const el = consoles[agent];
+  if (!el) return;
+  const span = document.createElement("span");
+  if (looksLikeError(chunk)) span.className = "err";
+  span.textContent = chunk;
+  el.appendChild(span);
+  el.scrollTop = el.scrollHeight;
+}
+
+function setState(agent, status) {
+  const el = states[agent];
+  const lane = lanes[agent];
+  if (!el || !lane) return;
+  lane.classList.remove("busy", "error");
+  if (status === "running") {
+    el.textContent = "en cours...";
+    lane.classList.add("busy");
+  } else if (status === "done") {
+    el.textContent = "termine";
+  } else if (status === "error") {
+    el.textContent = "erreur";
+    lane.classList.add("error");
+  } else if (status === "") {
+    el.textContent = "en attente";
+  } else {
+    el.textContent = "au repos";
+  }
+}
+
+const feed = document.getElementById("activityFeed");
+function addActivity(event, file) {
+  if (feed.querySelector(".activity-empty")) feed.innerHTML = "";
+  const row = document.createElement("div");
+  row.className = "activity-item";
+  const time = new Date().toLocaleTimeString();
+  row.innerHTML = `<span>${time}</span><span class="ev">${event}</span><span>${file}</span>`;
+  feed.prepend(row);
+  while (feed.children.length > 40) feed.removeChild(feed.lastChild);
+}
+
+// --- Plan (sous-taches du maitre) ------------------------------------------
+const planSection = document.getElementById("planSection");
+const planList = document.getElementById("planList");
+const reviewSection = document.getElementById("reviewSection");
+const reviewText = document.getElementById("reviewText");
+
+function renderPlan(subtasks) {
+  planList.innerHTML = "";
+  subtasks.forEach((s) => {
+    const li = document.createElement("li");
+    li.dataset.assignee = s.assignee;
+    const tag = document.createElement("span");
+    tag.className = `subtask-tag subtask-tag-${s.assignee}`;
+    tag.textContent = s.assignee === "master" ? "Maitre" : "Esclave";
+    li.appendChild(tag);
+    li.appendChild(document.createTextNode(s.task));
+    planList.appendChild(li);
+  });
+  planSection.hidden = false;
+  reviewSection.hidden = true;
+  handoffFeed.innerHTML = "";
+  handoffSection.hidden = true;
+}
+
+// --- Journal partage entre les deux agents ----------------------------------
+// A chaque sous-tache terminee, le serveur transmet un resume de ce que
+// l'agent vient de faire — c'est ce meme resume qui est aussi glisse dans le
+// prochain prompt de l'AUTRE agent, pour qu'ils "se tiennent au courant"
+// meme sans se parler directement pendant qu'ils travaillent en parallele.
+const handoffSection = document.getElementById("handoffSection");
+const handoffFeed = document.getElementById("handoffFeed");
+
+function addHandoffEntry(entry) {
+  handoffSection.hidden = false;
+  const row = document.createElement("div");
+  row.className = "handoff-item";
+  const tag = document.createElement("span");
+  tag.className = `subtask-tag subtask-tag-${entry.assignee}`;
+  tag.textContent = entry.assignee === "master" ? "Maitre" : "Esclave";
+  row.appendChild(tag);
+  const body = document.createElement("div");
+  body.className = "handoff-body";
+  const taskLine = document.createElement("div");
+  taskLine.className = "handoff-task";
+  taskLine.textContent = entry.task;
+  const summaryLine = document.createElement("div");
+  summaryLine.className = "handoff-summary";
+  summaryLine.textContent = entry.summary;
+  body.appendChild(taskLine);
+  body.appendChild(summaryLine);
+  row.appendChild(body);
+  handoffFeed.appendChild(row);
+  handoffFeed.scrollTop = handoffFeed.scrollHeight;
+}
+
+// Les deux agents executent leurs sous-taches en parallele : on derive
+// l'etat de chaque lane (au repos / en cours / termine / erreur) a partir
+// des sous-taches qui lui sont assignees, plutot que d'un simple "c'est au
+// tour de l'esclave" comme avant.
+function setSubtaskStatus(index, status, assignee) {
+  const li = planList.children[index];
+  if (li) {
+    li.classList.remove("running", "done", "error", "skipped");
+    li.classList.add(status);
+  }
+  if (assignee) updateLaneFromSubtasks(assignee);
+}
+
+function updateLaneFromSubtasks(agent) {
+  const items = Array.from(planList.children).filter((li) => li.dataset.assignee === agent);
+  if (!items.length) return;
+  if (items.some((li) => li.classList.contains("running"))) {
+    setState(agent, "running");
+  } else if (items.some((li) => li.classList.contains("error"))) {
+    setState(agent, "error");
+  } else if (items.every((li) => li.classList.contains("done"))) {
+    setState(agent, "done");
+  }
+}
+
+// --- Copier la sortie d'un agent --------------------------------------------
+// navigator.clipboard.writeText peut echouer avec "Document is not focused"
+// selon le focus exact de la fenetre au moment du clic : on retombe sur
+// l'ancienne methode execCommand ("copy" via un textarea temporaire), plus
+// tolerante, plutot que de laisser le bouton echouer silencieusement.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+document.querySelectorAll(".copy-console-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const agent = btn.dataset.agent;
+    const el = consoles[agent];
+    if (!el) return;
+    const text = el.textContent || "";
+    const original = btn.textContent;
+    if (!text) {
+      btn.textContent = "Rien a copier";
+    } else {
+      btn.textContent = (await copyText(text)) ? "Copie !" : "Echec de la copie";
+    }
+    setTimeout(() => { btn.textContent = original; }, 1500);
+  });
+});
+
+// --- WebSocket -------------------------------------------------------------
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}`);
+  ws.onmessage = (evt) => {
+    const msg = JSON.parse(evt.data);
+    switch (msg.type) {
+      case "log":
+        appendLog(msg.cli, msg.chunk, msg.stderr);
+        break;
+      case "plan":
+        renderPlan(msg.subtasks);
+        break;
+      case "subtask-status":
+        setSubtaskStatus(msg.index, msg.status, msg.assignee);
+        break;
+      case "handoff":
+        addHandoffEntry(msg.entry);
+        break;
+      case "orchestration-status":
+        handleOrchestrationStatus(msg);
+        break;
+      case "review":
+        reviewText.textContent = msg.text || "(pas de reponse du maitre)";
+        reviewSection.hidden = false;
+        break;
+      case "file":
+        addActivity(msg.event, msg.file);
+        break;
+      case "config":
+        document.getElementById("dirStatus").textContent = `Dossier actif : ${msg.projectDir}`;
+        break;
+      case "usage":
+        renderUsage({ claude: msg.claude, codex: msg.codex });
+        break;
+      case "chat":
+        addChatTurn(msg.agent, msg.turn);
+        break;
+      case "chat-status":
+        chatThinking[msg.agent] = msg.status === "thinking";
+        if (msg.agent === chatAgent) chatStatus.textContent = chatThinking[msg.agent] ? "en train d'ecrire..." : "";
+        break;
+      case "auth-log":
+        authLog.hidden = false;
+        authLog.textContent += msg.chunk;
+        authLog.scrollTop = authLog.scrollHeight;
+        break;
+      case "auth-status":
+        setAuthStatus(msg.agent, msg.status, msg.error, msg.email);
+        break;
+      case "debug":
+        addDebugEntry(msg.entry);
+        break;
+      case "agent-control":
+        if (typeof msg.paused === "boolean") setPauseState(msg.agent, msg.paused);
+        break;
+    }
+  };
+  ws.onclose = () => setTimeout(connect, 1500);
+}
+connect();
+
+// --- Connexion aux comptes ---------------------------------------------------
+const authLog = document.getElementById("authLog");
+
+function setAuthStatus(agent, status, error, email) {
+  const el = document.getElementById(`authStatus-${agent}`);
+  const btn = document.getElementById(`authBtn-${agent}`);
+  if (!el) return;
+  el.classList.remove("connecting", "connected", "error");
+  if (status === "connecting") {
+    el.textContent = "connexion en cours (regarde ton navigateur)...";
+    el.classList.add("connecting");
+  } else if (status === "connected") {
+    el.textContent = email ? `connecte — ${email}` : "connecte";
+    el.classList.add("connected");
+    if (btn) btn.disabled = false;
+    stopCredentialsPoll(agent);
+  } else if (status === "error") {
+    el.textContent = error || "echec de connexion";
+    el.classList.add("error");
+    if (btn) btn.disabled = false;
+    stopCredentialsPoll(agent);
+  } else {
+    el.textContent = "non verifie";
+  }
+}
+
+["claude", "codex"].forEach((agent) => {
+  const btn = document.getElementById(`authBtn-${agent}`);
+  btn.addEventListener("click", async () => {
+    authLog.hidden = false;
+    authLog.textContent = "";
+    setAuthStatus(agent, "connecting");
+    btn.disabled = true;
+    startCredentialsPoll(agent);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setAuthStatus(agent, "error", data.error);
+        btn.disabled = false;
+      }
+    } catch {
+      setAuthStatus(agent, "error", "Erreur de connexion au serveur.");
+      btn.disabled = false;
+    }
+  });
+});
+
+// --- Verite terrain : le fichier d'identifiants, pas le texte affiche -------
+// Ce que le processus de connexion affiche (ou pas) n'est pas toujours
+// fiable selon la machine/le reseau. On verifie plutot directement si le
+// fichier d'identifiants existe sur le disque — c'est ce que claude/codex
+// utilisent reellement, donc c'est la seule source qui ne ment jamais.
+const credentialsPollTimers = { claude: null, codex: null };
+
+function startCredentialsPoll(agent) {
+  stopCredentialsPoll(agent);
+  credentialsPollTimers[agent] = setInterval(async () => {
+    try {
+      const res = await fetch("/api/auth/status");
+      const data = await res.json();
+      if (data[agent]) {
+        stopCredentialsPoll(agent);
+        setAuthStatus(agent, "connected");
+      }
+    } catch {}
+  }, 2000);
+}
+
+function stopCredentialsPoll(agent) {
+  if (credentialsPollTimers[agent]) {
+    clearInterval(credentialsPollTimers[agent]);
+    credentialsPollTimers[agent] = null;
+  }
+}
+
+// Verification au chargement de la page : si tu t'es deja connecte
+// autrement (ex: `claude` dans un terminal), le statut l'affiche tout de
+// suite sans qu'il faille cliquer sur "Se connecter".
+fetch("/api/auth/status")
+  .then((r) => r.json())
+  .then((data) => {
+    if (data.claude) setAuthStatus("claude", "connected", null, data.claudeEmail);
+    if (data.codex) setAuthStatus("codex", "connected", null, data.codexEmail);
+  })
+  .catch(() => {});
+
+// --- Pause / arret manuel d'un agent -----------------------------------------
+// La pause n'interrompt pas un appel deja en cours (impossible a suspendre
+// proprement pour un CLI quelconque sur Windows) : elle empeche seulement le
+// PROCHAIN appel de demarrer, jusqu'a ce qu'elle soit levee. L'arret, lui,
+// tue reellement le processus en cours s'il y en a un.
+function setPauseState(agent, paused) {
+  const btn = document.getElementById(`pauseBtn-${agent}`);
+  if (!btn) return;
+  btn.dataset.paused = paused ? "true" : "false";
+  btn.textContent = paused ? "Reprendre" : "Pause";
+  btn.classList.toggle("is-paused", paused);
+}
+
+document.querySelectorAll(".pause-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const agent = btn.dataset.agent;
+    const wantPause = btn.dataset.paused !== "true";
+    try {
+      const res = await fetch("/api/agent/pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent, paused: wantPause }),
+      });
+      const data = await res.json();
+      if (data.ok) setPauseState(agent, data.paused);
+      else showError(data.error || "Echec.");
+    } catch {
+      showError("Erreur de connexion au serveur.");
+    }
+  });
+});
+
+document.querySelectorAll(".stop-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const agent = btn.dataset.agent;
+    try {
+      const res = await fetch("/api/agent/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent }),
+      });
+      const data = await res.json();
+      if (!data.ok) showError(data.error || "Rien a arreter.");
+    } catch {
+      showError("Erreur de connexion au serveur.");
+    }
+  });
+});
+
+// --- Panneau de debogage -----------------------------------------------------
+const debugFeed = document.getElementById("debugFeed");
+const debugEmpty = document.getElementById("debugEmpty");
+
+function addDebugEntry(entry) {
+  if (debugEmpty) debugEmpty.remove();
+  const row = document.createElement("div");
+  row.className = `debug-item debug-${entry.level}`;
+  const time = document.createElement("span");
+  time.className = "debug-time";
+  time.textContent = new Date(entry.time).toLocaleTimeString();
+  const msg = document.createElement("span");
+  msg.className = "debug-msg";
+  msg.textContent = entry.message;
+  row.appendChild(time);
+  row.appendChild(msg);
+  debugFeed.appendChild(row);
+  while (debugFeed.children.length > 200) debugFeed.removeChild(debugFeed.firstChild);
+}
+
+// --- Discussion en direct avec Claude ou Codex -------------------------------
+const chatMessagesEl = document.getElementById("chatMessages");
+const chatEmpty = document.getElementById("chatEmpty");
+const chatStatus = document.getElementById("chatStatus");
+const chatInput = document.getElementById("chatInput");
+const chatSend = document.getElementById("chatSend");
+const chatPanel = document.querySelector(".chat-panel");
+
+let chatAgent = "claude";
+const chatThreads = { claude: [], codex: [] };
+const chatThinking = { claude: false, codex: false };
+
+document.querySelectorAll(".pill[data-chat-agent]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".pill[data-chat-agent]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    chatAgent = btn.dataset.chatAgent;
+    renderChatThread();
+  });
+});
+
+function renderChatThread() {
+  chatPanel.classList.remove("chat-claude", "chat-codex");
+  chatPanel.classList.add(`chat-${chatAgent}`);
+
+  const turns = chatThreads[chatAgent];
+  chatMessagesEl.innerHTML = "";
+  if (!turns.length) {
+    chatMessagesEl.appendChild(chatEmpty);
+  } else {
+    turns.forEach((t) => chatMessagesEl.appendChild(buildBubble(t)));
+  }
+  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  chatStatus.textContent = chatThinking[chatAgent] ? "en train d'ecrire..." : "";
+}
+
+function buildBubble(turn) {
+  const div = document.createElement("div");
+  div.className = `msg ${turn.role === "user" ? "msg-user" : "msg-agent"}`;
+  div.textContent = turn.text;
+  return div;
+}
+
+function addChatTurn(agent, turn) {
+  chatThreads[agent].push(turn);
+  if (agent === chatAgent) renderChatThread();
+}
+
+function sendChatMessage() {
+  const text = chatInput.value.trim();
+  if (!text) return;
+  chatInput.value = "";
+  chatSend.disabled = true;
+
+  fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agent: chatAgent, message: text }),
+  })
+    .then((r) => r.json())
+    .then((data) => {
+      if (!data.ok) showError(data.error || "Echec de l'envoi.");
+    })
+    .catch(() => showError("Erreur de connexion au serveur."))
+    .finally(() => { chatSend.disabled = false; });
+}
+
+chatSend.addEventListener("click", sendChatMessage);
+chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendChatMessage();
+  }
+});
+
+renderChatThread();
+
+// Recharge l'historique existant (utile apres un rechargement de la page)
+["claude", "codex"].forEach((agent) => {
+  fetch(`/api/chat/${agent}`)
+    .then((r) => r.json())
+    .then((data) => {
+      if (data.ok && data.history.length) {
+        chatThreads[agent] = data.history;
+        if (agent === chatAgent) renderChatThread();
+      }
+    })
+    .catch(() => {});
+});
+
+// --- Consommation de tokens en direct ---------------------------------------
+function fmt(n) {
+  return (n || 0).toLocaleString("fr-FR");
+}
+
+function renderUsage(usage) {
+  if (!usage) return;
+  const c = usage.claude || {};
+  const x = usage.codex || {};
+  document.getElementById("usage-claude-input").textContent = fmt(c.input);
+  document.getElementById("usage-claude-output").textContent = fmt(c.output);
+  document.getElementById("usage-claude-cacheRead").textContent = fmt(c.cacheRead);
+  document.getElementById("usage-claude-cacheWrite").textContent = fmt(c.cacheWrite);
+  document.getElementById("usage-claude-total").textContent = fmt(
+    (c.input || 0) + (c.output || 0) + (c.cacheRead || 0) + (c.cacheWrite || 0)
+  );
+
+  document.getElementById("usage-codex-input").textContent = fmt(x.input);
+  document.getElementById("usage-codex-output").textContent = fmt(x.output);
+  document.getElementById("usage-codex-cached").textContent = fmt(x.cached);
+  document.getElementById("usage-codex-reasoning").textContent = fmt(x.reasoning);
+  document.getElementById("usage-codex-total").textContent = fmt(
+    (x.input || 0) + (x.output || 0) + (x.cached || 0) + (x.reasoning || 0)
+  );
+}
+
+document.getElementById("usageReset").addEventListener("click", async () => {
+  await fetch("/api/usage/reset", { method: "POST" });
+});
+
+fetch("/api/usage").then((r) => r.json()).then((data) => renderUsage({ claude: data.claude, codex: data.codex }));
+
+function handleOrchestrationStatus(msg) {
+  const btn = document.getElementById("sendTask");
+
+  if (msg.status === "planning") {
+    setState("claude", "");
+    setState("codex", "");
+    setState(msg.master, "running");
+    btn.disabled = true;
+  } else if (msg.status === "executing") {
+    // Les etats des deux lanes sont ensuite pilotes en direct par les
+    // evenements subtask-status au fur et a mesure que chaque agent avance
+    // sur ses propres sous-taches (les deux peuvent tourner en meme temps).
+  } else if (msg.status === "reviewing") {
+    setState(msg.master, "running");
+  } else if (msg.status === "done") {
+    setState("claude", "done");
+    setState("codex", "done");
+    btn.disabled = false;
+  } else if (msg.status === "error") {
+    setState("claude", "error");
+    setState("codex", "error");
+    btn.disabled = false;
+    showError(msg.error || "L'orchestration a echoue.");
+  }
+}
+
+// --- Composer ----------------------------------------------------------------
+document.getElementById("sendTask").addEventListener("click", async () => {
+  const goal = document.getElementById("promptInput").value.trim();
+  if (!goal) return;
+  const btn = document.getElementById("sendTask");
+  btn.disabled = true;
+  planSection.hidden = true;
+  reviewSection.hidden = true;
+  consoles.claude.textContent = "";
+  consoles.codex.textContent = "";
+
+  try {
+    const res = await fetch("/api/orchestrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal, master }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.error || "Echec du lancement.");
+      btn.disabled = false;
+    }
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+    btn.disabled = false;
+  }
+});
+
+// --- Config du dossier -------------------------------------------------------
+async function loadConfig() {
+  const res = await fetch("/api/config");
+  const data = await res.json();
+  document.getElementById("dirInput").value = data.projectDir;
+  document.getElementById("dirStatus").textContent = `Dossier actif : ${data.projectDir}`;
+}
+loadConfig();
+
+document.getElementById("dirSave").addEventListener("click", async () => {
+  const dir = document.getElementById("dirInput").value.trim();
+  if (!dir) return;
+  const res = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dir }),
+  });
+  const data = await res.json();
+  document.getElementById("dirStatus").textContent = data.ok
+    ? `Dossier actif : ${data.projectDir}`
+    : `Erreur : ${data.error}`;
+});

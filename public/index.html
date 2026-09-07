@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Poste de commande — Claude &amp; Codex</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <h1>Poste de commande</h1>
+  </div>
+
+  <div class="dir-config">
+    <label for="dirInput">Dossier de projet</label>
+    <div class="dir-row">
+      <input id="dirInput" type="text" placeholder="/chemin/vers/mon-projet" />
+      <button id="dirSave" class="btn-ghost">Utiliser</button>
+    </div>
+    <p id="dirStatus" class="dir-status"></p>
+  </div>
+</header>
+
+<div class="error-banner" id="errorBanner" hidden>
+  <span id="errorBannerText"></span>
+  <button type="button" id="errorBannerClose" aria-label="Fermer">&times;</button>
+</div>
+
+<div class="accounts-bar">
+  <div class="account-row">
+    <span class="account-name">Claude</span>
+    <span class="account-status" id="authStatus-claude">non verifie</span>
+    <button type="button" class="btn-ghost btn-small" id="authBtn-claude">Se connecter</button>
+    <button type="button" class="btn-ghost btn-small pause-btn" id="pauseBtn-claude" data-agent="claude" data-paused="false">Pause</button>
+    <button type="button" class="btn-ghost btn-small stop-btn" id="stopBtn-claude" data-agent="claude">Stop</button>
+  </div>
+  <div class="account-row">
+    <span class="account-name">Codex</span>
+    <span class="account-status" id="authStatus-codex">non verifie</span>
+    <button type="button" class="btn-ghost btn-small" id="authBtn-codex">Se connecter</button>
+    <button type="button" class="btn-ghost btn-small pause-btn" id="pauseBtn-codex" data-agent="codex" data-paused="false">Pause</button>
+    <button type="button" class="btn-ghost btn-small stop-btn" id="stopBtn-codex" data-agent="codex">Stop</button>
+  </div>
+  <pre class="auth-log" id="authLog" hidden></pre>
+  <p class="account-hint">"Connecte" ici veut dire que ce dashboard peut lancer Claude/Codex pour toi — ca n'affiche rien de special sur claude.ai ou chatgpt.com, c'est normal.</p>
+</div>
+
+<main class="layout">
+  <div class="workspace">
+
+  <section class="chat-panel">
+    <div class="chat-head">
+      <div class="target-pills" role="radiogroup" aria-label="Agent avec qui discuter">
+        <button type="button" class="pill pill-claude active" data-chat-agent="claude">Claude</button>
+        <button type="button" class="pill pill-codex" data-chat-agent="codex">Codex</button>
+      </div>
+      <span class="chat-status" id="chatStatus"></span>
+    </div>
+    <div class="chat-messages" id="chatMessages">
+      <p class="chat-empty" id="chatEmpty">Ecris un message ci-dessous pour commencer a discuter.</p>
+    </div>
+    <div class="chat-input-row">
+      <textarea id="chatInput" rows="2" placeholder="Ecris ton message... (Entree pour envoyer, Maj+Entree pour un saut de ligne)"></textarea>
+      <button id="chatSend" class="btn-primary">Envoyer</button>
+    </div>
+  </section>
+
+  <section class="composer">
+    <h3 class="composer-title">Orchestration automatique</h3>
+    <label class="composer-label" for="promptInput">Objectif global a atteindre</label>
+    <textarea id="promptInput" rows="3" placeholder="ex: construis le site vitrine complet avec la page d'accueil, un formulaire de contact et la base de donnees des demandes"></textarea>
+    <div class="composer-controls">
+      <div class="role-picker">
+        <span class="role-picker-label">Qui est le maitre ?</span>
+        <div class="target-pills" role="radiogroup" aria-label="Choix du maitre">
+          <button type="button" class="pill pill-claude active" data-master="claude">Claude maitre</button>
+          <button type="button" class="pill pill-codex" data-master="codex">Codex maitre</button>
+        </div>
+      </div>
+      <button id="sendTask" class="btn-primary">Lancer l'orchestration</button>
+    </div>
+  </section>
+
+  <section class="plan" id="planSection" hidden>
+    <h3>Plan du maitre</h3>
+    <ol class="plan-list" id="planList"></ol>
+  </section>
+
+  <section class="handoff" id="handoffSection" hidden>
+    <h3>Journal des agents (ce que chacun a fait, en direct)</h3>
+    <div class="handoff-feed" id="handoffFeed"></div>
+  </section>
+
+  <section class="lanes">
+    <article class="lane lane-claude" data-agent="claude">
+      <div class="lane-head">
+        <span class="dot"></span>
+        <h2>Claude Code</h2>
+        <span class="lane-role" id="role-claude">maitre</span>
+        <span class="lane-state" id="state-claude">au repos</span>
+        <button type="button" class="btn-ghost btn-small copy-console-btn" data-agent="claude">Copier</button>
+      </div>
+      <pre class="console" id="console-claude"></pre>
+    </article>
+
+    <article class="lane lane-codex" data-agent="codex">
+      <div class="lane-head">
+        <span class="dot"></span>
+        <h2>Codex CLI</h2>
+        <span class="lane-role" id="role-codex">esclave</span>
+        <span class="lane-state" id="state-codex">au repos</span>
+        <button type="button" class="btn-ghost btn-small copy-console-btn" data-agent="codex">Copier</button>
+      </div>
+      <pre class="console" id="console-codex"></pre>
+    </article>
+  </section>
+
+  <section class="review" id="reviewSection" hidden>
+    <h3>Compte-rendu du maitre</h3>
+    <p class="review-text" id="reviewText"></p>
+  </section>
+
+  <section class="activity">
+    <h3>Fichiers touches dans le dossier</h3>
+    <div class="activity-feed" id="activityFeed">
+      <p class="activity-empty">Aucune activite pour l'instant.</p>
+    </div>
+  </section>
+
+  <section class="debugpanel">
+    <h3>Debogage (pourquoi une erreur est arrivee, arrets/pauses...)</h3>
+    <div class="debug-feed" id="debugFeed">
+      <p class="debug-empty" id="debugEmpty">Rien a signaler pour l'instant.</p>
+    </div>
+  </section>
+
+  </div>
+
+  <aside class="usage-panel">
+    <div class="usage-head">
+      <h3>Consommation de tokens</h3>
+      <button id="usageReset" class="btn-ghost btn-small">Reinitialiser</button>
+    </div>
+    <p class="usage-hint">Total cumule (persiste entre les redemarrages), lu en direct dans les journaux locaux des deux CLI.</p>
+
+    <div class="usage-card usage-claude">
+      <div class="usage-card-head">
+        <span class="dot"></span>
+        <span>Claude Code</span>
+      </div>
+      <div class="usage-total" id="usage-claude-total">0</div>
+      <div class="usage-breakdown">
+        <span>entree <b id="usage-claude-input">0</b></span>
+        <span>sortie <b id="usage-claude-output">0</b></span>
+        <span>cache lu <b id="usage-claude-cacheRead">0</b></span>
+        <span>cache ecrit <b id="usage-claude-cacheWrite">0</b></span>
+      </div>
+    </div>
+
+    <div class="usage-card usage-codex">
+      <div class="usage-card-head">
+        <span class="dot"></span>
+        <span>Codex CLI</span>
+      </div>
+      <div class="usage-total" id="usage-codex-total">0</div>
+      <div class="usage-breakdown">
+        <span>entree <b id="usage-codex-input">0</b></span>
+        <span>sortie <b id="usage-codex-output">0</b></span>
+        <span>cache <b id="usage-codex-cached">0</b></span>
+        <span>raisonnement <b id="usage-codex-reasoning">0</b></span>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

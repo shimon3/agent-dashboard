@@ -1,0 +1,1112 @@
+// Agent Dashboard — orchestrateur local pour Claude Code + Codex CLI
+// Les deux CLI restent authentifiees avec TON compte (claude.ai / ChatGPT),
+// ce serveur ne stocke et n'utilise aucune cle API. Il se contente de lancer
+// les commandes `claude` et `codex` en sous-processus, dans le dossier de
+// projet que tu choisis, et de faire remonter leur sortie dans le navigateur.
+
+const express = require("express");
+const http = require("http");
+const { WebSocketServer } = require("ws");
+const spawn = require("cross-spawn");
+// On utilise cross-spawn plutot que child_process.spawn directement : sur
+// Windows, executer claude/codex (des scripts .cmd) demande de passer par
+// cmd.exe, dont les regles de decoupage des arguments (guillemets, espaces,
+// sauts de ligne) sont notoirement peu fiables a reproduire correctement a
+// la main. cross-spawn est la librairie de reference qui gere exactement ce
+// probleme, sans avoir besoin de shell:true ni de guillemets manuels.
+const path = require("path");
+const fs = require("fs");
+const chokidar = require("chokidar");
+const os = require("os");
+const usageTracker = require("./usage-tracker");
+
+// Persiste le token Claude recupere via la connexion in-app, pour qu'il
+// survive a un redemarrage de l'application (sinon il faudrait se reconnecter
+// a chaque lancement).
+const CLAUDE_TOKEN_FILE = path.join(os.homedir(), ".agent-dashboard", "claude-token.txt");
+try {
+  const savedToken = fs.readFileSync(CLAUDE_TOKEN_FILE, "utf8").trim();
+  if (savedToken) process.env.CLAUDE_CODE_OAUTH_TOKEN = savedToken;
+} catch {}
+
+// Sait si une session claude/codex existe deja pour le dossier de projet
+// courant, afin d'enchainer avec --continue / resume --last plutot que de
+// repartir de zero a chaque message. C'est le coeur de l'economie de tokens :
+// sans ca, chaque message de discussion devait reexpliquer tout l'historique
+// en texte, ce qui casse la mise en cache des tokens et fait grimper le cout
+// de facon cumulative au fil de la conversation.
+const SESSION_STATE_FILE = path.join(os.homedir(), ".agent-dashboard", "session-state.json");
+const agentSessionStarted = { claude: false, codex: false };
+try {
+  const saved = JSON.parse(fs.readFileSync(SESSION_STATE_FILE, "utf8"));
+  if (typeof saved.claude === "boolean") agentSessionStarted.claude = saved.claude;
+  if (typeof saved.codex === "boolean") agentSessionStarted.codex = saved.codex;
+} catch {}
+
+function persistSessionState() {
+  try {
+    fs.mkdirSync(path.dirname(SESSION_STATE_FILE), { recursive: true });
+    fs.writeFileSync(SESSION_STATE_FILE, JSON.stringify(agentSessionStarted));
+  } catch {}
+}
+
+function resetSessions() {
+  agentSessionStarted.claude = false;
+  agentSessionStarted.codex = false;
+  persistSessionState();
+}
+
+const PORT = process.env.PORT || 4173;
+const app = express();
+app.use(express.json());
+
+// Protection CSRF : n'importe quelle page web ouverte dans N'IMPORTE QUEL
+// onglet du navigateur (pas seulement la fenetre de l'app) peut techniquement
+// envoyer une requete vers http://localhost:PORT — c'est un simple port TCP
+// local, pas isole du reste du navigateur. Sans ce controle, une page
+// malveillante visitee pendant que le dashboard tourne pourrait declencher
+// /api/orchestrate ou /api/chat avec un prompt Bash arbitraire a l'insu de
+// l'utilisateur (les agents ont acces au shell). Le header Origin est
+// toujours present sur les requetes cross-site en POST/PUT/DELETE — on le
+// verifie et on rejette tout ce qui ne vient pas de cette meme app.
+const ALLOWED_ORIGINS = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`]);
+app.use("/api", (req, res, next) => {
+  const origin = req.get("origin");
+  if (origin && !ALLOWED_ORIGINS.has(origin)) {
+    return res.status(403).json({ ok: false, error: "Origine non autorisee." });
+  }
+  next();
+});
+
+app.use(express.static(path.join(__dirname, "public")));
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server });
+
+wss.on("connection", (ws) => {
+  ws.send(JSON.stringify({ type: "config", projectDir }));
+  ws.send(JSON.stringify({ type: "usage", ...usageTracker.state }));
+  for (const entry of debugLog) ws.send(JSON.stringify({ type: "debug", entry }));
+});
+
+// --- Etat global ---------------------------------------------------------
+let projectDir = process.cwd();
+let watcher = null;
+const running = { claude: null, codex: null }; // child process handles (mode manuel, non utilise par l'UI actuelle)
+const history = []; // journal des taches lancees
+let orchestration = null; // { master, slave, goal, subtasks, currentIndex, status }
+
+// Toute route qui utilise un "agent" venu de la requete (req.body.agent,
+// req.params.agent) comme cle d'objet (agentControl[agent], chatHistory[agent]...)
+// DOIT valider avec cette liste explicite avant, jamais avec un simple
+// `if (!obj[agent])` : sur un objet litteral classique, `obj["__proto__"]`
+// renvoie Object.prototype (une valeur "vraie", qui passe ce genre de test),
+// ce qui permettrait a une requete avec agent:"__proto__" de lire/ecrire sur
+// le prototype global partage par tous les objets du process (pollution de
+// prototype), ou de faire planter le process en appelant une methode
+// inexistante dessus (ex: .push()) dans un handler async non protege.
+function isValidAgent(agent) {
+  return agent === "claude" || agent === "codex";
+}
+
+// Journal de debogage : trace lisible des evenements significatifs (erreurs,
+// changements de statut, arrets manuels...) independante des consoles brutes
+// claude/codex, pour repondre a "pourquoi ca a echoue ?" sans avoir a
+// recroiser plusieurs sources. Borne en memoire et renvoyee aux nouvelles
+// connexions WS pour survivre a un rechargement de page.
+const debugLog = [];
+const MAX_DEBUG_LOG = 300;
+
+function logDebug(level, message) {
+  const entry = { time: Date.now(), level, message };
+  debugLog.push(entry);
+  if (debugLog.length > MAX_DEBUG_LOG) debugLog.shift();
+  broadcast({ type: "debug", entry });
+}
+
+// Etat pause/arret manuel par agent. La pause ne peut pas interrompre un
+// appel CLI deja en cours (Windows ne permet pas de suspendre un processus
+// quelconque comme un vrai SIGSTOP) : elle empeche seulement le PROCHAIN
+// appel de demarrer (prochaine sous-tache d'orchestration, prochain message
+// de chat...), jusqu'a ce qu'elle soit levee. L'arret, lui, tue reellement
+// le processus en cours s'il y en a un.
+const agentControl = { claude: { paused: false }, codex: { paused: false } };
+const currentChild = { claude: null, codex: null }; // process actuellement en cours pour cet agent (chat, tache ou sous-tache), pour pouvoir l'arreter
+const stopRequested = { claude: false, codex: false };
+
+function broadcast(msg) {
+  const payload = JSON.stringify(msg);
+  wss.clients.forEach((client) => {
+    if (client.readyState === 1) client.send(payload);
+  });
+}
+
+// Attend que l'agent soit depause avant de continuer (verifie toutes les
+// 500ms). Renvoie immediatement si l'agent n'est pas en pause.
+function waitWhilePaused(agent) {
+  return new Promise((resolve) => {
+    if (!agentControl[agent]?.paused) return resolve();
+    const check = () => {
+      if (!agentControl[agent]?.paused) resolve();
+      else setTimeout(check, 500);
+    };
+    check();
+  });
+}
+
+function startWatcher(dir) {
+  if (watcher) watcher.close();
+  watcher = chokidar.watch(dir, {
+    ignored: /(^|[/\\])(\.git|node_modules|\.agent-dashboard-tmp)/,
+    ignoreInitial: true,
+    depth: 6,
+  });
+  watcher.on("all", (event, filePath) => {
+    broadcast({
+      type: "file",
+      event,
+      file: path.relative(dir, filePath),
+      time: Date.now(),
+    });
+  });
+}
+startWatcher(projectDir);
+
+// --- Commandes des agents -------------------------------------------------
+// Adapte ici si tes CLI utilisent d'autres flags/versions.
+// Quand continueSession est vrai, on enchaine sur la derniere session connue
+// de ce dossier plutot que d'en ouvrir une nouvelle : c'est le CLI lui-meme
+// qui recharge l'historique (avec mise en cache efficace des tokens), au
+// lieu qu'on le lui repasse nous-memes en texte a chaque fois.
+const AGENT_COMMANDS = {
+  claude: (prompt, tools, continueSession) => [
+    "claude",
+    continueSession
+      ? ["--continue", "-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"]
+      : ["-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"],
+  ],
+  // -c sandbox_mode="workspace-write" : sans ce reglage, `codex exec` tourne
+  // en lecture seule par defaut et rejette silencieusement (code de sortie 0
+  // quand meme) toute tentative d'ecriture de fichier — l'agent expliquait
+  // juste dans sa reponse texte qu'il ne pouvait rien creer. Ce mode limite
+  // l'ecriture au dossier de travail (le dossier de projet, passe via cwd
+  // au spawn plus bas), sans donner d'acces disque complet. On passe par
+  // -c (accepte aussi bien par `exec` que par `exec resume`) plutot que par
+  // le raccourci -s/--sandbox, qui n'existe que sur `exec` et fait echouer
+  // `exec resume` ("unexpected argument").
+  codex: (prompt, _tools, continueSession) => [
+    "codex",
+    continueSession
+      ? ["exec", "resume", "--last", "-c", "sandbox_mode=\"workspace-write\"", "--skip-git-repo-check", prompt]
+      : ["exec", "-c", "sandbox_mode=\"workspace-write\"", "--skip-git-repo-check", prompt],
+  ],
+};
+
+
+
+function runAgent(agent, prompt, tools) {
+  if (running[agent]) {
+    return { ok: false, error: `${agent} est deja en train de travailler sur une tache.` };
+  }
+  const [cmd, args] = AGENT_COMMANDS[agent](prompt, tools);
+  let child;
+  try {
+    child = spawn(cmd, args, { cwd: projectDir, stdio: ["ignore", "pipe", "pipe"] });
+  } catch (err) {
+    return { ok: false, error: `Impossible de lancer ${cmd}: ${err.message}` };
+  }
+
+  running[agent] = child;
+  currentChild[agent] = child;
+  const entry = { agent, prompt, startedAt: Date.now(), finishedAt: null, status: "running" };
+  history.push(entry);
+  broadcast({ type: "status", agent, status: "running", prompt });
+
+  child.stdout.on("data", (data) => {
+    broadcast({ type: "log", agent, chunk: data.toString() });
+  });
+  child.stderr.on("data", (data) => {
+    broadcast({ type: "log", agent, chunk: data.toString(), stderr: true });
+  });
+  child.on("close", (code) => {
+    running[agent] = null;
+    if (currentChild[agent] === child) currentChild[agent] = null;
+    entry.finishedAt = Date.now();
+    entry.status = code === 0 ? "done" : "error";
+    broadcast({ type: "status", agent, status: entry.status, code });
+  });
+  child.on("error", (err) => {
+    running[agent] = null;
+    if (currentChild[agent] === child) currentChild[agent] = null;
+    entry.status = "error";
+    broadcast({ type: "status", agent, status: "error", code: null, error: err.message });
+  });
+
+  return { ok: true };
+}
+
+// --- Routes API ------------------------------------------------------------
+app.get("/api/config", (_req, res) => {
+  res.json({ projectDir, running: Object.fromEntries(Object.entries(running).map(([k, v]) => [k, !!v])) });
+});
+
+// Verite terrain pour savoir si Claude/Codex sont vraiment connectes : on
+// interroge directement la commande de statut de chaque CLI (`claude auth
+// status`, `codex login status`) plutot que de deviner a partir de la simple
+// presence d'un fichier sur le disque. Un fichier de jeton peut exister mais
+// etre perime/invalide ; ces commandes, elles, refletent l'etat reellement
+// utilise par `claude -p` / `codex exec`, sans consommer le moindre token
+// (aucun appel au modele, juste une verification locale/de session).
+const CLAUDE_CREDENTIALS_FILE = path.join(os.homedir(), ".claude", ".credentials.json");
+const CODEX_AUTH_CANDIDATES = [
+  path.join(os.homedir(), ".codex", "auth.json"),
+  path.join(os.homedir(), ".codex", "credentials.json"),
+];
+
+// Filet de securite seulement : si `claude auth status` echouait pour une
+// raison quelconque (CLI introuvable dans le PATH de ce process, version
+// trop ancienne sans cette sous-commande...), on retombe sur l'ancienne
+// verification par fichier plutot que d'afficher "non connecte" a tort.
+function hasClaudeTokenFallback() {
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) return true;
+  try {
+    return fs.readFileSync(CLAUDE_CREDENTIALS_FILE, "utf8").trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function hasCodexTokenFallback() {
+  for (const f of CODEX_AUTH_CANDIDATES) {
+    try {
+      if (fs.readFileSync(f, "utf8").trim().length > 0) return true;
+    } catch {}
+  }
+  return false;
+}
+
+// `codex login status` ne renvoie qu'un texte ("Logged in using ChatGPT"),
+// sans email, contrairement a `claude auth status --json` — d'ou l'email
+// affiche pour Claude mais pas pour Codex dans l'UI. On recupere l'email de
+// la meme facon que Claude en lisant le claim "email" du JWT id_token deja
+// present dans le fichier d'identifiants local (aucun appel reseau, aucun
+// jeton supplementaire, juste decoder ce qui est deja sur le disque).
+function getCodexEmail() {
+  for (const f of CODEX_AUTH_CANDIDATES) {
+    try {
+      const idToken = JSON.parse(fs.readFileSync(f, "utf8"))?.tokens?.id_token;
+      const payloadB64 = idToken?.split(".")[1];
+      if (!payloadB64) continue;
+      const email = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"))?.email;
+      if (email) return email;
+    } catch {}
+  }
+  return null;
+}
+
+// Lance une commande courte (verification de statut, pas une tache) et
+// capture sa sortie. Distinct de runOnce : pas de fichier prompt, pas de
+// gestion de session, timeout court — pour des commandes qui repondent en
+// une fraction de seconde a partir de l'etat local du CLI.
+function runQuick(cmd, args, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      resolve({ code: -1, output: "", error: err.message });
+      return;
+    }
+    let output = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolve({ code: -1, output, error: "timeout" });
+    }, timeoutMs);
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    child.stdout.on("data", (d) => { output += d.toString(); });
+    child.stderr.on("data", (d) => { output += d.toString(); });
+    child.on("close", (code) => finish({ code, output }));
+    child.on("error", (err) => finish({ code: -1, output, error: err.message }));
+  });
+}
+
+// Petit cache (3s) : ces verifications ne coutent aucun token, mais
+// /api/auth/status est interroge toutes les 2s pendant qu'une connexion est
+// en cours (voir startCredentialsPoll cote client) — inutile de relancer le
+// CLI a chaque fois.
+const authStatusCache = { claude: null, codex: null };
+const AUTH_STATUS_TTL = 3000;
+
+async function checkClaudeAuth() {
+  const cached = authStatusCache.claude;
+  if (cached && Date.now() - cached.time < AUTH_STATUS_TTL) return cached.value;
+  const res = await runQuick("claude", ["auth", "status", "--json"]);
+  let value = { connected: false };
+  try {
+    const parsed = JSON.parse(res.output);
+    if (parsed.loggedIn) value = { connected: true, email: parsed.email, subscriptionType: parsed.subscriptionType };
+  } catch {}
+  if (!value.connected && hasClaudeTokenFallback()) value = { connected: true };
+  authStatusCache.claude = { value, time: Date.now() };
+  return value;
+}
+
+async function checkCodexAuth() {
+  const cached = authStatusCache.codex;
+  if (cached && Date.now() - cached.time < AUTH_STATUS_TTL) return cached.value;
+  const res = await runQuick("codex", ["login", "status"]);
+  const connected = res.code === 0 && /logged in/i.test(res.output);
+  const value = { connected: connected || hasCodexTokenFallback() };
+  if (value.connected) {
+    const email = getCodexEmail();
+    if (email) value.email = email;
+  }
+  authStatusCache.codex = { value, time: Date.now() };
+  return value;
+}
+
+app.get("/api/auth/status", async (_req, res) => {
+  const [claude, codex] = await Promise.all([checkClaudeAuth(), checkCodexAuth()]);
+  res.json({ claude: claude.connected, codex: codex.connected, claudeEmail: claude.email, codexEmail: codex.email });
+});
+
+app.post("/api/config", (req, res) => {
+  const { dir } = req.body || {};
+  if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    return res.status(400).json({ ok: false, error: "Dossier introuvable." });
+  }
+  projectDir = path.resolve(dir);
+  startWatcher(projectDir);
+  // Cliquer sur "Utiliser" repart sur une session neuve pour ce dossier :
+  // --continue / resume est scope par dossier de toute facon, et ca donne un
+  // moyen simple de redemarrer volontairement une conversation.
+  resetSessions();
+  broadcast({ type: "config", projectDir });
+  res.json({ ok: true, projectDir });
+});
+
+app.post("/api/task", (req, res) => {
+  const { agent, prompt, tools } = req.body || {};
+  if (!prompt || !prompt.trim()) return res.status(400).json({ ok: false, error: "Prompt vide." });
+
+  const targets = agent === "both" ? ["claude", "codex"] : [agent];
+  if (!targets.every(isValidAgent)) {
+    return res.status(400).json({ ok: false, error: "Agent inconnu." });
+  }
+  const paused = targets.filter((t) => agentControl[t]?.paused);
+  if (paused.length) {
+    return res.status(409).json({ ok: false, error: `${paused.map((t) => (t === "claude" ? "Claude" : "Codex")).join(" et ")} en pause — remets en route avant de lancer une tache.` });
+  }
+
+  const results = targets.map((t) => ({ agent: t, ...runAgent(t, prompt, tools) }));
+  const failed = results.filter((r) => !r.ok);
+  if (failed.length) return res.status(409).json({ ok: false, results });
+  res.json({ ok: true, results });
+});
+
+app.get("/api/history", (_req, res) => res.json(history.slice(-100)));
+
+// --- Arret / pause manuels d'un agent ---------------------------------------
+app.post("/api/agent/stop", (req, res) => {
+  const { agent } = req.body || {};
+  if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
+  const child = currentChild[agent];
+  if (!child) {
+    return res.status(409).json({ ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} ne travaille sur rien actuellement.` });
+  }
+  stopRequested[agent] = true;
+  try {
+    child.kill();
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+  logDebug("error", `${agent === "claude" ? "Claude" : "Codex"} arrete manuellement par l'utilisateur.`);
+  broadcast({ type: "agent-control", agent, stopped: true });
+  res.json({ ok: true });
+});
+
+app.post("/api/agent/pause", (req, res) => {
+  const { agent, paused } = req.body || {};
+  if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
+  agentControl[agent].paused = !!paused;
+  const label = agent === "claude" ? "Claude" : "Codex";
+  logDebug("info", `${label} ${paused ? "mis en pause" : "remis en route"} par l'utilisateur.`);
+  broadcast({ type: "agent-control", agent, paused: agentControl[agent].paused });
+  res.json({ ok: true, paused: agentControl[agent].paused });
+});
+
+app.get("/api/debug", (_req, res) => res.json(debugLog.slice(-200)));
+
+// --- Connexion aux comptes depuis l'application (pas de terminal a ouvrir) --
+// Ces commandes ouvrent elles-memes le navigateur pour la page de connexion
+// (comportement natif des deux CLI) : l'app se contente de les lancer et de
+// recuperer le resultat, sans jamais voir ni stocker de mot de passe.
+const AUTH_COMMANDS = {
+  claude: () => ["claude", ["setup-token"]],
+  codex: () => ["codex", ["login"]],
+};
+
+const authBusy = { claude: false, codex: false }; // evite les connexions multiples en parallele
+
+function runAuthFlow(agent, onToken) {
+  return new Promise((resolve) => {
+    const [cmd, args] = AUTH_COMMANDS[agent]();
+    let child;
+    try {
+      // stdin en "pipe" (pas "ignore") : certaines versions de `claude
+      // setup-token` attendent un appui sur Entree APRES la confirmation
+      // dans le navigateur pour terminer proprement. Avec stdin ferme, cette
+      // attente ne se termine jamais et le bouton reste bloque sur "connexion
+      // en cours" meme quand la connexion a reussi cote navigateur.
+      child = spawn(cmd, args, { cwd: projectDir, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
+      resolve({ code: -1, output: "", error: err.message });
+      return;
+    }
+    // Ecrire sur stdin apres que le processus ait deja ferme la sienne (ex:
+    // il vient de se terminer juste avant notre envoi) declenche une erreur
+    // EPIPE asynchrone sur le flux, pas une exception classique — sans ce
+    // gestionnaire, ça faisait planter tout le serveur.
+    child.stdin.on("error", () => {});
+    try { child.stdin.write("\n"); } catch {}
+
+    let output = "";
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      clearInterval(heartbeat);
+      try { child.stdin.end(); } catch {}
+      resolve(result);
+    };
+
+    // Filet de securite : si la commande ne se termine jamais (ex: attend une
+    // confirmation qu'on ne peut pas lui donner), on ne laisse pas le bouton
+    // tourner indefiniment — on signale l'echec et on arrete le processus.
+    const timeout = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ code: -1, output, error: "Delai depasse (2 min) sans confirmation." });
+    }, 120000);
+
+    // Signal de vie toutes les 15s : sans ca, un silence prolonge est
+    // ambigu (processus bloque ? deja mort ? encore en train d'attendre le
+    // navigateur ?). Ce message confirme juste qu'on attend toujours.
+    const heartbeat = setInterval(() => {
+      broadcast({ type: "auth-log", agent, chunk: "(toujours en attente...)\n" });
+    }, 15000);
+
+    const checkForToken = () => {
+      if (!onToken) return;
+      const found = onToken(output);
+      if (found) finish({ code: 0, output, earlyToken: found });
+    };
+
+    child.stdout.on("data", (d) => {
+      const text = d.toString();
+      output += text;
+      broadcast({ type: "auth-log", agent, chunk: text });
+      // Nouvelle tentative d'envoyer Entree a chaque nouvelle sortie : si le
+      // programme affiche une invite ("Press Enter to continue...") juste
+      // apres la redirection du navigateur, ce retour a la ligne la debloque.
+      try { child.stdin.write("\n"); } catch {}
+      checkForToken();
+    });
+    child.stderr.on("data", (d) => {
+      const text = d.toString();
+      output += text;
+      broadcast({ type: "auth-log", agent, chunk: text, stderr: true });
+      // Le jeton peut arriver sur stderr selon la version du CLI : on
+      // verifie ici aussi, pas seulement sur stdout.
+      checkForToken();
+    });
+    child.on("close", (code) => finish({ code, output }));
+    child.on("error", (err) => finish({ code: -1, output, error: err.message }));
+  });
+}
+
+app.post("/api/auth/login", async (req, res) => {
+  const { agent } = req.body || {};
+  if (!AUTH_COMMANDS[agent]) return res.status(400).json({ ok: false, error: "Agent inconnu." });
+  if (authBusy[agent]) return res.status(409).json({ ok: false, error: "Une connexion est deja en cours pour cet agent." });
+
+  res.json({ ok: true }); // le deroule (ouverture du navigateur, etc.) part sur le websocket
+
+  // Si le CLI est deja connecte de son cote (ex: `claude auth login` ou
+  // `codex login` deja fait dans un terminal avant de lancer l'app), inutile
+  // de relancer toute la procedure OAuth : ca ouvrirait un navigateur pour
+  // rien et c'est precisement ce qui donne l'impression trompeuse de "ca dit
+  // connecte mais rien ne se passe" — en verite rien n'a besoin de se passer,
+  // c'etait deja bon.
+  authStatusCache[agent] = null;
+  const already = agent === "claude" ? await checkClaudeAuth() : await checkCodexAuth();
+  if (already.connected) {
+    broadcast({ type: "auth-status", agent, status: "connected", email: already.email });
+    return;
+  }
+
+  authBusy[agent] = true;
+  broadcast({ type: "auth-status", agent, status: "connecting" });
+  broadcast({ type: "auth-log", agent, chunk: `Lancement de la connexion ${agent}...\n` });
+
+  // Pour Claude, on n'attend pas que le processus se termine tout seul (il
+  // peut rester ouvert apres coup) : des que le jeton apparait dans sa
+  // sortie, on considere la procedure terminee, mais la connexion n'est
+  // annoncee "reussie" qu'apres verification reelle via `claude auth
+  // status` / `codex login status` juste en dessous — pas sur la seule foi
+  // du texte affiche par le CLI, qui peut arriver avant que la connexion
+  // soit reellement etablie cote serveur.
+  const tokenMatcher = agent === "claude" ? (out) => out.match(/sk-ant-[a-zA-Z0-9-]{20,}/)?.[0] : null;
+  const result = await runAuthFlow(agent, tokenMatcher);
+  authBusy[agent] = false;
+
+  if (agent === "claude") {
+    const token = result.earlyToken || result.output.match(/sk-ant-[a-zA-Z0-9-]{20,}/)?.[0];
+    if (token) {
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = token;
+      try {
+        fs.mkdirSync(path.dirname(CLAUDE_TOKEN_FILE), { recursive: true });
+        fs.writeFileSync(CLAUDE_TOKEN_FILE, token);
+      } catch {}
+    }
+  }
+
+  authStatusCache[agent] = null; // force une re-verification a jour
+  const verified = agent === "claude" ? await checkClaudeAuth() : await checkCodexAuth();
+  if (verified.connected) {
+    broadcast({ type: "auth-status", agent, status: "connected", email: verified.email });
+  } else {
+    const label = agent === "claude" ? "Claude" : "Codex";
+    broadcast({
+      type: "auth-status",
+      agent,
+      status: "error",
+      error: result.error || `Connexion ${label} non confirmee — regarde le journal ci-dessus.`,
+    });
+  }
+});
+
+// --- Consommation de tokens en direct ---------------------------------------
+usageTracker.initBaseline();
+
+app.get("/api/usage", (_req, res) => res.json(usageTracker.state));
+
+app.post("/api/usage/reset", (_req, res) => {
+  usageTracker.reset();
+  broadcast({ type: "usage", ...usageTracker.state });
+  res.json({ ok: true });
+});
+
+setInterval(() => {
+  const changedClaude = usageTracker.scanClaude();
+  const changedCodex = usageTracker.scanCodex();
+  if (changedClaude || changedCodex) {
+    usageTracker.persist();
+    broadcast({ type: "usage", ...usageTracker.state });
+  }
+}, 4000);
+
+const chatHistory = { claude: [], codex: [] }; // fils de discussion persistants (en memoire)
+const busy = { claude: false, codex: false }; // verrou partage : un agent ne fait qu'une chose a la fois
+
+app.get("/api/chat/:agent", (req, res) => {
+  const { agent } = req.params;
+  if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
+  res.json({ ok: true, history: chatHistory[agent] });
+});
+
+app.post("/api/chat", async (req, res) => {
+  const { agent, message } = req.body || {};
+  if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
+  if (!message || !message.trim()) return res.status(400).json({ ok: false, error: "Message vide." });
+  if (busy[agent]) return res.status(409).json({ ok: false, error: `${agent} est occupe pour l'instant.` });
+  if (agentControl[agent]?.paused) {
+    return res.status(409).json({ ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} est en pause — remets-le en route avant de lui ecrire.` });
+  }
+
+  const userTurn = { role: "user", text: message.trim(), time: Date.now() };
+  chatHistory[agent].push(userTurn);
+  broadcast({ type: "chat", agent, turn: userTurn });
+  res.json({ ok: true }); // la reponse de l'agent arrive ensuite par websocket
+
+  broadcast({ type: "chat-status", agent, status: "thinking" });
+  // On envoie uniquement le nouveau message : si une session existe deja pour
+  // cet agent dans ce dossier, --continue / resume lui fait retrouver tout
+  // l'historique lui-meme (avec mise en cache des tokens), au lieu qu'on le
+  // lui repasse nous-memes en texte a chaque fois — c'est ce qui faisait
+  // grimper la consommation de tokens au fil d'une conversation.
+  const result = await runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent]);
+
+  const authError = detectAuthError(agent, result.output);
+  if (authError) logDebug("error", `Chat ${agent === "claude" ? "Claude" : "Codex"} : ${authError}`);
+  const agentTurn = {
+    role: "agent",
+    text: result.stoppedByUser ? "(arrete par l'utilisateur)" : authError || (result.output || "").trim() || "(pas de reponse)",
+    time: Date.now(),
+  };
+  chatHistory[agent].push(agentTurn);
+  broadcast({ type: "chat", agent, turn: agentTurn });
+  broadcast({ type: "chat-status", agent, status: "idle" });
+});
+
+// --- Orchestration maitre / esclave -----------------------------------------
+// Lance une commande CLI une seule fois, capture toute sa sortie, et resout
+// quand le processus se termine (au lieu de rester "en ecoute" comme runAgent).
+function writePromptFile(content) {
+  // Ecrit DANS le dossier de projet (pas dans le dossier temp de l'OS) :
+  // Codex tourne avec un sandbox "read-only" restreint a son workdir, et
+  // refuse par politique de lire un fichier situe en dehors — meme si Claude,
+  // lui, n'a pas ce probleme. Ecrire ici marche pour les deux agents.
+  const tmpDir = path.join(projectDir, ".agent-dashboard-tmp");
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const file = path.join(tmpDir, `prompt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+  fs.writeFileSync(file, content, "utf8");
+  return file;
+}
+
+function runOnce(cliAgent, promptContent, tools, continueSession) {
+  return new Promise((resolve) => {
+    // Claude Code : on ecrit le prompt (potentiellement multi-lignes, avec
+    // guillemets) dans un fichier temporaire, que Claude relit via son outil
+    // Read (pas une commande shell). Codex, lui, execute TOUTE lecture de
+    // fichier via une vraie commande shell (PowerShell/cmd/rg) — et certains
+    // environnements bloquent l'execution de commandes par politique de
+    // securite (sandbox read-only + approbation desactivee), meme pour une
+    // simple lecture. Dans ce cas Codex ne peut jamais lire le fichier, quel
+    // que soit son emplacement. On lui donne donc directement le message en
+    // argument de commande (fiable maintenant grace a cross-spawn), sans
+    // navoir besoin d'aucune execution shell pour le recuperer.
+    let promptFile = null;
+    let effectivePrompt = promptContent;
+
+    if (cliAgent === "claude") {
+      try {
+        promptFile = writePromptFile(promptContent);
+      } catch (err) {
+        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
+        return;
+      }
+      effectivePrompt = `Lis le fichier ${promptFile} (encodage utf-8) : il contient ta tache ou le message a traiter. Traite-le comme si on te l'avait ecrit directement, et reponds en consequence, sans recopier le contenu du fichier.`;
+    }
+
+    const toolsWithRead = tools && tools.split(",").includes("Read") ? tools : `Read${tools ? "," + tools : ""}`;
+
+    const [cmd, args] = AGENT_COMMANDS[cliAgent](effectivePrompt, toolsWithRead, !!continueSession);
+    let child;
+    try {
+      child = spawn(cmd, args, { cwd: projectDir, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
+      resolve({ code: -1, output: "", error: err.message });
+      return;
+    }
+    busy[cliAgent] = true;
+    currentChild[cliAgent] = child;
+    let output = "";
+    const cleanup = () => { if (promptFile) try { fs.unlinkSync(promptFile); } catch {} };
+    child.stdout.on("data", (d) => {
+      const text = d.toString();
+      output += text;
+      broadcastLog(cliAgent, text, false);
+    });
+    child.stderr.on("data", (d) => {
+      const text = d.toString();
+      output += text;
+      broadcastLog(cliAgent, text, true);
+    });
+    child.on("close", (code) => {
+      busy[cliAgent] = false;
+      if (currentChild[cliAgent] === child) currentChild[cliAgent] = null;
+      cleanup();
+      const stopped = stopRequested[cliAgent];
+      stopRequested[cliAgent] = false;
+      // Une fois qu'un appel a reussi, les prochains pourront enchainer dessus
+      // avec --continue / resume plutot que de repartir de zero.
+      if (code === 0 && !agentSessionStarted[cliAgent]) {
+        agentSessionStarted[cliAgent] = true;
+        persistSessionState();
+      }
+      resolve({ code, output, stoppedByUser: stopped });
+    });
+    child.on("error", (err) => {
+      busy[cliAgent] = false;
+      if (currentChild[cliAgent] === child) currentChild[cliAgent] = null;
+      cleanup();
+      resolve({ code: -1, output, error: err.message });
+    });
+  });
+}
+
+function broadcastLog(cliAgent, chunk, isErr) {
+  let role = "agent";
+  if (orchestration) {
+    if (cliAgent === orchestration.master) role = "master";
+    else if (cliAgent === orchestration.slave) role = "slave";
+  }
+  broadcast({ type: "log", cli: cliAgent, role, chunk, stderr: !!isErr });
+}
+
+// Chaque sous-tache est assignee explicitement a "master" ou "slave" par le
+// plan du maitre, pour permettre une execution en parallele (voir
+// runOrchestration), et porte la liste des fichiers qu'elle va toucher pour
+// qu'on puisse dire explicitement a l'AUTRE agent de ne pas y toucher.
+// Format tolerant : une sous-tache donnee comme simple chaine (l'ancien
+// format, ou un maitre qui n'aurait pas suivi la consigne) est traitee comme
+// assignee a l'esclave, sans fichiers connus.
+function normalizeSubtasks(obj) {
+  if (!obj || !Array.isArray(obj.subtasks)) return null;
+  const subtasks = obj.subtasks
+    .map((s) => {
+      if (typeof s === "string") {
+        const task = s.trim();
+        return task ? { assignee: "slave", task, files: [] } : null;
+      }
+      const task = String(s?.task || "").trim();
+      if (!task) return null;
+      const assignee = s?.assignee === "master" ? "master" : "slave";
+      const files = Array.isArray(s?.files) ? s.files.map((f) => String(f).trim()).filter(Boolean) : [];
+      return { assignee, task, files };
+    })
+    .filter(Boolean);
+  return subtasks.length ? subtasks : null;
+}
+
+// Cherche un objet JSON exploitable dans un texte en comptant les accolades
+// (pas un simple "premiere { ... derniere }") : Codex journalise un long
+// deroule avant sa reponse (bannieres, diffs, commandes lancees) qui peut
+// contenir ses propres accolades sans rapport avec le plan demande — les
+// prendre en compte cassait le parsing et donnait "le maitre n'a pas produit
+// de plan exploitable" alors que le plan etait bien la, juste noye dedans.
+// On part de la DERNIERE accolade ouvrante vers la premiere (le plan final
+// est la reponse la plus recente), et pour chacune on cherche sa fermante
+// correspondante par comptage de profondeur avant de tenter JSON.parse.
+function tryParseSubtasks(text) {
+  const starts = [];
+  for (let i = 0; i < text.length; i++) if (text[i] === "{") starts.push(i);
+  for (let s = starts.length - 1; s >= 0; s--) {
+    const start = starts[s];
+    let depth = 0;
+    for (let i = start; i < text.length; i++) {
+      if (text[i] === "{") depth++;
+      else if (text[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          try {
+            const subtasks = normalizeSubtasks(JSON.parse(text.slice(start, i + 1)));
+            if (subtasks) return subtasks;
+          } catch {}
+          break; // accolade fermante trouvee mais contenu invalide : on essaie l'accolade ouvrante precedente
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractSubtasks(text) {
+  const full = text || "";
+  // Le message final de Codex est repete tout a la fin, apres "tokens used"
+  // (voir summarizeForHandoff) : zone la plus fiable a essayer en premier.
+  const marker = full.lastIndexOf("tokens used");
+  if (marker !== -1) {
+    const fromTail = tryParseSubtasks(full.slice(marker));
+    if (fromTail) return fromTail;
+  }
+  return tryParseSubtasks(full);
+}
+
+// Condense la sortie brute d'un agent en un resume court a transmettre a
+// l'AUTRE agent (voir le journal partage dans runOrchestration). Codex
+// imprime un long journal (bannieres, diffs, commandes lancees) puis repete
+// son message final tout a la fin, apres la ligne "tokens used" : c'est la
+// partie la plus utile et la plus courte a faire circuler. Claude, en mode
+// -p, n'imprime deja que le texte final, donc un simple troncage suffit.
+function summarizeForHandoff(rawOutput) {
+  const text = (rawOutput || "").trim();
+  if (!text) return "(pas de resume disponible)";
+  const marker = text.lastIndexOf("tokens used");
+  const tail = marker !== -1 ? text.slice(marker).split("\n").slice(2).join("\n").trim() : text;
+  return (tail || text).slice(-600);
+}
+
+// Detecte une erreur d'authentification (jeton expire/invalide, non
+// connecte) dans la sortie brute d'un agent, pour donner un message
+// exploitable au lieu d'un vague "code 1" qui oblige a aller lire le journal.
+function detectAuthError(agent, output) {
+  const text = (output || "").toLowerCase();
+  const patterns = [
+    "401 unauthorized",
+    "missing bearer",
+    "not logged in",
+    "authentication_error",
+    "invalid api key",
+    "invalid_api_key",
+    "please run",
+  ];
+  if (patterns.some((p) => text.includes(p))) {
+    const cmd = agent === "claude" ? "npx claude setup-token (ou reconnecte-toi dans le dashboard)" : "npx codex login";
+    return `${agent === "claude" ? "Claude" : "Codex"} semble deconnecte ou son jeton a expire. Reconnecte-toi : ${cmd}`;
+  }
+  return null;
+}
+
+async function runOrchestration(goal, masterCli, slaveCli) {
+  // Verification prealable : si l'un des deux agents n'est visiblement pas
+  // connecte, on evite de lancer toute la planification (et ses tokens) pour
+  // finir par echouer a la premiere sous-tache de toute facon.
+  const masterOk = (masterCli === "claude" ? await checkClaudeAuth() : await checkCodexAuth()).connected;
+  const slaveOk = (slaveCli === "claude" ? await checkClaudeAuth() : await checkCodexAuth()).connected;
+  if (!masterOk || !slaveOk) {
+    const missing = !masterOk ? masterCli : slaveCli;
+    broadcast({
+      type: "orchestration-status",
+      status: "error",
+      error: `${missing === "claude" ? "Claude" : "Codex"} ne semble pas connecte. Connecte-toi avant de relancer l'orchestration.`,
+    });
+    return;
+  }
+
+  orchestration = { master: masterCli, slave: slaveCli, goal, subtasks: [], currentIndex: -1, status: "planning" };
+  broadcast({ type: "orchestration-status", status: "planning", master: masterCli, slave: slaveCli, goal });
+  logDebug("info", `Orchestration lancee : maitre=${masterCli}, esclave=${slaveCli}, objectif="${goal}"`);
+
+  await waitWhilePaused(masterCli);
+
+  const planPrompt = [
+    "Tu es l'agent MAITRE d'une orchestration a deux agents de codage qui vont travailler EN PARALLELE, en meme temps, chacun sur des fichiers differents du dossier de projet courant.",
+    `Objectif global : "${goal}"`,
+    "Decoupe cet objectif en une liste ordonnee de 2 a 6 sous-taches concretes, et assigne CHACUNE explicitement soit a \"master\" (toi-meme, l'agent maitre) soit a \"slave\" (l'agent esclave).",
+    "Repartis le travail pour que toi et l'esclave puissiez avancer SIMULTANEMENT sans vous marcher dessus : par exemple, pour une page web, prends (master) la structure HTML/PHP pendant que l'esclave (slave) fait le CSS et/ou le JS en parallele ; pour une appli plus large, repartis par fichiers ou modules distincts de la meme facon.",
+    "Sois tres precis dans chaque sous-tache : donne les noms de fichiers exacts a creer/modifier, et liste-les aussi separement dans le champ \"files\". Si deux sous-taches assignees a des agents differents doivent s'integrer (ex: le HTML doit exposer tel id/telle classe que le CSS ou le JS cible), precise ces details EXACTEMENT PAREIL dans les deux sous-taches concernees, car les deux agents travaillent sans se parler directement pendant l'execution.",
+    "IMPORTANT : deux sous-taches assignees a des agents differents ne doivent JAMAIS partager le meme fichier dans \"files\" — chaque fichier appartient a un seul agent, pour que personne n'ecrase ou ne casse le travail de l'autre.",
+    "Reponds UNIQUEMENT avec un objet JSON, sans texte avant ni apres, de la forme :",
+    '{"subtasks": [{"assignee": "master", "task": "sous-tache en une phrase claire et actionnable, avec noms de fichiers precis", "files": ["fichier1.ext"]}, {"assignee": "slave", "task": "...", "files": ["fichier2.ext"]}]}',
+  ].join(" ");
+
+  const planRes = await runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli]);
+  const planAuthError = detectAuthError(masterCli, planRes.output);
+  if (planAuthError) {
+    logDebug("error", `Planification annulee : ${planAuthError}`);
+    broadcast({ type: "orchestration-status", status: "error", error: planAuthError });
+    orchestration = null;
+    return;
+  }
+  const subtasks = extractSubtasks(planRes.output);
+
+  if (!subtasks || !subtasks.length) {
+    logDebug("error", `Le maitre (${masterCli}) n'a pas produit de plan exploitable. Sortie brute (fin) : ${planRes.output.trim().slice(-400)}`);
+    broadcast({ type: "orchestration-status", status: "error", error: "Le maitre n'a pas produit de plan exploitable." });
+    orchestration = null;
+    return;
+  }
+
+  orchestration.subtasks = subtasks;
+  orchestration.status = "executing";
+  broadcast({ type: "plan", subtasks, master: masterCli, slave: slaveCli });
+  logDebug("info", `Plan recu : ${subtasks.length} sous-taches (${subtasks.filter((s) => s.assignee === "master").length} maitre / ${subtasks.filter((s) => s.assignee === "slave").length} esclave).`);
+
+  // Les sous-taches du maitre et celles de l'esclave s'executent en deux
+  // files SEPAREES qui tournent EN MEME TEMPS (Promise.all) : chaque agent
+  // traite ses propres sous-taches dans l'ordre du plan, mais les deux
+  // agents avancent en parallele l'un de l'autre (ex: le maitre ecrit le
+  // HTML/PHP pendant que l'esclave ecrit le CSS/JS). Un echec dans une file
+  // arrete les DEUX files (on ne continue pas a produire du code sur la base
+  // d'un plan dont une partie a echoue).
+  let aborted = false;
+  let abortError = null;
+
+  // Journal partage : a chaque sous-tache terminee, un resume est ajoute ici
+  // et injecte dans le prochain prompt des DEUX agents (pas seulement celui
+  // qui vient de finir). C'est ce qui leur permet de "se tenir au courant"
+  // l'un de l'autre alors qu'ils tournent en parallele sans canal direct
+  // entre eux : chacun sait ce que l'autre a deja fait avant d'agir.
+  const journal = [];
+
+  function journalContext() {
+    if (!journal.length) return "";
+    const entries = journal
+      .map((e, i) => `${i + 1}. [${e.assignee === "master" ? "maitre" : "esclave"}] ${e.task} -> ${e.summary}`)
+      .join(" ; ");
+    return `Ce qui a deja ete fait dans ce projet jusqu'ici (par toi et par l'autre agent, a prendre en compte pour ne rien casser ni refaire) : ${entries}. `;
+  }
+
+  function otherAgentFiles(role) {
+    return subtasks
+      .filter((s) => s.assignee !== role)
+      .flatMap((s) => s.files || []);
+  }
+
+  async function runChain(role, cliAgent) {
+    for (let i = 0; i < subtasks.length; i++) {
+      if (subtasks[i].assignee !== role) continue;
+      if (aborted) {
+        broadcast({ type: "subtask-status", index: i, status: "skipped", assignee: role });
+        continue;
+      }
+
+      await waitWhilePaused(cliAgent);
+      if (aborted) {
+        broadcast({ type: "subtask-status", index: i, status: "skipped", assignee: role });
+        continue;
+      }
+
+      broadcast({ type: "subtask-status", index: i, status: "running", assignee: role });
+
+      const forbiddenFiles = otherAgentFiles(role);
+      const guard = forbiddenFiles.length
+        ? `Fichiers geres par l'AUTRE agent, en cours ou deja modifies par lui EN PARALLELE : ${forbiddenFiles.join(", ")}. Ne les modifie et ne les supprime SOUS AUCUN PRETEXTE, meme si ca te semble utile pour ta propre tache. `
+        : "";
+
+      // Un agent peut repondre "code 0" (aucune erreur technique) sans avoir
+      // reellement produit le livrable attendu — observe en pratique avec
+      // Codex a plusieurs reprises, en se contentant de reconnaitre le
+      // contexte sans creer le fichier demande. On verifie que les fichiers
+      // annonces dans le plan existent bel et bien ET ont ete touches DEPUIS
+      // le debut de cette sous-tache. Comme ca ressemble a un alea ponctuel
+      // plutot qu'a un vrai blocage systemique (sandbox, auth...), on
+      // retente UNE fois avec un rappel explicite avant d'abandonner tout le
+      // reste de l'orchestration pour ça.
+      let res, ok, failReason;
+      const MAX_ATTEMPTS = 2;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const retryNotice =
+          attempt > 1
+            ? `RAPPEL : ta tentative precedente a repondu sans erreur mais n'a PAS reellement cree/modifie ${failReason ? subtasks[i].files.join(", ") : ""} — cette fois, cree vraiment le(s) fichier(s) sur le disque et assure-toi qu'ils existent avant de terminer. `
+            : "";
+
+        // Une fois la premiere sous-tache lancee, l'agent enchaine sur sa
+        // propre session : il se souvient de ce qu'il vient de faire (utile
+        // pour la coherence entre sous-taches) sans qu'on ait a tout redire.
+        const continueThis = agentSessionStarted[cliAgent];
+        const subtaskPrompt = continueThis
+          ? `${journalContext()}${guard}${retryNotice}Sous-tache suivante qui t'est assignee (${i + 1}/${subtasks.length}), a mener EN PARALLELE de l'autre agent qui travaille au meme moment sur d'autres fichiers : ${subtasks[i].task}`
+          : [
+              `Contexte : tu executes une sous-tache dans le cadre de l'objectif global "${goal}", EN PARALLELE d'un autre agent qui travaille au meme moment sur d'autres fichiers du meme projet.`,
+              journalContext(),
+              guard,
+              retryNotice,
+              `Sous-tache qui t'est assignee (${i + 1}/${subtasks.length}) : ${subtasks[i].task}`,
+            ].join(" ");
+
+        const startedAt = Date.now();
+        res = await runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis);
+        ok = res.code === 0;
+        failReason = null;
+
+        if (ok && subtasks[i].files?.length) {
+          const untouched = subtasks[i].files.filter((f) => {
+            try {
+              return fs.statSync(path.join(projectDir, f)).mtimeMs < startedAt - 1500;
+            } catch {
+              return true; // fichier absent
+            }
+          });
+          if (untouched.length) {
+            ok = false;
+            failReason = `L'agent a repondu sans erreur mais n'a pas cree/modifie : ${untouched.join(", ")} (regarde son journal ci-dessus — sandbox ou permissions probables).`;
+          }
+        }
+
+        // On ne retente QUE ce cas precis (reponse "ok" mais livrable
+        // manquant) : une vraie erreur (auth, code non-zero, arret manuel)
+        // ne se resoudra pas en insistant, autant s'arreter tout de suite.
+        if (ok || failReason === null || attempt === MAX_ATTEMPTS) break;
+        logDebug("info", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1} : fichier(s) manquant(s), nouvelle tentative (${attempt + 1}/${MAX_ATTEMPTS}).`);
+      }
+
+      broadcast({ type: "subtask-status", index: i, status: ok ? "done" : "error", assignee: role });
+
+      if (!ok) {
+        const authError = detectAuthError(cliAgent, res.output);
+        abortError = res.stoppedByUser
+          ? `Sous-tache ${i + 1} arretee manuellement.`
+          : authError || failReason || `Sous-tache ${i + 1} en echec (code ${res.code}).`;
+        logDebug("error", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] ${abortError}`);
+        aborted = true;
+      } else {
+        const entry = { assignee: role, task: subtasks[i].task, summary: summarizeForHandoff(res.output) };
+        journal.push(entry);
+        broadcast({ type: "handoff", entry });
+      }
+    }
+  }
+
+  await Promise.all([runChain("master", masterCli), runChain("slave", slaveCli)]);
+
+  if (aborted) {
+    broadcast({ type: "orchestration-status", status: "error", error: abortError });
+    orchestration = null;
+    return;
+  }
+
+  orchestration.status = "reviewing";
+  broadcast({ type: "orchestration-status", status: "reviewing" });
+  await waitWhilePaused(masterCli);
+
+  const reviewPrompt = [
+    "Les sous-taches suivantes viennent d'etre executees EN PARALLELE dans le dossier de projet, certaines par toi (maitre), d'autres par l'agent esclave, en meme temps :",
+    subtasks
+      .map((s, i) => `${i + 1}. [${s.assignee === "master" ? "toi, maitre" : "esclave"}] ${s.task}${s.files?.length ? ` (fichiers : ${s.files.join(", ")})` : ""}`)
+      .join(" ; "),
+    "Inspecte rapidement le dossier (lecture seule) et donne un compte-rendu court (5 lignes maximum) :",
+    "ce qui semble fait, si les fichiers produits par les deux agents s'integrent bien ensemble (ex: le HTML utilise bien les ids/classes attendus par le CSS ou le JS), si un agent a touche par erreur a un fichier assigne a l'autre, et ce qui manque ou pourrait etre incomplet.",
+  ].join(" ");
+
+  const reviewRes = await runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli]);
+  broadcast({ type: "review", text: reviewRes.output.trim() });
+
+  orchestration.status = "done";
+  broadcast({ type: "orchestration-status", status: "done" });
+  logDebug("info", "Orchestration terminee avec succes.");
+  orchestration = null;
+}
+
+app.post("/api/orchestrate", (req, res) => {
+  const { goal, master } = req.body || {};
+  if (!goal || !goal.trim()) return res.status(400).json({ ok: false, error: "Objectif vide." });
+  if (!["claude", "codex"].includes(master)) {
+    return res.status(400).json({ ok: false, error: "Choisis quel agent est le maitre." });
+  }
+  if (orchestration) {
+    return res.status(409).json({ ok: false, error: "Une orchestration est deja en cours." });
+  }
+  if (busy.claude || busy.codex) {
+    return res.status(409).json({ ok: false, error: "Un agent est occupe (discussion ou tache en cours) : attends qu'il soit libre." });
+  }
+  const slave = master === "claude" ? "codex" : "claude";
+  // L'orchestration a toujours besoin des DEUX agents (maitre + esclave) :
+  // si l'un est en pause (ex: quota de tokens epuise pour la journee), on ne
+  // peut pas juste attendre en silence qu'il se debloque — on le dit tout de
+  // suite, et on renvoie vers le chat/la tache pour travailler avec l'agent
+  // restant seul en attendant.
+  const pausedAgents = [master, slave].filter((a) => agentControl[a]?.paused);
+  if (pausedAgents.length) {
+    const label = pausedAgents.map((a) => (a === "claude" ? "Claude" : "Codex")).join(" et ");
+    return res.status(409).json({
+      ok: false,
+      error: `${label} en pause — l'orchestration a besoin des deux agents. Remets-le en route, ou utilise le chat/la tache pour faire travailler l'autre agent seul en attendant.`,
+    });
+  }
+  runOrchestration(goal.trim(), master, slave); // asynchrone, la progression part sur le websocket
+  res.json({ ok: true, master, slave });
+});
+
+// IMPORTANT (securite) : sans hote explicite, Node ecoute par defaut sur
+// TOUTES les interfaces reseau (0.0.0.0), pas seulement localhost. Comme ce
+// serveur permet de lancer des commandes shell arbitraires via les agents
+// (Bash) et de choisir n'importe quel dossier du disque comme "projet", ca
+// exposerait un controle total de la machine a n'importe quel autre appareil
+// du meme reseau (wifi partage, reseau d'entreprise...). On restreint donc
+// explicitement a 127.0.0.1.
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`Agent Dashboard sur http://localhost:${PORT}`);
+  console.log(`Dossier de projet actuel: ${projectDir}`);
+});

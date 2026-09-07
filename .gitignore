@@ -1,0 +1,5 @@
+node_modules/
+.agent-dashboard-tmp/
+Users/
+dist/
+*.log
