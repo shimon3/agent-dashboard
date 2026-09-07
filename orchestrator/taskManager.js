@@ -100,6 +100,18 @@ function dependenciesSatisfied(task, tasksById) {
   return task.dependencies.every((depId) => tasksById.get(depId)?.status === "completed");
 }
 
+// Une tache "pending" dont au moins une dependance est definitivement
+// "failed" ne deviendra JAMAIS "ready" (dependenciesSatisfied exige TOUTES
+// les dependances "completed", et "failed" est un etat terminal — voir
+// TRANSITIONS ci-dessus, aucune sortie possible). Sert a detecter un run
+// bloque (ex: une tache de correction de remediation qui echoue, laissant
+// sa tache de re-verification dependante coincee "pending" pour toujours)
+// plutot que de le laisser silencieusement "executing" sans fin — voir
+// teamService.maybeFinishRun.
+function hasUnsatisfiableDependency(task, tasksById) {
+  return task.dependencies.some((depId) => tasksById.get(depId)?.status === "failed");
+}
+
 // Fonction pure : ne mute rien, se contente de dire quelles taches pending
 // peuvent maintenant passer a "ready". C'est a l'appelant de decider quand
 // appliquer transition(task, "ready").
@@ -217,6 +229,7 @@ module.exports = {
   canTransition,
   transition,
   dependenciesSatisfied,
+  hasUnsatisfiableDependency,
   computeReadyTasks,
   validateDependenciesExist,
   detectCycle,

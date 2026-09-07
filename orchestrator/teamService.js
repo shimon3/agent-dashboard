@@ -27,6 +27,10 @@ const UNFINISHED_TASK_STATUSES = ["pending", "ready", "working", "review", "bloc
 // on arrete d'insister — jamais de boucle infinie sur un agent qui pretend
 // reussir sans rien produire.
 const MAX_TASK_ATTEMPTS = 2;
+// P1.1 : nombre de cycles correction+re-verification QA tentes
+// automatiquement avant d'abandonner a un humain. Configurable via
+// deps.maxRemediationCycles (meme pattern que maxAgents/maxAgentDepth).
+const DEFAULT_MAX_REMEDIATION_CYCLES = 2;
 
 // Empreinte d'un fichier : jamais de confiance dans le texte de l'agent pour
 // savoir s'il a "vraiment" fait le travail — seul un changement observable
@@ -103,6 +107,7 @@ function createTeamService(deps) {
     stateFile,
     maxAgents = DEFAULT_MAX_AGENTS,
     maxAgentDepth = DEFAULT_MAX_AGENT_DEPTH,
+    maxRemediationCycles = DEFAULT_MAX_REMEDIATION_CYCLES,
   } = deps;
 
   // Etat en memoire, recharge depuis la persistance a init(). Un seul
@@ -143,6 +148,17 @@ function createTeamService(deps) {
     if (reconciled.length) {
       decisions.logEvent(null, "run_interrupted", { taskIds: reconciled, reason: "redemarrage du serveur" });
       logDebug("info", `${reconciled.length} tache(s) Equipe reconciliee(s) apres redemarrage (etaient en cours).`);
+
+      // Choix DELIBEREMENT conservateur (voir le plan, section 5) : on
+      // CONSTATE seulement l'etat du run apres coup (le regler a un statut
+      // terminal si plus rien ne peut progresser), on ne relance JAMAIS
+      // automatiquement scheduleReadyTasks ici — un redemarrage ne doit
+      // jamais silencieusement reprendre des appels CLI reels (donc de la
+      // consommation de tokens) sans action explicite de l'utilisateur.
+      const affectedRunIds = new Set(
+        reconciled.map((taskId) => findTask(taskId)?.runId).filter(Boolean)
+      );
+      for (const runId of affectedRunIds) maybeFinishRun(runId);
     }
     if (recovered || reconciled.length) persistNow();
   }
@@ -258,6 +274,11 @@ function createTeamService(deps) {
       createdAt: new Date().toISOString(),
       startedAt: new Date().toISOString(),
       completedAt: null,
+      // P1.1 : nombre de cycles correction+re-verification QA deja tentes
+      // pour ce run — voir attemptRemediation/escalateToHumanReview.
+      // Persiste comme le reste de "run" (persistNow serialise tout
+      // state.runs), donc restaure tel quel apres un redemarrage.
+      remediationCycles: 0,
     };
     state.runs.push(run);
 
@@ -457,7 +478,7 @@ function createTeamService(deps) {
       } else if (taskResultValidation && taskResultValidation.ok) {
         // Verdict STRUCTURE trouve et valide : c'est LUI qui decide, jamais
         // exitCode seul ni un mot-cle repere dans le texte libre.
-        const { verdict, summary, checks } = taskResultValidation.value;
+        const { verdict, summary, checks, issues } = taskResultValidation.value;
         const agentNotes = summary || (res.output || "").trim().slice(-2000);
         if (verdict === "passed") {
           taskManager.transition(task, "completed", {
@@ -479,6 +500,13 @@ function createTeamService(deps) {
           });
           agent.status = "error";
           decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: agentNotes });
+          // P1.1 : un verdict "failed" AVEC issues[] structurees est un point
+          // de depart pour une correction ciblee, pas juste une fin de run —
+          // voir attemptRemediation. Sans issues (comportement P0 inchange),
+          // le run finit "failed" normalement via maybeFinishRun ci-dessous.
+          if (Array.isArray(issues) && issues.length > 0) {
+            attemptRemediation(run, task, agent, issues);
+          }
         }
       } else {
         // Aucun verdict structure exploitable (bloc absent ou malforme) :
@@ -566,9 +594,40 @@ function createTeamService(deps) {
     const run = findRun(runId);
     if (!run || run.status !== "executing") return;
     const tasks = tasksForRun(runId);
+
+    // Du travail progresse encore (une tache va bientot etre executee ou
+    // est en train de l'etre) : rien a decider pour l'instant, quel que
+    // soit l'etat des autres taches.
+    const active = tasks.filter((t) => t.status === "ready" || t.status === "working" || t.status === "review");
+    if (active.length) return;
+
+    // Plus rien ne progresse : verifie si une ou plusieurs taches sont
+    // DEFINITIVEMENT coincees (ne se resoudront jamais sans intervention).
+    // "blocked" ne quitte jamais cet etat tout seul (voir taskManager.js,
+    // computeReadyTasks) ; un "pending" dont une dependance a echoue pour
+    // de bon ne deviendra jamais "ready" (dependenciesSatisfied). Sans ce
+    // controle, le run resterait "executing" indefiniment — voir le plan,
+    // section 6 (trou pre-existant en P0 que P1.1 corrige au passage).
+    const tasksById = new Map(tasks.map((t) => [t.id, t]));
+    const stuckBlocked = tasks.filter((t) => t.status === "blocked");
+    const stuckPending = tasks.filter(
+      (t) => t.status === "pending" && taskManager.hasUnsatisfiableDependency(t, tasksById)
+    );
+    if (stuckBlocked.length || stuckPending.length) {
+      const reason = stuckBlocked.length
+        ? `${stuckBlocked.length} tache(s) bloquee(s) sans possibilite de reprise automatique.`
+        : `${stuckPending.length} tache(s) en attente d'une dependance definitivement en echec.`;
+      escalateToHumanReview(run, reason);
+      return;
+    }
+
     if (tasks.some((t) => UNFINISHED_TASK_STATUSES.includes(t.status))) return;
 
-    const anyFailed = tasks.some((t) => t.status === "failed");
+    // Un echec QA remplace par un cycle de remediation reussi (voir
+    // attemptRemediation) ne doit plus peser sur le verdict final du run —
+    // la tache elle-meme reste "failed" pour l'historique, mais ce n'est
+    // plus, seule, une raison de conclure le run en echec.
+    const anyFailed = tasks.some((t) => t.status === "failed" && !(t.result && t.result.supersededByRemediation));
     run.status = anyFailed ? "failed" : "done";
     run.completedAt = new Date().toISOString();
     for (const agent of agentsForRun(runId)) {
@@ -580,6 +639,158 @@ function createTeamService(deps) {
       anyFailed ? "run_failed" : "run_done"
     );
     broadcast({ type: "team-status", runId, status: run.status });
+    persistNow();
+  }
+
+  // P1.1 — Point de sortie unique pour tout cas ou l'orchestrateur ne peut
+  // pas continuer seul en toute confiance (plafond de cycles de
+  // remediation atteint, perimetre de correction non resoluble, tache de
+  // correction definitivement coincee...). Toujours accompagne d'une
+  // raison EXPLICITE, journalisee comme decision ET comme evenement —
+  // jamais une transition silencieuse. Idempotent : sans effet sur un run
+  // deja termine/arrete/en revue.
+  function escalateToHumanReview(run, reason) {
+    if (!ACTIVE_RUN_STATUSES.includes(run.status)) return;
+    run.status = "needs_human_review";
+    run.completedAt = new Date().toISOString();
+    for (const agent of agentsForRun(run.id)) {
+      if (agent.status !== "stopped" && agent.status !== "error") agentModel.disableAgent(agent);
+    }
+    decisions.logEvent(run.id, "run_needs_human_review", { reason });
+    decisions.logDecision(run.id, `Revue humaine requise : ${reason}`, "run_needs_human_review");
+    broadcast({ type: "team-status", runId: run.id, status: "needs_human_review" });
+    persistNow();
+  }
+
+  // P1.1 — Politique DELIBEREMENT conservatrice (voir le plan, section 3) :
+  // jamais de correction partielle, jamais d'agent invente par defaut. Des
+  // qu'UNE SEULE issue n'a pas un perimetre ENTIEREMENT resoluble (aucun
+  // fichier liste, ou un fichier sans proprietaire connu dans ce run), la
+  // fonction refuse EN BLOC — aucune tache de correction n'est creee pour
+  // AUCUNE des issues du verdict, meme celles qui auraient un proprietaire
+  // clair. Fonction pure : ne mute rien, ne cree rien.
+  function resolveIssueOwnership(issues, fileOwnership) {
+    const groupsByAgent = new Map(); // agentId -> { agentId, files: Set, issueIds: Set, descriptions: [] }
+    for (const issue of issues) {
+      if (!issue.files.length) {
+        return {
+          ok: false,
+          reason: `L'issue "${issue.id}" ne liste aucun fichier : aucun perimetre verifiable pour une correction automatique.`,
+        };
+      }
+      for (const file of issue.files) {
+        const ownerAgentId = fileOwnership.get(file);
+        if (!ownerAgentId) {
+          return {
+            ok: false,
+            reason: `Le fichier "${file}" (issue "${issue.id}") n'a aucun proprietaire connu dans ce run : correction refusee.`,
+          };
+        }
+        let group = groupsByAgent.get(ownerAgentId);
+        if (!group) {
+          group = { agentId: ownerAgentId, files: new Set(), issueIds: new Set(), descriptions: [] };
+          groupsByAgent.set(ownerAgentId, group);
+        }
+        group.files.add(file);
+        group.issueIds.add(issue.id);
+        if (!group.descriptions.includes(issue.description)) group.descriptions.push(issue.description);
+      }
+    }
+    const groups = [...groupsByAgent.values()].map((g) => ({
+      agentId: g.agentId,
+      files: [...g.files],
+      issueIds: [...g.issueIds],
+      description: g.descriptions.join(" ; "),
+    }));
+    return { ok: true, groups };
+  }
+
+  // P1.1 — Appelee UNIQUEMENT quand une tache verify/command vient de
+  // terminer avec verdict="failed" ET issues[] non vide (voir executeTask).
+  // La tache QA elle-meme reste "failed" (deja transitionnee par
+  // l'appelant : elle a reellement echoue, ce n'est pas remis en cause) —
+  // ce qui suit decide seulement si le RUN peut continuer avec une
+  // correction ciblee ou doit s'arreter a une revue humaine.
+  function attemptRemediation(run, qaTask, qaAgent, issues) {
+    if (run.remediationCycles >= maxRemediationCycles) {
+      escalateToHumanReview(
+        run,
+        `Plafond de ${maxRemediationCycles} cycle(s) de correction automatique atteint sans verdict QA "passed".`
+      );
+      return;
+    }
+
+    // Source de verite UNIQUE pour "qui a produit quoi" : les taches
+    // create/modify DEJA EXECUTEES de ce run — jamais une supposition
+    // basee sur le role, les permissions ou la disponibilite d'un agent.
+    const fileOwnership = new Map();
+    for (const t of tasksForRun(run.id)) {
+      if (!taskManager.requiresFileVerification(t.taskType)) continue;
+      for (const file of t.files) fileOwnership.set(file, t.assignedAgentId);
+    }
+
+    const resolution = resolveIssueOwnership(issues, fileOwnership);
+    if (!resolution.ok) {
+      // Perimetre non resoluble : AUCUNE tentative n'a ete faite, le
+      // compteur de cycles n'est donc PAS incremente (voir le plan).
+      escalateToHumanReview(run, resolution.reason);
+      return;
+    }
+
+    const correctionTaskIds = [];
+    const allFiles = [];
+    for (const group of resolution.groups) {
+      const correctionAgent = findAgent(group.agentId);
+      const correctionTask = taskManager.createTask({
+        title: `Corriger : ${group.description.slice(0, 80)}`,
+        description: group.description,
+        assignedAgentId: group.agentId,
+        provider: correctionAgent.provider,
+        taskType: "modify",
+        files: group.files,
+        runId: run.id,
+      });
+      state.tasks.push(correctionTask);
+      correctionTaskIds.push(correctionTask.id);
+      allFiles.push(...group.files);
+      decisions.logEvent(run.id, "remediation_task_created", {
+        taskId: correctionTask.id,
+        agentId: group.agentId,
+        issueIds: group.issueIds,
+        files: group.files,
+      });
+    }
+
+    const retryTask = taskManager.createTask({
+      title: `Re-verification QA (cycle ${run.remediationCycles + 1})`,
+      description: `Rejoue la verification apres correction des problemes suivants : ${issues
+        .map((i) => i.description)
+        .join(" ; ")}`,
+      assignedAgentId: qaAgent.id,
+      provider: qaAgent.provider,
+      taskType: qaTask.taskType, // preserve verify/command, jamais suppose
+      files: [...new Set(allFiles)],
+      dependencies: correctionTaskIds,
+      runId: run.id,
+    });
+    state.tasks.push(retryTask);
+
+    // La tache QA reste honnetement "failed" (historique complet preserve —
+    // voir le plan, section 1), mais une re-verification est desormais
+    // programmee pour la remplacer : sans ce marqueur, maybeFinishRun
+    // continuerait a voir CETTE tache "failed" et a conclure le run en echec
+    // meme apres un retry QA reussi. Un simple champ informatif dans
+    // "result" (deja une structure libre), jamais un nouveau statut ni une
+    // nouvelle transition dans la machine a etats.
+    if (qaTask.result) qaTask.result.supersededByRemediation = true;
+
+    run.remediationCycles += 1;
+    decisions.logDecision(
+      run.id,
+      `Remediation automatique (cycle ${run.remediationCycles}/${maxRemediationCycles}) : ${correctionTaskIds.length} tache(s) de correction creee(s), re-verification programmee.`,
+      "remediation_cycle_started"
+    );
+    broadcast({ type: "task-update", runId: run.id, task: retryTask });
     persistNow();
   }
 
@@ -858,7 +1069,7 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
           // et teamService.executeTask) : le succes de cette tache n'est
           // JAMAIS deduit du texte libre ni du seul fait que tu repondes sans
           // planter — seul ce bloc JSON final compte.
-          'IMPORTANT : termine IMPERATIVEMENT ta reponse par UN SEUL bloc JSON de cette forme exacte, sans rien d\'autre sur cette ligne : {"taskResult":{"verdict":"passed"|"failed"|"blocked","summary":"resume honnete en une phrase","checks":[{"label":"...","passed":true|false}]}}. Le champ "verdict" doit refleter ton evaluation REELLE, jamais "passed" par defaut : utilise "failed" si la verification echoue reellement, "blocked" si tu ne peux pas conclure (permissions insuffisantes, dependance manquante, information indisponible...). Sans ce bloc JSON exploitable, ta tache sera consideree en echec meme si le reste de ta reponse semble positif.',
+          'IMPORTANT : termine IMPERATIVEMENT ta reponse par UN SEUL bloc JSON de cette forme exacte, sans rien d\'autre sur cette ligne : {"taskResult":{"verdict":"passed"|"failed"|"blocked","summary":"resume honnete en une phrase","checks":[{"label":"...","passed":true|false}],"issues":[{"id":"issue-1","severity":"low"|"medium"|"high"|"critical","category":"...","description":"probleme precis et actionnable","files":["chemin/concerne.ext"]}]}}. Le champ "verdict" doit refleter ton evaluation REELLE, jamais "passed" par defaut : utilise "failed" si la verification echoue reellement, "blocked" si tu ne peux pas conclure (permissions insuffisantes, dependance manquante, information indisponible...). Sans ce bloc JSON exploitable, ta tache sera consideree en echec meme si le reste de ta reponse semble positif. Le champ "issues" est OPTIONNEL et n\'a de sens que si "verdict":"failed" : liste chaque probleme CONCRET que tu as identifie, avec "files" listant UNIQUEMENT les fichiers reellement concernes par CE probleme precis (jamais tous les fichiers du projet par defaut) — une correction cible sera tentee automatiquement a partir de ces fichiers, donc precision et honnetete comptent plus qu\'exhaustivite. Omets "issues" (ou laisse-le vide) si tu ne peux pas identifier de fichiers precis a corriger.',
         ].join(" ")
       : "Ceci est une tache qui doit produire un changement REEL et VERIFIABLE sur le disque (creation ou modification d'un fichier) — ne termine pas en pretendant avoir reussi si le changement n'existe pas vraiment.",
     "Traite cette tache maintenant et reponds en consequence.",
@@ -873,4 +1084,10 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
     .join(" ");
 }
 
-module.exports = { createTeamService, projectIdFor, DEFAULT_MAX_AGENTS, DEFAULT_MAX_AGENT_DEPTH };
+module.exports = {
+  createTeamService,
+  projectIdFor,
+  DEFAULT_MAX_AGENTS,
+  DEFAULT_MAX_AGENT_DEPTH,
+  DEFAULT_MAX_REMEDIATION_CYCLES,
+};

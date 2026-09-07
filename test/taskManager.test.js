@@ -11,6 +11,7 @@ const {
   reconcileAfterRestart,
   normalizeTaskType,
   requiresFileVerification,
+  hasUnsatisfiableDependency,
 } = require("../orchestrator/taskManager");
 
 test("createTask pose les valeurs par defaut attendues", () => {
@@ -50,6 +51,39 @@ test("requiresFileVerification distingue les types mutatifs des types de verific
   assert.equal(requiresFileVerification("modify"), true);
   assert.equal(requiresFileVerification("verify"), false);
   assert.equal(requiresFileVerification("command"), false);
+});
+
+test("hasUnsatisfiableDependency est vrai si une dependance est definitivement failed", () => {
+  const failedDep = createTask({ title: "Correction" });
+  transition(failedDep, "ready");
+  transition(failedDep, "working");
+  transition(failedDep, "failed");
+  const retry = createTask({ title: "Retry QA", dependencies: [failedDep.id] });
+  const tasksById = new Map([[failedDep.id, failedDep], [retry.id, retry]]);
+  assert.equal(hasUnsatisfiableDependency(retry, tasksById), true);
+});
+
+test("hasUnsatisfiableDependency est faux si les dependances sont completed ou juste blocked", () => {
+  const completedDep = createTask({ title: "OK" });
+  transition(completedDep, "ready");
+  transition(completedDep, "working");
+  transition(completedDep, "completed");
+  const blockedDep = createTask({ title: "Bloquee" });
+  transition(blockedDep, "ready");
+  transition(blockedDep, "working");
+  transition(blockedDep, "blocked");
+
+  const t1 = createTask({ title: "T1", dependencies: [completedDep.id] });
+  const t2 = createTask({ title: "T2", dependencies: [blockedDep.id] }); // "blocked" != "failed" : pas encore desespere
+
+  const tasksById = new Map([
+    [completedDep.id, completedDep],
+    [blockedDep.id, blockedDep],
+    [t1.id, t1],
+    [t2.id, t2],
+  ]);
+  assert.equal(hasUnsatisfiableDependency(t1, tasksById), false);
+  assert.equal(hasUnsatisfiableDependency(t2, tasksById), false);
 });
 
 test("createTask refuse un titre vide", () => {

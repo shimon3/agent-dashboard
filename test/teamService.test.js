@@ -994,3 +994,367 @@ test("init() recupere un fichier d'etat corrompu sans planter et journalise l'in
   const events = decisions.getEvents();
   assert.ok(events.some((e) => e.type === "state_corrupted"));
 });
+
+// --- P1.1 : remediation automatique apres un verdict QA "failed" -----------
+// Scenario reel reproduit (voir le plan) : un agent backend (Claude) et un
+// agent frontend (Codex) terminent chacun leur tache de creation, puis un
+// agent QA (Claude) detecte un probleme d'integration entre les deux
+// fichiers produits et le rapporte via issues[] structurees.
+
+function buildRemediationProposal() {
+  return JSON.stringify({
+    complexity: "complex",
+    reason: "Backend + frontend + verification d'integration.",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude", objective: "API" },
+      { id: "a2", role: "frontend", provider: "codex", objective: "UI" },
+      { id: "a3", role: "qa", provider: "claude", objective: "Verification d'integration" },
+    ],
+    tasks: [
+      { id: "t1", title: "Backend API", assignedAgentId: "a1", taskType: "create", dependencies: [], files: ["backend.js"] },
+      { id: "t2", title: "Frontend UI", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["frontend.js"] },
+      { id: "t3", title: "QA integration", assignedAgentId: "a3", taskType: "verify", dependencies: ["t1", "t2"], files: [] },
+    ],
+  });
+}
+
+const PASSED_VERDICT = JSON.stringify({
+  taskResult: { verdict: "passed", summary: "Integration correcte.", checks: [] },
+});
+
+const FAILED_VERDICT_WITH_ISSUES = JSON.stringify({
+  taskResult: {
+    verdict: "failed",
+    summary: "Le frontend envoie 'description' mais le backend attend 'label'.",
+    checks: [],
+    issues: [
+      {
+        id: "issue-1",
+        severity: "high",
+        category: "integration",
+        description: "Le frontend envoie description mais le backend attend label",
+        files: ["backend.js", "frontend.js"],
+      },
+    ],
+  },
+});
+
+const FAILED_VERDICT_NO_FILES = JSON.stringify({
+  taskResult: {
+    verdict: "failed",
+    summary: "Quelque chose ne va pas, mais impossible de designer un fichier precis.",
+    checks: [],
+    issues: [{ id: "issue-1", severity: "medium", category: "general", description: "Comportement suspect general", files: [] }],
+  },
+});
+
+const FAILED_VERDICT_UNKNOWN_FILE = JSON.stringify({
+  taskResult: {
+    verdict: "failed",
+    summary: "Probleme detecte dans un fichier hors perimetre connu.",
+    checks: [],
+    issues: [
+      {
+        id: "issue-1",
+        severity: "medium",
+        category: "general",
+        description: "Probleme dans un fichier que personne n'a produit dans ce run",
+        files: ["fichier-inconnu.js"],
+      },
+    ],
+  },
+});
+
+// Mock runOnce base sur le CONTENU du prompt (jamais l'ordre d'invocation ni
+// le provider seul) : backend et QA partagent le meme provider ("claude"),
+// donc seul le titre/les fichiers de la tache (presents dans buildTaskPrompt)
+// permettent de distinguer de facon fiable quelle tache est en train de
+// s'executer, quel que soit l'ordre reel choisi par le dispatcher.
+function buildRemediationRunOnce({
+  projectDir,
+  initialQaOutput = FAILED_VERDICT_WITH_ISSUES,
+  retryVerdictOutput = PASSED_VERDICT,
+  breakBackendCorrection = false,
+}) {
+  return async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal() };
+    // Ancre precise sur "Ta tache (type: ...) : <titre>." -- jamais une simple
+    // recherche du titre, qui apparaitrait AUSSI dans le resume des
+    // dependances d une tache avale (ex: le prompt de QA mentionne "Backend
+    // API" dans ce qui a deja ete fait par ses dependances).
+    if (prompt.includes("Ta tache (type: create) : Backend API")) {
+      fs.writeFileSync(path.join(projectDir, "backend.js"), "// backend v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Frontend UI")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// frontend v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA integration")) {
+      return { code: 0, output: initialQaOutput };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : backend.js")) {
+      if (!breakBackendCorrection) fs.writeFileSync(path.join(projectDir, "backend.js"), "// backend corrige", "utf8");
+      return { code: 0, output: "ok" }; // breakBackendCorrection : pretend reussir sans rien ecrire
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : frontend.js")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// frontend corrige", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : Re-verification QA")) {
+      return { code: 0, output: retryVerdictOutput };
+    }
+    throw new Error(`runOnce: prompt non reconnu dans ce test : ${prompt.slice(0, 200)}`);
+  };
+}
+
+test("QA passed => run done, aucune correction, remediationCycles reste 0", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, initialQaOutput: PASSED_VERDICT });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+
+  const snap = service.getState();
+  assert.equal(snap.run.status, "done");
+  assert.equal(snap.run.remediationCycles, 0);
+  assert.equal(snap.tasks.length, 3); // aucune tache de correction/retry ajoutee
+});
+
+test("QA failed + 1 issue (fichiers possedes par des agents existants) => une tache de correction par agent proprietaire", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(12);
+
+  const snap = service.getState();
+  const backendAgent = snap.agents.find((a) => a.role === "backend");
+  const frontendAgent = snap.agents.find((a) => a.role === "frontend");
+  const corrections = snap.tasks.filter((t) => t.title.startsWith("Corriger"));
+  assert.equal(corrections.length, 2); // 2 fichiers, 2 proprietaires distincts => 2 taches distinctes
+
+  const backendCorrection = corrections.find((t) => t.files.includes("backend.js"));
+  const frontendCorrection = corrections.find((t) => t.files.includes("frontend.js"));
+  assert.ok(backendCorrection && frontendCorrection);
+  assert.equal(backendCorrection.assignedAgentId, backendAgent.id);
+  assert.equal(frontendCorrection.assignedAgentId, frontendAgent.id);
+  assert.deepEqual(backendCorrection.files, ["backend.js"]); // jamais le fichier de l'autre agent
+  assert.deepEqual(frontendCorrection.files, ["frontend.js"]);
+});
+
+test("correction completee => une tache de re-verification QA est creee, dependante des corrections", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(12);
+
+  const snap = service.getState();
+  const corrections = snap.tasks.filter((t) => t.title.startsWith("Corriger"));
+  const retryTask = snap.tasks.find((t) => t.title.startsWith("Re-verification QA"));
+  assert.ok(retryTask, "une tache de re-verification aurait du etre creee");
+  assert.equal(retryTask.taskType, "verify"); // preserve le type de la tache QA d'origine
+  assert.deepEqual(retryTask.dependencies.slice().sort(), corrections.map((t) => t.id).sort());
+  for (const c of corrections) assert.equal(c.status, "completed");
+});
+
+test("retry QA passed => run termine done", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, retryVerdictOutput: PASSED_VERDICT });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(14);
+
+  const snap = service.getState();
+  assert.equal(snap.run.status, "done");
+  assert.equal(snap.run.remediationCycles, 1);
+  const retryTask = snap.tasks.find((t) => t.title.startsWith("Re-verification QA"));
+  assert.equal(retryTask.status, "completed");
+});
+
+test('QA failed deux fois de suite (maxRemediationCycles: 1) => needs_human_review, jamais de 3e cycle', async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, retryVerdictOutput: FAILED_VERDICT_WITH_ISSUES });
+  const service = createTeamService(baseDeps({ projectDir, runOnce, maxRemediationCycles: 1 }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(16);
+
+  const snap = service.getState();
+  assert.equal(snap.run.status, "needs_human_review");
+  assert.equal(snap.run.remediationCycles, 1); // le plafond est atteint, jamais depasse
+  const retries = snap.tasks.filter((t) => t.title.startsWith("Re-verification QA"));
+  assert.equal(retries.length, 1); // un seul cycle tente, pas de 2e correction+retry
+  const event = decisions.getEvents(snap.run.id).find((e) => e.type === "run_needs_human_review");
+  assert.ok(event && /plafond/i.test(event.payload.reason));
+});
+
+test("issue sans fichier (files: []) => needs_human_review immediatement, aucune correction, aucun nouvel agent", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, initialQaOutput: FAILED_VERDICT_NO_FILES });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+
+  const snap = service.getState();
+  assert.equal(snap.run.status, "needs_human_review");
+  assert.equal(snap.run.remediationCycles, 0); // rien n'a ete tente : le compteur ne bouge pas
+  assert.equal(snap.tasks.length, 3); // aucune tache de correction/retry ajoutee
+  assert.equal(snap.agents.length, 3); // aucun nouvel agent "developer" invente
+  const event = decisions.getEvents(snap.run.id).find((e) => e.type === "run_needs_human_review");
+  assert.ok(event && /aucun fichier/i.test(event.payload.reason));
+});
+
+test("issue avec un fichier hors perimetre connu => needs_human_review, aucune correction, aucun nouvel agent", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, initialQaOutput: FAILED_VERDICT_UNKNOWN_FILE });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+
+  const snap = service.getState();
+  assert.equal(snap.run.status, "needs_human_review");
+  assert.equal(snap.run.remediationCycles, 0);
+  assert.equal(snap.tasks.length, 3);
+  assert.equal(snap.agents.length, 3);
+  const event = decisions.getEvents(snap.run.id).find((e) => e.type === "run_needs_human_review");
+  assert.ok(event && /proprietaire/i.test(event.payload.reason));
+});
+
+test("une tache de correction qui echoue => needs_human_review, jamais de run coince ni de nouvelle boucle", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, breakBackendCorrection: true });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(16);
+
+  const snap = service.getState();
+  const backendCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("backend.js"));
+  const frontendCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("frontend.js"));
+  const retryTask = snap.tasks.find((t) => t.title.startsWith("Re-verification QA"));
+  assert.equal(backendCorrection.status, "failed"); // agent avec permission d'ecrire, n'a rien ecrit
+  assert.equal(frontendCorrection.status, "completed");
+  assert.equal(retryTask.status, "pending"); // ne deviendra jamais ready (dependance definitivement failed)
+  assert.equal(snap.run.status, "needs_human_review");
+});
+
+test("STOP ALL pendant une remediation en cours => arret propre, aucune tache ready/working/pending restante", async () => {
+  const projectDir = tempProjectDir();
+  const currentChild = { claude: null, codex: null };
+  const stopRequested = { claude: false, codex: false };
+  const busy = { claude: false, codex: false };
+  const backendCorrectionDeferred = deferred();
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal() };
+    // Ancre precise sur "Ta tache (type: ...) : <titre>." -- jamais une simple
+    // recherche du titre, qui apparaitrait AUSSI dans le resume des
+    // dependances d une tache avale (ex: le prompt de QA mentionne "Backend
+    // API" dans ce qui a deja ete fait par ses dependances).
+    if (prompt.includes("Ta tache (type: create) : Backend API")) {
+      fs.writeFileSync(path.join(projectDir, "backend.js"), "// v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Frontend UI")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA integration")) {
+      return { code: 0, output: FAILED_VERDICT_WITH_ISSUES };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : frontend.js")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// corrige", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : backend.js")) {
+      currentChild.claude = { kill: () => backendCorrectionDeferred.resolve({ code: 1, output: "", stoppedByUser: true }) };
+      return backendCorrectionDeferred.promise;
+    }
+    throw new Error(`prompt inattendu pendant STOP ALL : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce, currentChild, stopRequested, busy }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(14); // laisse la correction frontend se terminer et la correction backend demarrer/se bloquer
+
+  const midState = service.getState();
+  const backendCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("backend.js"));
+  assert.ok(backendCorrection, "la tache de correction backend aurait du etre creee");
+  assert.equal(backendCorrection.status, "working");
+
+  service.stopAll({ requestId: "stop-during-remediation" });
+  await settle(6);
+
+  const finalState = service.getState();
+  assert.equal(finalState.run.status, "stopped");
+  for (const t of finalState.tasks) {
+    assert.ok(!["ready", "working", "pending"].includes(t.status), `tache "${t.title}" est restee en etat ${t.status}`);
+  }
+});
+
+test("redemarrage pendant une remediation (correction working au moment du 'crash') => reconciliee, run regle a needs_human_review", async () => {
+  const projectDir = tempProjectDir();
+  const stateFile = tempStateFile();
+  const stuckForever = deferred(); // jamais resolue : simule un redemarrage serveur avant la reponse du CLI
+
+  const runOnceA = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal() };
+    // Ancre precise sur "Ta tache (type: ...) : <titre>." -- jamais une simple
+    // recherche du titre, qui apparaitrait AUSSI dans le resume des
+    // dependances d une tache avale (ex: le prompt de QA mentionne "Backend
+    // API" dans ce qui a deja ete fait par ses dependances).
+    if (prompt.includes("Ta tache (type: create) : Backend API")) {
+      fs.writeFileSync(path.join(projectDir, "backend.js"), "// v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Frontend UI")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA integration")) {
+      return { code: 0, output: FAILED_VERDICT_WITH_ISSUES };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : frontend.js")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// corrige", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : backend.js")) {
+      return stuckForever.promise;
+    }
+    throw new Error(`prompt inattendu (serviceA) : ${prompt.slice(0, 200)}`);
+  };
+
+  const serviceA = createTeamService(baseDeps({ projectDir, runOnce: runOnceA, stateFile }));
+  const proposal = await serviceA.analyze({ goal: "backend + frontend + qa" });
+  serviceA.start({ proposalId: proposal.proposalId });
+  await settle(14);
+
+  const midState = serviceA.getState();
+  const backendCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("backend.js"));
+  assert.ok(backendCorrection);
+  assert.equal(backendCorrection.status, "working"); // "crash" simule ici, jamais termine
+
+  // Nouveau service = nouveau "processus serveur" qui recharge le meme
+  // fichier d'etat : aucun appel CLI ne doit avoir lieu (choix conservateur
+  // au redemarrage, voir le plan section 5) — ce mock plante si on l'appelle.
+  const runOnceB = async () => {
+    throw new Error("aucun appel CLI ne doit avoir lieu au redemarrage (redemarrage conservateur)");
+  };
+  const serviceB = createTeamService(baseDeps({ projectDir, runOnce: runOnceB, stateFile }));
+  serviceB.init();
+
+  const finalState = serviceB.getState();
+  const reconciledTask = finalState.tasks.find((t) => t.id === backendCorrection.id);
+  assert.equal(reconciledTask.status, "failed");
+  assert.equal(reconciledTask.result.interrupted, true);
+  assert.equal(finalState.run.status, "needs_human_review");
+});

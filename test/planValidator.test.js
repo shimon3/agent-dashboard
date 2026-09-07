@@ -238,6 +238,59 @@ test("validateTaskResult echoue sans bloc taskResult exploitable", () => {
   assert.equal(validateTaskResult("{ pas du json valide du tout").ok, false);
 });
 
+test("validateTaskResult accepte et preserve un tableau issues[] valide", () => {
+  const raw = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "2 problemes d'integration detectes.",
+      issues: [
+        {
+          id: "issue-1",
+          severity: "high",
+          category: "integration",
+          description: "Frontend sends description but backend requires label",
+          files: ["public/js/app.js", "routes/expenses.js"],
+        },
+      ],
+      checks: [],
+    },
+  });
+  const result = validateTaskResult(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.issues.length, 1);
+  assert.equal(result.value.issues[0].id, "issue-1");
+  assert.equal(result.value.issues[0].severity, "high");
+  assert.deepEqual(result.value.issues[0].files, ["public/js/app.js", "routes/expenses.js"]);
+});
+
+test("validateTaskResult rejette TOUT le bloc si une issue contient un chemin suspect", () => {
+  const raw = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      issues: [{ id: "issue-1", description: "probleme", files: ["../../etc/passwd"] }],
+    },
+  });
+  const result = validateTaskResult(raw);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /suspect/);
+});
+
+test("validateTaskResult reste retro-compatible : issues absent => liste vide, pas d'erreur", () => {
+  const result = validateTaskResult('{"taskResult":{"verdict":"failed","summary":"echec, sans issues structurees."}}');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.issues, []);
+});
+
+test("validateTaskResult retombe sur severity=medium et category=general si absents/invalides", () => {
+  const raw = JSON.stringify({
+    taskResult: { verdict: "failed", issues: [{ id: "i1", description: "probleme", severity: "n-importe-quoi" }] },
+  });
+  const result = validateTaskResult(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.issues[0].severity, "medium");
+  assert.equal(result.value.issues[0].category, "general");
+});
+
 test("validateReviewVerdict accepte approved/changes_requested et rejette le reste", () => {
   assert.equal(validateReviewVerdict('{"verdict":"approved","comments":"ok"}').ok, true);
   assert.equal(validateReviewVerdict('{"verdict":"changes_requested"}').ok, true);

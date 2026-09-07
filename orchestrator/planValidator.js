@@ -259,6 +259,49 @@ function validateReviewVerdict(rawText) {
 }
 
 const TASK_RESULT_VERDICTS = ["passed", "failed", "blocked"];
+const ISSUE_SEVERITIES = ["low", "medium", "high", "critical"];
+
+// Valide le tableau optionnel "issues" d'un taskResult (verdict "failed") —
+// voir le plan P1.1. Absent ou vide : valide, liste vide (retro-compatible
+// avec le format taskResult deja en prod, sans issues). Present : CHAQUE
+// issue doit avoir un id unique et une description ; ses fichiers sont
+// revalides avec la MEME garde anti path-traversal que la proposition
+// d'equipe initiale. "severity" est une priorite indicative (repli sur
+// "medium" si absente/hors enum, jamais un motif de rejet) ; "category"
+// est une chaine libre, jamais interpretee par du pattern-matching. Toute
+// issue malformee rejette la validation ENTIERE (meme politique stricte
+// que le reste du fichier) : mieux vaut traiter tout le taskResult comme
+// inexploitable que de laisser passer un chemin suspect ou une correction
+// fantome batie sur une donnee a moitie valide.
+function validateIssues(rawIssues) {
+  if (!Array.isArray(rawIssues) || !rawIssues.length) return { ok: true, value: [] };
+  const seenIds = new Set();
+  const issues = [];
+  for (const raw of rawIssues) {
+    if (!isPlainObject(raw)) return { ok: false, error: "Une issue doit etre un objet." };
+    const id = isNonEmptyString(raw.id) ? raw.id.trim() : null;
+    if (!id || seenIds.has(id)) {
+      return { ok: false, error: `Id d'issue invalide ou duplique: ${JSON.stringify(raw.id)}` };
+    }
+    const description = isNonEmptyString(raw.description) ? raw.description.trim() : null;
+    if (!description) return { ok: false, error: `description manquante pour l'issue ${id}` };
+    const rawFiles = Array.isArray(raw.files) ? raw.files : [];
+    for (const f of rawFiles) {
+      if (!looksLikeSafeRelativePath(f)) {
+        return { ok: false, error: `Chemin de fichier suspect dans l'issue ${id}: ${JSON.stringify(f)}` };
+      }
+    }
+    seenIds.add(id);
+    issues.push({
+      id,
+      severity: ISSUE_SEVERITIES.includes(raw.severity) ? raw.severity : "medium",
+      category: isNonEmptyString(raw.category) ? raw.category.trim() : "general",
+      description,
+      files: rawFiles,
+    });
+  }
+  return { ok: true, value: issues };
+}
 
 // Verdict FONCTIONNEL d'une tache verify/command — distinct du succes
 // TECHNIQUE du processus CLI (exitCode). Un exitCode 0 dit seulement "le CLI
@@ -278,12 +321,15 @@ function validateTaskResult(rawText) {
   if (!verdict) {
     return { ok: false, error: `verdict invalide ou manquant dans taskResult: ${JSON.stringify(taskResult.verdict)}` };
   }
+  const issuesResult = validateIssues(taskResult.issues);
+  if (!issuesResult.ok) return issuesResult;
   return {
     ok: true,
     value: {
       verdict,
       summary: isNonEmptyString(taskResult.summary) ? taskResult.summary.trim() : "",
       checks: Array.isArray(taskResult.checks) ? taskResult.checks : [],
+      issues: issuesResult.value,
     },
   };
 }
@@ -291,6 +337,7 @@ function validateTaskResult(rawText) {
 module.exports = {
   MAX_AGENTS_DEFAULT,
   TASK_RESULT_VERDICTS,
+  ISSUE_SEVERITIES,
   extractJsonObject,
   looksLikeSafeRelativePath,
   validateTeamProposal,
