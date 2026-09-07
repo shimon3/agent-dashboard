@@ -10,6 +10,24 @@ function showError(message) {
   errorBanner.hidden = false;
 }
 
+// --- Bascule Chat / Orchestration -------------------------------------------
+// "Fichiers touches" et "Debogage" restent en dehors des deux onglets (voir
+// index.html) : ils sont utiles peu importe le mode actif, le chat pouvant
+// lui aussi ecrire des fichiers.
+const modeViews = { chat: document.getElementById("modeChat"), orch: document.getElementById("modeOrch") };
+const modeTabs = { chat: document.getElementById("modeTabChat"), orch: document.getElementById("modeTabOrch") };
+
+function setMode(mode) {
+  for (const key of Object.keys(modeViews)) {
+    modeViews[key].hidden = key !== mode;
+    modeTabs[key].classList.toggle("active", key === mode);
+    modeTabs[key].setAttribute("aria-selected", key === mode);
+  }
+}
+
+modeTabs.chat.addEventListener("click", () => setMode("chat"));
+modeTabs.orch.addEventListener("click", () => setMode("orch"));
+
 const consoles = {
   claude: document.getElementById("console-claude"),
   codex: document.getElementById("console-codex"),

@@ -53,6 +53,12 @@
 <main class="layout">
   <div class="workspace">
 
+  <div class="mode-tabs" role="tablist" aria-label="Mode de travail">
+    <button type="button" class="mode-tab active" id="modeTabChat" role="tab" aria-selected="true" aria-controls="modeChat" data-mode="chat">Chat</button>
+    <button type="button" class="mode-tab" id="modeTabOrch" role="tab" aria-selected="false" aria-controls="modeOrch" data-mode="orch">Orchestration</button>
+  </div>
+
+  <div class="mode-view" id="modeChat" role="tabpanel" aria-labelledby="modeTabChat">
   <section class="chat-panel">
     <div class="chat-head">
       <div class="target-pills" role="radiogroup" aria-label="Agent avec qui discuter">
@@ -69,7 +75,9 @@
       <button id="chatSend" class="btn-primary">Envoyer</button>
     </div>
   </section>
+  </div>
 
+  <div class="mode-view" id="modeOrch" role="tabpanel" aria-labelledby="modeTabOrch" hidden>
   <section class="composer">
     <h3 class="composer-title">Orchestration automatique</h3>
     <label class="composer-label" for="promptInput">Objectif global a atteindre</label>
@@ -124,6 +132,7 @@
     <h3>Compte-rendu du maitre</h3>
     <p class="review-text" id="reviewText"></p>
   </section>
+  </div>
 
   <section class="activity">
     <h3>Fichiers touches dans le dossier</h3>
