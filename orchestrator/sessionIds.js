@@ -1,0 +1,135 @@
+// orchestrator/sessionIds.js — identite de session CLI par agent, jamais
+// par provider. Verifie via `claude --help` / `codex exec resume --help`
+// reels (voir le plan) : Claude accepte --session-id <uuid> a la creation et
+// --resume <uuid> ensuite ; Codex n'assigne pas d'id a la creation mais son
+// session_id est lisible en clair sur la 1ere ligne de son fichier
+// ~/.codex/sessions/**/*.jsonl.
+//
+// La detection des flags est DYNAMIQUE et mise en cache en memoire (jamais
+// persistee) : une CLI installee peut changer de version pendant que le
+// serveur ne tourne pas, donc on ne suppose jamais qu'un flag restera
+// present pour toujours. Si la sonde ne trouve pas ce qui est attendu, on
+// retombe sur le comportement historique (--continue / resume --last) sans
+// planter. AUCUNE fonction ici n'appelle reellement claude/codex par
+// defaut : `probe` est toujours injecte par l'appelant (server.js branchera
+// dessus en M3 avec runQuick ; les tests injectent un mock).
+
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const crypto = require("crypto");
+
+const capabilityCache = new Map(); // provider -> { sessionById }
+
+async function detectCapabilities(provider, probe) {
+  if (capabilityCache.has(provider)) return capabilityCache.get(provider);
+
+  let caps = { sessionById: false };
+  try {
+    if (provider === "claude") {
+      const res = await probe("claude", ["--help"]);
+      const output = res?.output || "";
+      caps = { sessionById: /--session-id\b/.test(output) && /--resume\b/.test(output) };
+    } else if (provider === "codex") {
+      const res = await probe("codex", ["exec", "resume", "--help"]);
+      const output = res?.output || "";
+      caps = { sessionById: /SESSION_ID/.test(output) };
+    }
+  } catch {
+    caps = { sessionById: false };
+  }
+
+  capabilityCache.set(provider, caps);
+  return caps;
+}
+
+// Reserve aux tests (et a un futur bouton "redetecter" cote UI) : oublie le
+// resultat mis en cache pour reforcer une sonde reelle au prochain appel.
+function clearCapabilityCache() {
+  capabilityCache.clear();
+}
+
+// Claude : id assigne PAR NOUS des la creation. L'unicite vient de
+// crypto.randomUUID(), mais l'isolation reelle (deux runs qui ne se
+// marchent jamais dessus) vient du fait que cet id est toujours utilise
+// avec le sessionKey complet de l'agent (projectId::runId::provider::...,
+// voir agentModel.js) — jamais tout seul.
+function issueClaudeSessionId() {
+  return crypto.randomUUID();
+}
+
+function defaultListSessionFiles(dir) {
+  const out = [];
+  function walk(d) {
+    let entries;
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name.endsWith(".jsonl")) out.push(full);
+    }
+  }
+  walk(dir);
+  return out;
+}
+
+// Codex ne permet pas d'assigner un id a la creation : on le decouvre apres
+// coup en cherchant, parmi les fichiers de session recents, celui dont la
+// meta de premiere ligne correspond a CE projectDir (isolation : un fichier
+// d'un autre projet ne peut jamais etre pris par erreur, meme s'il est plus
+// recent). `since` ecarte tout fichier anterieur au lancement de l'appel
+// (evite de reprendre une vieille session du meme dossier). Toutes les
+// dependances IO sont injectables pour ne jamais toucher le vrai disque
+// dans les tests.
+function discoverCodexSessionId(
+  projectDir,
+  { since, sessionsDir, listSessionFiles, readFile, statFile } = {}
+) {
+  const dir = sessionsDir || path.join(os.homedir(), ".codex", "sessions");
+  const list = listSessionFiles || defaultListSessionFiles;
+  const read = readFile || ((f) => fs.readFileSync(f, "utf8"));
+  const stat = statFile || ((f) => fs.statSync(f));
+  const root = path.resolve(projectDir);
+
+  let best = null;
+  for (const file of list(dir)) {
+    let fileStat;
+    try {
+      fileStat = stat(file);
+    } catch {
+      continue;
+    }
+    if (since && fileStat.mtimeMs < since) continue;
+
+    let firstLine;
+    try {
+      firstLine = read(file).split("\n", 1)[0];
+    } catch {
+      continue;
+    }
+    let meta;
+    try {
+      meta = JSON.parse(firstLine);
+    } catch {
+      continue;
+    }
+    const sessionId = meta?.payload?.session_id;
+    const cwd = meta?.payload?.cwd;
+    if (!sessionId || !cwd || path.resolve(cwd) !== root) continue;
+
+    if (!best || fileStat.mtimeMs > best.mtimeMs) best = { sessionId, mtimeMs: fileStat.mtimeMs };
+  }
+  return best ? best.sessionId : null;
+}
+
+module.exports = {
+  detectCapabilities,
+  clearCapabilityCache,
+  issueClaudeSessionId,
+  discoverCodexSessionId,
+  defaultListSessionFiles,
+};

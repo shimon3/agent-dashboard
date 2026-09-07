@@ -1,0 +1,73 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { logEvent, logDecision, getEvents, loadEvents, onEvent, clearAll, MAX_EVENTS } = require("../orchestrator/decisions");
+
+test.beforeEach(() => clearAll());
+
+test("logEvent cree une entree horodatee avec un id unique", () => {
+  const entry = logEvent("run-1", "task_started", { taskId: "t1" });
+  assert.ok(entry.id);
+  assert.equal(entry.runId, "run-1");
+  assert.equal(entry.type, "task_started");
+  assert.deepEqual(entry.payload, { taskId: "t1" });
+  assert.ok(entry.time > 0);
+});
+
+test("logDecision pose type: decision avec message et categorie", () => {
+  const entry = logDecision("run-1", "Security Reviewer cree car authentification detectee.", "team_creation");
+  assert.equal(entry.type, "decision");
+  assert.equal(entry.payload.message, "Security Reviewer cree car authentification detectee.");
+  assert.equal(entry.payload.category, "team_creation");
+});
+
+test("logDecision retombe sur la categorie 'info' par defaut", () => {
+  const entry = logDecision("run-1", "Message sans categorie.");
+  assert.equal(entry.payload.category, "info");
+});
+
+test("getEvents filtre par runId, ou renvoie tout si non precise", () => {
+  logEvent("run-1", "task_started", {});
+  logEvent("run-2", "task_started", {});
+  logEvent("run-1", "task_completed", {});
+  assert.equal(getEvents("run-1").length, 2);
+  assert.equal(getEvents("run-2").length, 1);
+  assert.equal(getEvents().length, 3);
+});
+
+test("le journal est borne a MAX_EVENTS (les plus anciens sont perdus en premier)", () => {
+  for (let i = 0; i < MAX_EVENTS + 5; i++) logEvent(null, "tick", { i });
+  const all = getEvents();
+  assert.equal(all.length, MAX_EVENTS);
+  assert.equal(all[0].payload.i, 5); // les 5 plus vieux (i=0..4) ont ete evinces
+  assert.equal(all[all.length - 1].payload.i, MAX_EVENTS + 4);
+});
+
+test("onEvent notifie les abonnes a chaque nouvel evenement, et le desabonnement fonctionne", () => {
+  const received = [];
+  const unsubscribe = onEvent((entry) => received.push(entry.type));
+  logEvent(null, "task_queued", {});
+  unsubscribe();
+  logEvent(null, "task_started", {});
+  assert.deepEqual(received, ["task_queued"]);
+});
+
+test("un abonne qui leve une exception ne casse pas la journalisation", () => {
+  onEvent(() => {
+    throw new Error("abonne casse");
+  });
+  assert.doesNotThrow(() => logEvent(null, "task_queued", {}));
+  assert.equal(getEvents().length, 1);
+});
+
+test("loadEvents reprend un journal persiste sans le rediffuser aux abonnes", () => {
+  const received = [];
+  onEvent((entry) => received.push(entry));
+  loadEvents([{ id: "old-1", runId: "run-1", time: 1, type: "decision", payload: {} }]);
+  assert.equal(getEvents().length, 1);
+  assert.equal(received.length, 0);
+});
+
+test("loadEvents ignore une valeur non-tableau et repart d'un journal vide", () => {
+  loadEvents("pas un tableau");
+  assert.deepEqual(getEvents(), []);
+});

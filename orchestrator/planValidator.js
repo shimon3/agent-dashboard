@@ -1,0 +1,227 @@
+// orchestrator/planValidator.js — ne fait JAMAIS confiance a un JSON genere
+// par un LLM. Deux couches : extraction tolerante du JSON depuis un texte
+// bruyant (extractJsonObject), puis validation stricte des valeurs (enums,
+// whitelist de permissions, dependances = ids reels sans cycle, plafond
+// d'agents). Le scan d'extraction est une nouvelle copie du meme algorithme
+// que tryParseSubtasks dans server.js (comptage d'accolades, en repartant de
+// la derniere ouvrante vers la premiere) — dupliquee plutot qu'extraite de
+// server.js pour ne prendre AUCUN risque de regression sur le mode
+// maitre/esclave existant, qui reste intouche.
+
+const path = require("path");
+const { PROVIDERS, sanitizePermissions } = require("./agentModel");
+const { detectCycle } = require("./taskManager");
+
+const MAX_AGENTS_DEFAULT = 5;
+
+function isNonEmptyString(v) {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+// Cherche un objet JSON exploitable dans un texte, en comptant les accolades
+// (pas juste "premiere { ... derniere }") : un CLI peut journaliser un long
+// deroule (bannieres, diffs, commandes) avant sa reponse finale, qui peut
+// contenir ses propres accolades sans rapport avec le JSON demande.
+//
+// IMPORTANT : un objet JSON.parse-able avec succes peut tres bien etre un
+// sous-objet IMBRIQUE dans la vraie reponse (ex: un agent ou une tache pris
+// isolement, a l'interieur du plan complet) — un simple "premier parse qui
+// reussit" attraperait ce fragment au lieu du plan entier. Le `predicate`
+// (obligatoire pour un usage fiable) verifie la FORME attendue de l'objet
+// (ex: "a bien une cle complexity") pour ignorer ces fragments et continuer
+// a remonter jusqu'a l'objet englobant qui a vraiment cette forme.
+function extractJsonObject(text, predicate) {
+  const full = text || "";
+  const matches = typeof predicate === "function" ? predicate : () => true;
+  const starts = [];
+  for (let i = 0; i < full.length; i++) if (full[i] === "{") starts.push(i);
+  for (let s = starts.length - 1; s >= 0; s--) {
+    const start = starts[s];
+    let depth = 0;
+    for (let i = start; i < full.length; i++) {
+      if (full[i] === "{") depth++;
+      else if (full[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(full.slice(start, i + 1));
+            if (matches(parsed)) return parsed;
+          } catch {
+            // accolade fermante trouvee mais contenu invalide : on essaie
+            // l'accolade ouvrante precedente.
+          }
+          break;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+// Garde structurelle anti path-traversal, AVANT meme de connaitre projectDir
+// (la resolution complete refaite au moment de la reservation reelle, voir
+// fileLocks.resolveInsideProject) : rejette tout chemin absolu ou contenant
+// un segment "..".
+function looksLikeSafeRelativePath(f) {
+  if (!isNonEmptyString(f)) return false;
+  if (path.isAbsolute(f)) return false;
+  if (f.split(/[\\/]/).includes("..")) return false;
+  return true;
+}
+
+function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) {
+  const obj = extractJsonObject(
+    rawText,
+    (o) => isPlainObject(o) && "complexity" in o && Array.isArray(o.agents)
+  );
+  if (!obj) {
+    return { ok: false, error: "Aucun JSON exploitable dans la reponse du LLM." };
+  }
+
+  const complexity = obj.complexity === "simple" || obj.complexity === "complex" ? obj.complexity : null;
+  if (!complexity) {
+    return { ok: false, error: `complexity invalide ou manquante: ${JSON.stringify(obj.complexity)}` };
+  }
+
+  if (!Array.isArray(obj.agents) || !obj.agents.length) {
+    return { ok: false, error: "Aucun agent propose." };
+  }
+  if (obj.agents.length > maxAgents) {
+    return { ok: false, error: `Trop d'agents proposes (${obj.agents.length} > ${maxAgents}).` };
+  }
+
+  const agentIds = new Set();
+  const agents = [];
+  for (const raw of obj.agents) {
+    const id = isNonEmptyString(raw?.id) ? raw.id.trim() : null;
+    const role = isNonEmptyString(raw?.role) ? raw.role.trim() : null;
+    const provider = raw?.provider;
+    if (!id || agentIds.has(id)) {
+      return { ok: false, error: `Id d'agent invalide ou duplique: ${JSON.stringify(raw?.id)}` };
+    }
+    if (!role) return { ok: false, error: `Role d'agent manquant pour ${id}` };
+    if (!PROVIDERS.includes(provider)) {
+      return { ok: false, error: `Provider invalide pour l'agent ${id}: ${JSON.stringify(provider)}` };
+    }
+    agentIds.add(id);
+    agents.push({
+      id,
+      role,
+      name: isNonEmptyString(raw?.name) ? raw.name.trim() : role,
+      provider,
+      objective: isNonEmptyString(raw?.objective) ? raw.objective.trim() : "",
+      permissions: sanitizePermissions(raw?.permissions, role),
+    });
+  }
+
+  if (!Array.isArray(obj.tasks) || !obj.tasks.length) {
+    return { ok: false, error: "Aucune tache proposee." };
+  }
+
+  const taskIds = new Set();
+  const tasks = [];
+  for (const raw of obj.tasks) {
+    const id = isNonEmptyString(raw?.id) ? raw.id.trim() : null;
+    const title = isNonEmptyString(raw?.title) ? raw.title.trim() : null;
+    if (!id || taskIds.has(id)) {
+      return { ok: false, error: `Id de tache invalide ou duplique: ${JSON.stringify(raw?.id)}` };
+    }
+    if (!title) return { ok: false, error: `Titre manquant pour la tache ${id}` };
+    if (!isNonEmptyString(raw?.assignedAgentId) || !agentIds.has(raw.assignedAgentId)) {
+      return { ok: false, error: `assignedAgentId invalide pour la tache ${id}: ${JSON.stringify(raw?.assignedAgentId)}` };
+    }
+    const dependencies = Array.isArray(raw?.dependencies) ? raw.dependencies.filter(isNonEmptyString) : [];
+    const rawFiles = Array.isArray(raw?.files) ? raw.files : [];
+    for (const f of rawFiles) {
+      if (!looksLikeSafeRelativePath(f)) {
+        return { ok: false, error: `Chemin de fichier suspect dans la tache ${id}: ${JSON.stringify(f)}` };
+      }
+    }
+    taskIds.add(id);
+    tasks.push({
+      id,
+      title,
+      description: isNonEmptyString(raw?.description) ? raw.description.trim() : "",
+      assignedAgentId: raw.assignedAgentId,
+      dependencies,
+      files: rawFiles,
+    });
+  }
+
+  for (const t of tasks) {
+    for (const dep of t.dependencies) {
+      if (!taskIds.has(dep)) {
+        return { ok: false, error: `Dependance inconnue: la tache ${t.id} depend de ${dep} qui n'existe pas.` };
+      }
+    }
+  }
+
+  const cycle = detectCycle(tasks.map((t) => ({ id: t.id, dependencies: t.dependencies })));
+  if (cycle) {
+    return { ok: false, error: `Cycle de dependances detecte: ${cycle.join(" -> ")}` };
+  }
+
+  // Deux taches assignees a des agents DIFFERENTS ne doivent jamais
+  // revendiquer le meme fichier : meme avec des dependances correctes,
+  // rien ne garantit qu'elles ne finiront pas par tourner "en meme temps"
+  // du point de vue du dispositif de verrouillage (fileLocks.js accepte deja
+  // la reservation par la MEME tache/agent, mais deux agents differents sur
+  // le meme fichier est un vrai risque de conflit d'ecriture a rejeter au
+  // moment du plan, pas seulement au moment de l'execution.
+  const fileOwner = new Map(); // fichier -> assignedAgentId
+  for (const t of tasks) {
+    for (const f of t.files) {
+      const owner = fileOwner.get(f);
+      if (owner && owner !== t.assignedAgentId) {
+        return {
+          ok: false,
+          error: `Fichier revendique par deux agents differents: ${f} (${owner} et ${t.assignedAgentId})`,
+        };
+      }
+      fileOwner.set(f, t.assignedAgentId);
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      complexity,
+      reason: isNonEmptyString(obj.reason) ? obj.reason.trim() : "",
+      agents,
+      tasks,
+    },
+  };
+}
+
+// Verdict d'une revue (Agent B review Agent A) — schema minimal pour le
+// modele de donnees P0 ; le cablage reel de la boucle de revue est P1, mais
+// le validateur est pret et teste des maintenant.
+function validateReviewVerdict(rawText) {
+  const obj = extractJsonObject(rawText, (o) => isPlainObject(o) && "verdict" in o);
+  if (!obj) {
+    return { ok: false, error: "Aucun JSON exploitable dans la reponse du reviewer." };
+  }
+  const verdict = obj.verdict === "approved" || obj.verdict === "changes_requested" ? obj.verdict : null;
+  if (!verdict) {
+    return { ok: false, error: `verdict invalide ou manquant: ${JSON.stringify(obj.verdict)}` };
+  }
+  return {
+    ok: true,
+    value: {
+      verdict,
+      comments: isNonEmptyString(obj.comments) ? obj.comments.trim() : "",
+    },
+  };
+}
+
+module.exports = {
+  MAX_AGENTS_DEFAULT,
+  extractJsonObject,
+  looksLikeSafeRelativePath,
+  validateTeamProposal,
+  validateReviewVerdict,
+};

@@ -1,0 +1,643 @@
+// Aucun test ici n'invoque reellement claude/codex : runOnce/checkClaudeAuth/
+// checkCodexAuth sont toujours des mocks. Le dossier de projet est un vrai
+// dossier temporaire (pour que les verifications projectDir passent), pas le
+// dossier reel de l'utilisateur.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+
+const { createTeamService } = require("../orchestrator/teamService");
+const decisions = require("../orchestrator/decisions");
+const fileLocks = require("../orchestrator/fileLocks");
+
+const tick = () => new Promise((r) => setImmediate(r));
+async function settle(times = 3) {
+  for (let i = 0; i < times; i++) await tick();
+}
+
+// apiError() met le code dans err.apiCode, pas dans le texte du message
+// (server.js s'en sert separement pour construire {ok:false, code, message})
+// : ces helpers verifient le CODE, pas une correspondance de texte fragile.
+function throwsWithCode(fn, code) {
+  assert.throws(fn, (err) => {
+    assert.equal(err.apiCode, code, `attendu code=${code}, recu code=${err.apiCode} (message: ${err.message})`);
+    return true;
+  });
+}
+
+async function rejectsWithCode(promise, code) {
+  await assert.rejects(promise, (err) => {
+    assert.equal(err.apiCode, code, `attendu code=${code}, recu code=${err.apiCode} (message: ${err.message})`);
+    return true;
+  });
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => (resolve = res));
+  return { promise, resolve };
+}
+
+function tempProjectDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "team-svc-project-"));
+}
+function tempStateFile() {
+  return path.join(os.tmpdir(), `team-svc-state-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+}
+
+function makeQueuedRunOnce(handlers) {
+  let i = 0;
+  const calls = [];
+  const fn = async (provider, prompt, tools, continueSession) => {
+    calls.push({ provider, prompt, tools, continueSession });
+    if (i >= handlers.length) throw new Error(`runOnce appele plus de fois que prevu (appel n°${calls.length})`);
+    return handlers[i++](provider, prompt, tools, continueSession);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+const SIMPLE_PROPOSAL = JSON.stringify({
+  complexity: "simple",
+  reason: "Une seule tache suffit pour cet objectif.",
+  agents: [{ id: "a1", role: "backend", provider: "codex", objective: "Ecrire le fichier" }],
+  tasks: [{ id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files: ["out.txt"] }],
+});
+
+const COMPLEX_PROPOSAL = JSON.stringify({
+  complexity: "complex",
+  reason: "Plusieurs competences necessaires.",
+  agents: [
+    { id: "a1", role: "backend", provider: "codex", objective: "API" },
+    { id: "a2", role: "frontend", provider: "claude", objective: "UI" },
+  ],
+  tasks: [
+    { id: "t1", title: "API", assignedAgentId: "a1", dependencies: [], files: ["api.js"] },
+    { id: "t2", title: "UI", assignedAgentId: "a2", dependencies: [], files: ["ui.js"] },
+  ],
+});
+
+function baseDeps(overrides = {}) {
+  const projectDir = overrides.projectDir || tempProjectDir();
+  return {
+    getProjectDir: () => projectDir,
+    detectAuthError: () => null,
+    checkClaudeAuth: async () => ({ connected: true }),
+    checkCodexAuth: async () => ({ connected: true }),
+    busy: { claude: false, codex: false },
+    currentChild: { claude: null, codex: null },
+    stopRequested: { claude: false, codex: false },
+    broadcast: () => {},
+    logDebug: () => {},
+    stateFile: tempStateFile(),
+    dispatcherRetryIntervalMs: 10,
+    ...overrides,
+  };
+}
+
+test.beforeEach(() => {
+  decisions.clearAll();
+  fileLocks.clearAll();
+});
+
+// --- analyze ----------------------------------------------------------------
+
+test("analyze rejette un objectif vide", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  await rejectsWithCode(service.analyze({ goal: "   " }), "INVALID_GOAL");
+});
+
+test("analyze rejette un plannerProvider invalide", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  await rejectsWithCode(service.analyze({ goal: "construis un site", plannerProvider: "gpt4" }), "INVALID_PROVIDER");
+});
+
+test("analyze rejette un projectDir invalide", async () => {
+  const service = createTeamService(
+    baseDeps({ projectDir: "C:\\ce\\dossier\\n-existe\\pas\\du\\tout", runOnce: makeQueuedRunOnce([]) })
+  );
+  await rejectsWithCode(service.analyze({ goal: "construis un site" }), "PROJECT_DIR_INVALID");
+});
+
+test("analyze rejette si le provider planificateur n'est pas connecte", async () => {
+  const service = createTeamService(
+    baseDeps({ checkCodexAuth: async () => ({ connected: false }), runOnce: makeQueuedRunOnce([]) })
+  );
+  await rejectsWithCode(service.analyze({ goal: "construis un site", plannerProvider: "codex" }), "PROVIDER_UNAVAILABLE");
+});
+
+test("analyze rejette une reponse LLM sans JSON exploitable", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: "je n'ai pas compris la consigne" })]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  await rejectsWithCode(service.analyze({ goal: "construis un site" }), "INVALID_PLAN");
+});
+
+test("analyze rejette un plan avec provider/role invalide cote LLM", async () => {
+  const bad = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "gpt4" }],
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "a1" }],
+  });
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: bad })]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  await rejectsWithCode(service.analyze({ goal: "construis un site" }), "INVALID_PLAN");
+});
+
+test("analyze accepte un objectif simple et renvoie une proposition validee", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const result = await service.analyze({ goal: "ecris un fichier", requestId: "r1" });
+  assert.ok(result.proposalId);
+  assert.equal(result.requestId, "r1");
+  assert.equal(result.proposal.complexity, "simple");
+  assert.equal(result.proposal.agents.length, 1);
+});
+
+test("analyze accepte un objectif complexe avec plusieurs agents/providers", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: COMPLEX_PROPOSAL })]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const result = await service.analyze({ goal: "construis une appli complete" });
+  assert.equal(result.proposal.complexity, "complex");
+  assert.equal(result.proposal.agents.length, 2);
+  assert.deepEqual(result.proposal.agents.map((a) => a.provider).sort(), ["claude", "codex"]);
+});
+
+// --- start --------------------------------------------------------------
+
+test("start rejette un proposalId inconnu", () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  throwsWithCode(() => service.start({ proposalId: "fantome" }), "PROPOSAL_NOT_FOUND");
+});
+
+test("start rejette une proposition perimee (remplacee par un nouvel analyze)", async () => {
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const first = await service.analyze({ goal: "premier objectif" });
+  await service.analyze({ goal: "deuxieme objectif" }); // remplace la proposition stockee pour ce projet
+  throwsWithCode(() => service.start({ proposalId: first.proposalId }), "PROPOSAL_NOT_FOUND");
+});
+
+test("start rejette une proposition faite pour un AUTRE dossier de projet", async () => {
+  const dirA = tempProjectDir();
+  const dirB = tempProjectDir();
+  let currentDir = dirA;
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const service = createTeamService(baseDeps({ getProjectDir: () => currentDir, runOnce }));
+
+  const proposal = await service.analyze({ goal: "objectif pour le projet A" });
+  currentDir = dirB; // l'utilisateur change de dossier de projet apres l'analyse
+  throwsWithCode(() => service.start({ proposalId: proposal.proposalId }), "PROPOSAL_NOT_FOUND");
+});
+
+test("start cree agents/taches et refuse un second lancement pendant qu'un run est actif", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+    async () => blocker.promise, // la tache reste "working" indefiniment pour ce test
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }), // planificateur du 2e analyze() plus bas
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  const started = service.start({ proposalId: proposal.proposalId, requestId: "start-1" });
+  assert.equal(started.agents.length, 1);
+  assert.equal(started.tasks.length, 1);
+
+  throwsWithCode(() => service.start({ proposalId: proposal.proposalId }), "PROPOSAL_NOT_FOUND"); // deja consommee
+  const secondProposal = await service.analyze({ goal: "un autre objectif" });
+  throwsWithCode(() => service.start({ proposalId: secondProposal.proposalId }), "TEAM_ALREADY_RUNNING");
+
+  blocker.resolve({ code: 0, output: "fini" });
+  await settle();
+});
+
+// --- execution : dependances, parallelisme inter-providers ----------------
+
+test("une tache attend que sa dependance soit completed avant de demarrer", async () => {
+  const order = [];
+  const proposalWithDep = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [
+      { id: "t1", title: "Etape 1", assignedAgentId: "a1", dependencies: [], files: ["a.txt"] },
+      { id: "t2", title: "Etape 2", assignedAgentId: "a1", dependencies: ["t1"], files: ["b.txt"] },
+    ],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposalWithDep }),
+    async () => {
+      order.push("t1");
+      return { code: 0, output: "ok" };
+    },
+    async () => {
+      order.push("t2");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "deux etapes" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  assert.deepEqual(order, ["t1", "t2"]);
+  assert.equal(service.getState().run.status, "done");
+});
+
+test("deux agents de providers differents executent leurs taches en parallele (aucun ne bloque l'autre)", async () => {
+  const dCodex = deferred();
+  const dClaude = deferred();
+  const order = [];
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: COMPLEX_PROPOSAL }),
+    async (provider) => {
+      order.push(`${provider}-start`);
+      const res = provider === "codex" ? await dCodex.promise : await dClaude.promise;
+      order.push(`${provider}-end`);
+      return res;
+    },
+    async (provider) => {
+      order.push(`${provider}-start`);
+      const res = provider === "codex" ? await dCodex.promise : await dClaude.promise;
+      order.push(`${provider}-end`);
+      return res;
+    },
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "deux fronts" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+  assert.deepEqual(order.sort(), ["claude-start", "codex-start"]); // les deux ont demarre sans s'attendre
+
+  dCodex.resolve({ code: 0, output: "ok" });
+  dClaude.resolve({ code: 0, output: "ok" });
+  await settle(6);
+  assert.equal(service.getState().run.status, "done");
+});
+
+test("un agent Equipe ne demarre pas tant que busy[provider] indique un chat en cours (meme provider)", async () => {
+  const busy = { claude: false, codex: true }; // un chat codex est deja en cours
+  const started = [];
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+    async () => {
+      started.push("task");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ runOnce, busy, dispatcherRetryIntervalMs: 10 }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+  assert.deepEqual(started, []); // bloque par busy.codex
+
+  busy.codex = false; // le chat se termine
+  await new Promise((r) => setTimeout(r, 40)); // laisse le retry du dispatcher (10ms) se declencher
+  await settle();
+  assert.deepEqual(started, ["task"]);
+});
+
+test("un fichier est verrouille pendant l'execution de sa tache puis libere apres", async () => {
+  const gate = deferred();
+  let lockedDuring = null;
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+    async () => {
+      await gate.promise;
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const projectDir = tempProjectDir();
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+  lockedDuring = fileLocks.isLocked(projectDir, "out.txt");
+  gate.resolve();
+  await settle(6);
+  assert.equal(lockedDuring, true);
+  assert.equal(fileLocks.isLocked(projectDir, "out.txt"), false);
+});
+
+// --- getState -------------------------------------------------------------
+
+test("getState renvoie null run pour un projet sans historique", () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  const snap = service.getState();
+  assert.equal(snap.run, null);
+  assert.deepEqual(snap.agents, []);
+  assert.deepEqual(snap.tasks, []);
+});
+
+// --- stopRun / stopAll ------------------------------------------------------
+
+test("stopRun sans run actif est un no-op idempotent", () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  const result = service.stopRun({ requestId: "r1" });
+  assert.equal(result.stopped, false);
+  assert.equal(result.alreadyStopped, true);
+});
+
+test("stopRun pendant une tache en cours la marque failed+interrupted, jamais working", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+    async () => blocker.promise,
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+
+  assert.equal(service.getState().tasks[0].status, "working");
+  const result = service.stopRun({ requestId: "stop-1" });
+  assert.equal(result.stopped, true);
+  assert.equal(result.tasksInterrupted, 1);
+
+  const snap = service.getState();
+  assert.equal(snap.tasks[0].status, "failed");
+  assert.equal(snap.tasks[0].result.interrupted, true);
+  assert.equal(snap.run.status, "stopped");
+
+  // Un second stopRun est idempotent : plus rien n'est actif.
+  const again = service.stopRun({ requestId: "stop-2" });
+  assert.equal(again.alreadyStopped, true);
+
+  blocker.resolve({ code: 0, output: "trop tard" }); // laisse la promesse en cours se terminer proprement
+  await settle();
+});
+
+test("STOP ALL pendant une tache Equipe reellement en cours la marque failed+interrupted (jamais working)", async () => {
+  const currentChild = { claude: null, codex: null };
+  const stopRequested = { claude: false, codex: false };
+  const busy = { claude: false, codex: false };
+  const taskDeferred = deferred();
+
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+    async (provider) => {
+      // Reproduit le comportement du vrai runOnce : pose currentChild, et
+      // kill() resout avec stoppedByUser: true (voir server.js).
+      busy[provider] = true;
+      currentChild[provider] = {
+        kill: () => taskDeferred.resolve({ code: 1, output: "", stoppedByUser: true }),
+      };
+      const res = await taskDeferred.promise;
+      busy[provider] = false;
+      currentChild[provider] = null;
+      return res;
+    },
+  ]);
+
+  const service = createTeamService(baseDeps({ runOnce, currentChild, stopRequested, busy }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+
+  assert.equal(service.getState().tasks[0].status, "working");
+
+  const stopResult = service.stopAll({ requestId: "stop-all-1" });
+  assert.deepEqual(stopResult.killedProcesses, ["codex"]);
+  assert.equal(stopRequested.codex, true);
+
+  await settle(6); // laisse le kill() se propager a travers executeTask()
+
+  const snap = service.getState();
+  assert.equal(snap.tasks[0].status, "failed");
+  assert.equal(snap.tasks[0].result.interrupted, true);
+  assert.notEqual(snap.tasks[0].status, "working");
+  assert.equal(snap.run.status, "stopped");
+
+  // Idempotence : un second STOP ALL ne trouve plus rien a arreter.
+  const secondStop = service.stopAll({ requestId: "stop-all-2" });
+  assert.deepEqual(secondStop.killedProcesses, []);
+  assert.equal(secondStop.runsInterrupted, 0);
+  assert.equal(secondStop.tasksInterrupted, 0);
+});
+
+test("STOP ALL sans rien en cours ne fait rien et ne plante pas (idempotent des le depart)", () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  const result = service.stopAll({ requestId: "r1" });
+  assert.deepEqual(result.killedProcesses, []);
+  assert.equal(result.runsInterrupted, 0);
+  assert.equal(result.tasksInterrupted, 0);
+  assert.doesNotThrow(() => service.stopAll({ requestId: "r2" }));
+});
+
+// --- requestAgent -----------------------------------------------------------
+
+test("requestAgent rejette un runId inconnu", () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  throwsWithCode(
+    () => service.requestAgent({ runId: "fantome", requestingAgentId: "x", role: "qa", reason: "besoin de tests" }),
+    "RUN_NOT_FOUND"
+  );
+});
+
+async function startedSimpleRun(runOnce) {
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  const started = service.start({ proposalId: proposal.proposalId });
+  return { service, runId: started.agents[0].runId, requesterId: started.agents[0].id };
+}
+
+test("requestAgent rejette un agent demandeur inconnu pour ce run", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const { service, runId } = await startedSimpleRun(runOnce);
+  throwsWithCode(
+    () => service.requestAgent({ runId, requestingAgentId: "fantome", role: "qa", reason: "raison" }),
+    "AGENT_NOT_FOUND"
+  );
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
+});
+
+test("requestAgent rejette un role ou une raison manquants, et un provider invalide", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const { service, runId, requesterId } = await startedSimpleRun(runOnce);
+
+  throwsWithCode(
+    () => service.requestAgent({ runId, requestingAgentId: requesterId, role: "  ", reason: "raison" }),
+    "INVALID_ROLE"
+  );
+  throwsWithCode(
+    () => service.requestAgent({ runId, requestingAgentId: requesterId, role: "qa", reason: "" }),
+    "MISSING_REASON"
+  );
+  throwsWithCode(
+    () =>
+      service.requestAgent({
+        runId,
+        requestingAgentId: requesterId,
+        role: "qa",
+        reason: "raison",
+        preferredProvider: "gpt4",
+      }),
+    "INVALID_PROVIDER"
+  );
+
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
+});
+
+test("requestAgent approuve une demande valide et calcule les permissions cote serveur (jamais depuis l'appelant)", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const { service, runId, requesterId } = await startedSimpleRun(runOnce);
+
+  const result = service.requestAgent({
+    runId,
+    requestingAgentId: requesterId,
+    role: "qa",
+    reason: "besoin de verifier les tests",
+    preferredProvider: "claude",
+  });
+  assert.equal(result.approved, true);
+  assert.equal(result.agent.provider, "claude");
+  assert.equal(result.agent.parentAgentId, requesterId);
+  assert.deepEqual(result.agent.permissions, ["Read", "Bash"]); // defauts du role "qa", pas fournies par l'appelant
+
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
+});
+
+test("requestAgent refuse au-dela de la profondeur maximale", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const service = createTeamService(baseDeps({ runOnce, maxAgentDepth: 1 }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  const started = service.start({ proposalId: proposal.proposalId });
+  const runId = started.agents[0].runId;
+  const rootId = started.agents[0].id;
+
+  const first = service.requestAgent({ runId, requestingAgentId: rootId, role: "qa", reason: "premiere demande" });
+  assert.equal(first.approved, true); // profondeur 1, autorisee
+
+  const second = service.requestAgent({ runId, requestingAgentId: first.agent.id, role: "qa2", reason: "deuxieme niveau" });
+  assert.equal(second.approved, false);
+  assert.match(second.reason, /profondeur/);
+
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
+});
+
+test("requestAgent refuse au-dela du plafond d'agents actifs", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const service = createTeamService(baseDeps({ runOnce, maxAgents: 2 })); // 1 agent initial + 1 seul de marge
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  const started = service.start({ proposalId: proposal.proposalId });
+  const runId = started.agents[0].runId;
+  const rootId = started.agents[0].id;
+
+  const first = service.requestAgent({ runId, requestingAgentId: rootId, role: "qa", reason: "ok" });
+  assert.equal(first.approved, true); // 2eme agent, atteint le plafond
+
+  const second = service.requestAgent({ runId, requestingAgentId: rootId, role: "qa2", reason: "encore un" });
+  assert.equal(second.approved, false);
+  assert.match(second.reason, /limite/);
+
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
+});
+
+test("un agent qui signale un besoin de specialiste dans sa sortie declenche une demande automatique", async () => {
+  const proposalWithSignal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Analyser les RLS policies", assignedAgentId: "a1", dependencies: [], files: [] }],
+  });
+  const taskOutput = [
+    "Voici mon analyse...",
+    JSON.stringify({ type: "agent_request", role: "postgresql-specialist", reason: "RLS complexe", preferredProvider: "codex" }),
+  ].join("\n");
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposalWithSignal }),
+    async () => ({ code: 0, output: taskOutput }),
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "verifie la securite" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+
+  const snap = service.getState();
+  assert.equal(snap.agents.length, 2);
+  const newAgent = snap.agents.find((a) => a.role === "postgresql-specialist");
+  assert.ok(newAgent);
+  assert.equal(newAgent.parentAgentId, snap.agents.find((a) => a.role === "backend").id);
+});
+
+test("un objet {type:agent_request} incomplet (role/reason manquants) n'est PAS reconnu comme une demande", async () => {
+  const proposalSimple = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Ecrire un exemple de config", assignedAgentId: "a1", dependencies: [], files: [] }],
+  });
+  // Cas realiste d'accident : l'agent produit un JSON d'exemple dans le
+  // cadre normal de sa tache, qui contient incidemment "type":"agent_request"
+  // mais sans role/reason valides — ca ne doit JAMAIS creer d'agent.
+  const taskOutput = [
+    "Voici un exemple de payload que le webhook pourrait recevoir :",
+    JSON.stringify({ type: "agent_request", note: "ceci n'est qu'un exemple de donnees, pas une vraie demande" }),
+  ].join("\n");
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposalSimple }),
+    async () => ({ code: 0, output: taskOutput }),
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "ecris une config" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+
+  const snap = service.getState();
+  assert.equal(snap.agents.length, 1); // aucun agent supplementaire cree
+});
+
+// --- init() : persistance + reconciliation apres redemarrage ---------------
+
+test("init() recharge l'etat persiste et reconcilie les taches restees working", () => {
+  const stateFile = tempStateFile();
+  const persistence = require("../orchestrator/persistence");
+  const oldState = persistence.defaultState();
+  oldState.runs.push({ id: "run-1", projectId: "p1", status: "executing", createdAt: "x", startedAt: "x", completedAt: null });
+  oldState.tasks.push({
+    id: "task-1",
+    title: "Ancienne tache",
+    runId: "run-1",
+    status: "working",
+    dependencies: [],
+    files: [],
+    result: null,
+    reviewCount: 0,
+    maxReviewRounds: 2,
+    createdAt: "x",
+    startedAt: "x",
+    completedAt: null,
+  });
+  persistence.saveState(oldState, stateFile);
+
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]), stateFile }));
+  service.init();
+
+  const reloaded = persistence.loadState(stateFile);
+  const task = reloaded.state.tasks.find((t) => t.id === "task-1");
+  assert.equal(task.status, "failed");
+  assert.equal(task.result.interrupted, true);
+  assert.equal(task.result.recoveryRequired, true);
+});
+
+test("init() recupere un fichier d'etat corrompu sans planter et journalise l'incident", () => {
+  const stateFile = tempStateFile();
+  fs.writeFileSync(stateFile, "{ pas du json valide", "utf8");
+
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]), stateFile }));
+  assert.doesNotThrow(() => service.init());
+
+  const events = decisions.getEvents();
+  assert.ok(events.some((e) => e.type === "state_corrupted"));
+});

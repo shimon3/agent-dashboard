@@ -18,7 +18,9 @@ const path = require("path");
 const fs = require("fs");
 const chokidar = require("chokidar");
 const os = require("os");
+const crypto = require("crypto");
 const usageTracker = require("./usage-tracker");
+const { createTeamService } = require("./orchestrator/teamService");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -790,6 +792,32 @@ function detectAuthError(agent, output) {
   return null;
 }
 
+// --- Mode Equipe (multi-agents dynamique) -----------------------------------
+// Additif et separe du mode maitre/esclave ci-dessus, qui reste inchange.
+// Toute la logique vit dans orchestrator/teamService.js ; on ne fait
+// qu'injecter les dependances partagees (jamais de require("./server")
+// circulaire cote teamService). busy/currentChild/stopRequested sont passes
+// PAR REFERENCE (ce sont deja des objets mutes en place, jamais reassignes) :
+// teamService lit donc toujours leur valeur a jour, y compris le verrou
+// busy.claude/busy.codex deja utilise par le chat et l'orchestration
+// classique — c'est ce qui empeche un chat et un agent Equipe du meme
+// provider de tourner reellement en meme temps, sans dupliquer de verrou.
+const teamService = createTeamService({
+  getProjectDir: () => projectDir,
+  runOnce,
+  detectAuthError,
+  checkClaudeAuth,
+  checkCodexAuth,
+  busy,
+  currentChild,
+  stopRequested,
+  broadcast,
+  logDebug,
+});
+// Recharge l'etat persiste et reconcilie toute tache restee "working" d'un
+// serveur precedent (aucun processus CLI n'est plus reellement en vie).
+teamService.init();
+
 async function runOrchestration(goal, masterCli, slaveCli) {
   // Verification prealable : si l'un des deux agents n'est visiblement pas
   // connecte, on evite de lancer toute la planification (et ses tokens) pour
@@ -1029,6 +1057,127 @@ app.post("/api/orchestrate", (req, res) => {
   }
   runOrchestration(goal.trim(), master, slave); // asynchrone, la progression part sur le websocket
   res.json({ ok: true, master, slave });
+});
+
+// --- Mode Equipe (multi-agents dynamique) -----------------------------------
+// Additif : n'affecte jamais le chat ni /api/orchestrate ci-dessus. Chaque
+// route ne fait QUE valider la FORME des champs attendus (jamais de fusion
+// directe de req.body dans l'etat interne, voir isValidAgent plus haut pour
+// le meme principe applique au reste de l'app) et deleguer entierement a
+// orchestrator/teamService.js, qui recalcule tout ce qui compte cote
+// securite (permissions, profondeur, plafonds, chemins de fichiers).
+
+// Traduit une erreur "metier" (err.apiCode, pose par teamService.js) en
+// reponse structuree {ok:false, code, message}. Toute AUTRE exception
+// (bug inattendu) ne renvoie JAMAIS son message ou sa pile d'appel au
+// navigateur — seulement un code generique — mais reste journalisee
+// cote serveur pour le debogage.
+const TEAM_ERROR_STATUS = {
+  INVALID_GOAL: 400,
+  INVALID_PROVIDER: 400,
+  INVALID_PROPOSAL_ID: 400,
+  INVALID_ROLE: 400,
+  MISSING_REASON: 400,
+  PROJECT_DIR_INVALID: 400,
+  PROVIDER_UNAVAILABLE: 409,
+  INVALID_PLAN: 422,
+  PROPOSAL_NOT_FOUND: 409,
+  TEAM_ALREADY_RUNNING: 409,
+  RUN_NOT_FOUND: 404,
+  AGENT_NOT_FOUND: 404,
+};
+
+function sendTeamError(res, err, requestId) {
+  if (err && err.apiCode) {
+    const status = TEAM_ERROR_STATUS[err.apiCode] || 400;
+    return res.status(status).json({ ok: false, code: err.apiCode, message: err.message, requestId });
+  }
+  logDebug("error", `Erreur interne (mode Equipe) : ${err && err.message}`);
+  console.error("[mode Equipe]", err);
+  return res.status(500).json({ ok: false, code: "INTERNAL_ERROR", message: "Une erreur interne est survenue.", requestId });
+}
+
+// Ne produit qu'une proposition validee — ne lance AUCUN agent.
+app.post("/api/team/analyze", async (req, res) => {
+  const requestId = crypto.randomUUID();
+  const { goal, plannerProvider } = req.body || {};
+  try {
+    const result = await teamService.analyze({
+      goal: typeof goal === "string" ? goal : "",
+      plannerProvider: typeof plannerProvider === "string" ? plannerProvider : "claude",
+      requestId,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
+// Exige une proposition valide et fraiche (voir teamService.start) ; genere
+// un runId et lance reellement l'equipe.
+app.post("/api/team/start", (req, res) => {
+  const requestId = crypto.randomUUID();
+  const { proposalId } = req.body || {};
+  try {
+    const result = teamService.start({ proposalId: typeof proposalId === "string" ? proposalId : "", requestId });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
+app.get("/api/team/state", (_req, res) => {
+  try {
+    res.json({ ok: true, ...teamService.getState() });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Arrete uniquement le run Equipe courant (pas le chat, pas l'orchestration
+// classique) — idempotent : sans run actif, renvoie alreadyStopped=true.
+app.post("/api/team/stop", (req, res) => {
+  const requestId = crypto.randomUUID();
+  try {
+    res.json({ ok: true, ...teamService.stopRun({ requestId }) });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
+// Un agent ne cree jamais un sous-agent lui-meme : cette route (appelee par
+// le serveur quand un agent le signale dans sa sortie, voir
+// maybeRequestSubAgent dans teamService.js) est le SEUL chemin de creation,
+// et recalcule tout cote serveur (role, permissions, profondeur, plafond).
+app.post("/api/agent/request", (req, res) => {
+  const requestId = crypto.randomUUID();
+  const { runId, requestingAgentId, role, reason, preferredProvider } = req.body || {};
+  try {
+    const result = teamService.requestAgent({
+      runId: typeof runId === "string" ? runId : "",
+      requestingAgentId: typeof requestingAgentId === "string" ? requestingAgentId : "",
+      role: typeof role === "string" ? role : "",
+      reason: typeof reason === "string" ? reason : "",
+      preferredProvider: typeof preferredProvider === "string" ? preferredProvider : undefined,
+      requestId,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
+// Arret global : chat + orchestration classique + tout run Equipe actif +
+// toute la file du dispatcher (voir teamService.stopAll). Idempotent.
+app.post("/api/stop-all", (req, res) => {
+  const requestId = crypto.randomUUID();
+  try {
+    const result = teamService.stopAll({ requestId });
+    logDebug("info", `STOP ALL declenche (requestId=${requestId}).`);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
 });
 
 // IMPORTANT (securite) : sans hote explicite, Node ecoute par defaut sur

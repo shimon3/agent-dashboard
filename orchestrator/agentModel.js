@@ -1,0 +1,130 @@
+// orchestrator/agentModel.js — modele Agent, separe du provider (voir plan
+// C:\Users\samue\.claude\plans\magical-wobbling-cray.md). Un agent est un
+// role logique ("Backend Developer", "Security Reviewer"...) qui utilise un
+// provider CLI (claude ou codex) ; plusieurs agents peuvent partager le meme
+// provider (voir dispatcher.js pour la concurrence reelle des processus).
+
+const crypto = require("crypto");
+
+const PROVIDERS = ["claude", "codex"];
+
+const ALL_PERMISSIONS = ["Read", "Write", "Edit", "Bash"];
+
+// Permissions par defaut par role : jamais Bash+Write pour tout le monde.
+// Un role invente par le LLM et non reconnu retombe sur le plus restrictif.
+const DEFAULT_PERMISSIONS = ["Read"];
+const ROLE_PERMISSIONS = {
+  architect: ["Read"],
+  "security-reviewer": ["Read"],
+  reviewer: ["Read"],
+  backend: ["Read", "Write", "Edit", "Bash"],
+  frontend: ["Read", "Write", "Edit", "Bash"],
+  developer: ["Read", "Write", "Edit", "Bash"],
+  devops: ["Read", "Write", "Edit", "Bash"],
+  qa: ["Read", "Bash"],
+};
+
+const AGENT_STATUSES = ["idle", "working", "waiting", "paused", "stopped", "done", "error"];
+
+const MAX_HISTORY = 20;
+
+function isValidProvider(provider) {
+  return PROVIDERS.includes(provider);
+}
+
+function permissionsForRole(role) {
+  return ROLE_PERMISSIONS[role] || DEFAULT_PERMISSIONS;
+}
+
+// Ne fait jamais confiance a une liste de permissions venue du LLM : ne garde
+// que les valeurs reconnues, et retombe sur les permissions par defaut du
+// role si la liste fournie est vide ou entierement invalide.
+function sanitizePermissions(requested, role) {
+  if (!Array.isArray(requested)) return permissionsForRole(role);
+  const cleaned = requested.filter((p) => ALL_PERMISSIONS.includes(p));
+  return cleaned.length ? cleaned : permissionsForRole(role);
+}
+
+// Codex n'expose que 2 niveaux de sandbox (read-only / workspace-write), pas
+// une permission par outil comme Claude (--allowedTools). Un role "Read,Bash"
+// (ex: QA qui lance des tests sans etre cense ecrire) bascule quand meme en
+// workspace-write des que Bash est demande, car les commandes de test/build
+// ecrivent souvent des artefacts (cache, coverage) meme sans intention
+// d'edition — c'est une limite reelle du CLI, pas une permission qu'on
+// accorderait en plus de notre propre initiative. L'UI (voir app.js) doit
+// afficher cette note plutot que de pretendre que "Read+Bash uniquement" est
+// applique tel quel pour Codex.
+function resolveProviderCapabilities(provider, permissions) {
+  if (provider === "codex") {
+    const needsWrite = permissions.includes("Write") || permissions.includes("Edit");
+    const needsBash = permissions.includes("Bash");
+    if (needsBash && !needsWrite) {
+      return {
+        effective: permissions,
+        sandboxNote:
+          "Codex n'a pas de mode 'lecture + execution sans ecriture' distinct : le bac a sable sera 'workspace-write' des que Bash est demande, meme sans Write/Edit explicite.",
+      };
+    }
+  }
+  return { effective: permissions, sandboxNote: null };
+}
+
+function createAgent({ name, role, provider, objective, permissions, projectId, runId, parentAgentId = null }) {
+  if (!isValidProvider(provider)) {
+    throw new Error(`Provider invalide: ${provider}`);
+  }
+  if (!role || typeof role !== "string") {
+    throw new Error("Le role de l'agent est requis.");
+  }
+  if (!projectId || !runId) {
+    throw new Error("projectId et runId sont requis : l'identite de session d'un agent en depend.");
+  }
+  return {
+    id: crypto.randomUUID(),
+    name: name || role,
+    role,
+    provider,
+    objective: objective || "",
+    permissions: sanitizePermissions(permissions, role),
+    status: "idle",
+    currentTaskId: null,
+    parentAgentId,
+    projectId,
+    runId,
+    // sessionKey identifie de facon unique la lignee de session CLI de cet
+    // agent (voir sessionIds.js, M2) : deux runs ou deux projets ne doivent
+    // jamais pouvoir reprendre la meme session par accident.
+    sessionKey: `${projectId}::${runId}::${provider}::${crypto.randomUUID()}`,
+    sessionId: null,
+    sessionStarted: false,
+    createdAt: new Date().toISOString(),
+    disabledAt: null,
+    history: [],
+  };
+}
+
+function addHistory(agent, event, detail) {
+  agent.history.push({ time: Date.now(), event, detail: detail || "" });
+  if (agent.history.length > MAX_HISTORY) agent.history.shift();
+  return agent;
+}
+
+function disableAgent(agent) {
+  agent.status = "stopped";
+  agent.disabledAt = new Date().toISOString();
+  return agent;
+}
+
+module.exports = {
+  PROVIDERS,
+  ALL_PERMISSIONS,
+  ROLE_PERMISSIONS,
+  AGENT_STATUSES,
+  isValidProvider,
+  permissionsForRole,
+  sanitizePermissions,
+  resolveProviderCapabilities,
+  createAgent,
+  addHistory,
+  disableAgent,
+};

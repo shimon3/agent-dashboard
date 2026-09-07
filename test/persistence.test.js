@@ -1,0 +1,120 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { defaultState, sanitizeState, saveState, loadState } = require("../orchestrator/persistence");
+
+// Jamais le vrai ~/.agent-dashboard/orchestrator-state.json dans les tests :
+// un fichier temporaire dedie par test, nettoye juste apres.
+function tempFile() {
+  return path.join(os.tmpdir(), `agent-dashboard-test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+}
+
+function cleanup(file) {
+  for (const candidate of [file, ...fs.readdirSync(path.dirname(file))
+    .filter((f) => f.startsWith(path.basename(file)))
+    .map((f) => path.join(path.dirname(file), f))]) {
+    try {
+      fs.unlinkSync(candidate);
+    } catch {}
+  }
+}
+
+test("saveState puis loadState fait un aller-retour fidele", () => {
+  const file = tempFile();
+  try {
+    const state = { ...defaultState(), agents: [{ id: "a1" }], tasks: [{ id: "t1" }] };
+    saveState(state, file);
+    const { state: loaded, recovered } = loadState(file);
+    assert.equal(recovered, false);
+    assert.deepEqual(loaded.agents, [{ id: "a1" }]);
+    assert.deepEqual(loaded.tasks, [{ id: "t1" }]);
+    assert.deepEqual(loaded.decisions, []);
+  } finally {
+    cleanup(file);
+  }
+});
+
+test("loadState sur un fichier absent renvoie l'etat par defaut sans le marquer corrompu", () => {
+  const file = tempFile();
+  const { state, recovered, corruptPath } = loadState(file);
+  assert.deepEqual(state, defaultState());
+  assert.equal(recovered, false);
+  assert.equal(corruptPath, null);
+});
+
+test("loadState met de cote un fichier JSON invalide au lieu de l'ecraser silencieusement", () => {
+  const file = tempFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "{ ceci n'est pas du json valide", "utf8");
+    const { state, recovered, corruptPath } = loadState(file);
+    assert.equal(recovered, true);
+    assert.deepEqual(state, defaultState());
+    assert.ok(corruptPath);
+    assert.equal(fs.existsSync(corruptPath), true); // le contenu original est preserve a cote
+    assert.equal(fs.existsSync(file), false); // plus la, pour ne pas etre reconsomme tel quel
+  } finally {
+    cleanup(file);
+  }
+});
+
+test("loadState traite un JSON valide mais de mauvaise forme (tableau) comme corrompu", () => {
+  const file = tempFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify([1, 2, 3]), "utf8");
+    const { state, recovered, corruptPath } = loadState(file);
+    assert.equal(recovered, true);
+    assert.deepEqual(state, defaultState());
+    assert.ok(corruptPath);
+  } finally {
+    cleanup(file);
+  }
+});
+
+test("loadState comble les champs manquants d'un etat partiel SANS le traiter comme corrompu", () => {
+  const file = tempFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ agents: [{ id: "a1" }] }), "utf8");
+    const { state, recovered, corruptPath } = loadState(file);
+    assert.equal(recovered, false); // pas une corruption, juste un ancien format partiel
+    assert.equal(corruptPath, null);
+    assert.deepEqual(state.agents, [{ id: "a1" }]);
+    assert.deepEqual(state.tasks, []); // comble par defaut
+  } finally {
+    cleanup(file);
+  }
+});
+
+test("sanitizeState assainit un champ du mauvais type sans planter", () => {
+  const sanitized = sanitizeState({ agents: "oups", tasks: [{ id: "t1" }] });
+  assert.deepEqual(sanitized.agents, []);
+  assert.deepEqual(sanitized.tasks, [{ id: "t1" }]);
+});
+
+test("sanitizeState renvoie null pour une racine qui n'est pas un objet", () => {
+  assert.equal(sanitizeState([1, 2, 3]), null);
+  assert.equal(sanitizeState("texte"), null);
+  assert.equal(sanitizeState(null), null);
+});
+
+test("un crash simule entre l'ecriture du temporaire et le rename ne corrompt jamais le fichier existant", () => {
+  const file = tempFile();
+  try {
+    saveState({ ...defaultState(), agents: [{ id: "avant" }] }, file);
+    // Simule une ecriture avortee : le fichier temporaire existe, mais le
+    // rename n'a jamais eu lieu (equivalent d'un crash pile a ce moment-la).
+    const dir = path.dirname(file);
+    const abortedTmp = path.join(dir, `.${path.basename(file)}.tmp-simulated`);
+    fs.writeFileSync(abortedTmp, "{ incomplet", "utf8");
+
+    const { state, recovered } = loadState(file);
+    assert.equal(recovered, false);
+    assert.deepEqual(state.agents, [{ id: "avant" }]); // l'ancien contenu est toujours intact
+  } finally {
+    cleanup(file);
+  }
+});

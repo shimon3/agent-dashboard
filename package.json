@@ -6,6 +6,7 @@
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test test/*.test.js",
     "start:electron": "electron .",
     "package:win": "electron-packager . AgentDashboard --platform=win32 --arch=x64 --out=dist --asar=false --overwrite"
   },

@@ -1,0 +1,145 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const {
+  extractJsonObject,
+  validateTeamProposal,
+  validateReviewVerdict,
+} = require("../orchestrator/planValidator");
+
+const VALID_PROPOSAL = {
+  complexity: "complex",
+  reason: "Le projet a besoin d'un backend, d'un frontend et d'une revue.",
+  agents: [
+    { id: "a1", role: "architect", provider: "claude", objective: "Planifier" },
+    { id: "a2", role: "backend", provider: "codex", objective: "API + DB" },
+  ],
+  tasks: [
+    { id: "t1", title: "Concevoir le schema", assignedAgentId: "a1", dependencies: [], files: [] },
+    { id: "t2", title: "Ecrire l'API", assignedAgentId: "a2", dependencies: ["t1"], files: ["server/api.js"] },
+  ],
+};
+
+test("extractJsonObject retrouve l'objet englobant (pas un fragment imbrique) via le predicat de forme", () => {
+  const noisy = `OpenAI Codex v0.152.1\n--------\n{"other": {"nested": true}}\nblah blah\ntokens used\n3981\n${JSON.stringify(VALID_PROPOSAL)}`;
+  const hasComplexity = (o) => o && typeof o === "object" && "complexity" in o;
+  const extracted = extractJsonObject(noisy, hasComplexity);
+  assert.deepEqual(extracted, VALID_PROPOSAL);
+});
+
+test("extractJsonObject renvoie null si aucun JSON n'est exploitable", () => {
+  assert.equal(extractJsonObject("juste du texte sans accolades"), null);
+});
+
+test("validateTeamProposal accepte une proposition valide", () => {
+  const result = validateTeamProposal(JSON.stringify(VALID_PROPOSAL));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.agents.length, 2);
+  assert.equal(result.value.tasks.length, 2);
+});
+
+test("validateTeamProposal rejette un provider inconnu", () => {
+  const bad = { ...VALID_PROPOSAL, agents: [{ id: "a1", role: "backend", provider: "gpt4" }] };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Provider invalide/);
+});
+
+test("validateTeamProposal plafonne le nombre d'agents", () => {
+  const many = {
+    ...VALID_PROPOSAL,
+    agents: Array.from({ length: 6 }, (_, i) => ({ id: `a${i}`, role: "backend", provider: "codex" })),
+  };
+  const result = validateTeamProposal(JSON.stringify(many), { maxAgents: 5 });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Trop d'agents/);
+});
+
+test("validateTeamProposal rejette une dependance vers une tache inexistante", () => {
+  const bad = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "a1", dependencies: ["fantome"], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /inconnue/);
+});
+
+test("validateTeamProposal rejette un cycle de dependances", () => {
+  const bad = {
+    ...VALID_PROPOSAL,
+    tasks: [
+      { id: "t1", title: "T1", assignedAgentId: "a1", dependencies: ["t2"], files: [] },
+      { id: "t2", title: "T2", assignedAgentId: "a2", dependencies: ["t1"], files: [] },
+    ],
+  };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Cycle/);
+});
+
+test("validateTeamProposal rejette un chemin de fichier suspect (path traversal)", () => {
+  const bad = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "a1", dependencies: [], files: ["../../etc/passwd"] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /suspect/);
+});
+
+test("validateTeamProposal rejette un chemin de fichier absolu", () => {
+  const bad = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "a1", dependencies: [], files: ["C:\\Windows\\System32\\evil.dll"] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /suspect/);
+});
+
+test("validateTeamProposal rejette un fichier revendique par deux agents differents", () => {
+  const bad = {
+    ...VALID_PROPOSAL,
+    tasks: [
+      { id: "t1", title: "T1", assignedAgentId: "a1", dependencies: [], files: ["server/api.js"] },
+      { id: "t2", title: "T2", assignedAgentId: "a2", dependencies: [], files: ["server/api.js"] },
+    ],
+  };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /revendique par deux agents/);
+});
+
+test("validateTeamProposal accepte que le MEME agent reutilise un fichier sur deux de ses taches", () => {
+  const ok = {
+    ...VALID_PROPOSAL,
+    tasks: [
+      { id: "t1", title: "T1", assignedAgentId: "a1", dependencies: [], files: ["server/api.js"] },
+      { id: "t2", title: "T2", assignedAgentId: "a1", dependencies: ["t1"], files: ["server/api.js"] },
+    ],
+  };
+  const result = validateTeamProposal(JSON.stringify(ok));
+  assert.equal(result.ok, true);
+});
+
+test("validateTeamProposal rejette assignedAgentId qui ne reference aucun agent propose", () => {
+  const bad = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "fantome", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(bad));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /assignedAgentId invalide/);
+});
+
+test("validateTeamProposal renvoie une erreur si aucun JSON n'est trouve", () => {
+  const result = validateTeamProposal("le LLM a juste raconte sa vie sans JSON");
+  assert.equal(result.ok, false);
+});
+
+test("validateReviewVerdict accepte approved/changes_requested et rejette le reste", () => {
+  assert.equal(validateReviewVerdict('{"verdict":"approved","comments":"ok"}').ok, true);
+  assert.equal(validateReviewVerdict('{"verdict":"changes_requested"}').ok, true);
+  assert.equal(validateReviewVerdict('{"verdict":"maybe"}').ok, false);
+  assert.equal(validateReviewVerdict("pas de json").ok, false);
+});
