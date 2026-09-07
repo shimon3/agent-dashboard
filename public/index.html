@@ -32,6 +32,7 @@
 </div>
 
 <div class="accounts-bar">
+  <button type="button" class="stop-all-btn" id="stopAllBtn" title="Arrete le chat, l'orchestration classique et toute equipe en cours">STOP ALL</button>
   <div class="account-row">
     <span class="account-name">Claude</span>
     <span class="account-status" id="authStatus-claude">non verifie</span>
@@ -56,6 +57,7 @@
   <div class="mode-tabs" role="tablist" aria-label="Mode de travail">
     <button type="button" class="mode-tab active" id="modeTabChat" role="tab" aria-selected="true" aria-controls="modeChat" data-mode="chat">Chat</button>
     <button type="button" class="mode-tab" id="modeTabOrch" role="tab" aria-selected="false" aria-controls="modeOrch" data-mode="orch">Orchestration</button>
+    <button type="button" class="mode-tab" id="modeTabTeam" role="tab" aria-selected="false" aria-controls="modeTeam" data-mode="team">Equipe</button>
   </div>
 
   <div class="mode-view" id="modeChat" role="tabpanel" aria-labelledby="modeTabChat">
@@ -131,6 +133,52 @@
   <section class="review" id="reviewSection" hidden>
     <h3>Compte-rendu du maitre</h3>
     <p class="review-text" id="reviewText"></p>
+  </section>
+  </div>
+
+  <div class="mode-view" id="modeTeam" role="tabpanel" aria-labelledby="modeTabTeam" hidden>
+  <section class="composer">
+    <h3 class="composer-title">Equipe automatique</h3>
+    <label class="composer-label" for="teamGoalInput">Objectif global a atteindre</label>
+    <textarea id="teamGoalInput" rows="3" placeholder="ex: construis une appli SaaS avec authentification, dashboard et systeme de paiement"></textarea>
+    <div class="composer-controls">
+      <div class="role-picker">
+        <span class="role-picker-label">Qui analyse ?</span>
+        <div class="target-pills" role="radiogroup" aria-label="Choix du planificateur">
+          <button type="button" class="pill pill-claude active" data-planner="claude">Claude</button>
+          <button type="button" class="pill pill-codex" data-planner="codex">Codex</button>
+        </div>
+      </div>
+      <button id="teamAnalyzeBtn" class="btn-primary">Analyser</button>
+    </div>
+  </section>
+
+  <section class="team-proposal" id="teamProposalSection" hidden>
+    <h3>Equipe proposee</h3>
+    <p class="team-proposal-summary" id="teamProposalSummary"></p>
+    <div class="team-proposal-agents" id="teamProposalAgents"></div>
+    <div class="composer-controls">
+      <button id="teamLaunchBtn" class="btn-primary">Lancer</button>
+      <button id="teamCancelBtn" class="btn-ghost">Annuler</button>
+    </div>
+  </section>
+
+  <section class="team-view" id="teamViewSection" hidden>
+    <div class="team-view-head">
+      <h3>Equipe <span class="team-run-status" id="teamRunStatus"></span></h3>
+      <button id="teamStopBtn" class="btn-ghost btn-small">Arreter l'equipe</button>
+    </div>
+    <div class="team-agents-grid" id="teamAgentsGrid"></div>
+  </section>
+
+  <section class="task-board" id="taskBoardSection" hidden>
+    <h3>Taches</h3>
+    <div class="task-board-columns" id="taskBoardColumns"></div>
+  </section>
+
+  <section class="team-decisions" id="teamDecisionsSection" hidden>
+    <h3>Decisions</h3>
+    <div class="team-decisions-feed" id="teamDecisionsFeed"></div>
   </section>
   </div>
 

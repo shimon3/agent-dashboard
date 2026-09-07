@@ -36,6 +36,17 @@ test("canTransition/transition respectent la machine a etats", () => {
   assert.throws(() => transition(task, "working"), /Transition invalide/);
 });
 
+test("une tache working peut etre bloquee (obstacle structurel, ex: permissions insuffisantes)", () => {
+  const task = createTask({ title: "Tache" });
+  transition(task, "ready");
+  transition(task, "working");
+  assert.equal(canTransition("working", "blocked"), true);
+  transition(task, "blocked", { result: { exitCode: 0, checks: [], agentNotes: "permissions insuffisantes", passed: false, interrupted: false } });
+  assert.equal(task.status, "blocked");
+  assert.equal(task.result.agentNotes, "permissions insuffisantes");
+  assert.equal(task.completedAt, null); // bloque n'est pas termine
+});
+
 test("une tache ne devient ready que si toutes ses dependances sont completed", () => {
   const a = createTask({ title: "A" });
   const b = createTask({ title: "B", dependencies: [a.id] });

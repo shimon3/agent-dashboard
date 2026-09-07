@@ -13,7 +13,10 @@ const STATUSES = ["pending", "ready", "working", "review", "completed", "failed"
 const TRANSITIONS = {
   pending: ["ready", "blocked", "failed"],
   ready: ["working", "blocked"],
-  working: ["review", "completed", "failed"],
+  // "blocked" depuis "working" : verification post-execution qui trouve un
+  // obstacle structurel (permissions insuffisantes...) plutot qu'un simple
+  // echec de l'agent — voir teamService.executeTask.
+  working: ["review", "completed", "failed", "blocked"],
   review: ["working", "completed", "failed"],
   blocked: ["ready", "pending", "failed"],
   failed: [],
@@ -62,14 +65,22 @@ function dependenciesSatisfied(task, tasksById) {
   return task.dependencies.every((depId) => tasksById.get(depId)?.status === "completed");
 }
 
-// Fonction pure : ne mute rien, se contente de dire quelles taches pending/
-// blocked peuvent maintenant passer a "ready". C'est a l'appelant de decider
-// quand appliquer transition(task, "ready").
+// Fonction pure : ne mute rien, se contente de dire quelles taches pending
+// peuvent maintenant passer a "ready". C'est a l'appelant de decider quand
+// appliquer transition(task, "ready").
+//
+// IMPORTANT : "blocked" n'est PAS reconsidere automatiquement ici, meme sans
+// dependance en attente. Une tache bloquee l'est pour un obstacle structurel
+// (ex: permissions insuffisantes, voir teamService.executeTask) qui ne se
+// resout jamais tout seul juste parce que ses dependances (vides ou deja
+// terminees) sont "satisfaites" — la retenter automatiquement creerait une
+// boucle infinie (bloquee -> ready -> re-execution -> bloquee -> ...).
+// Sortir de "blocked" est volontairement une action EXPLICITE (transition()
+// l'autorise toujours vers "ready"/"pending"), pas une consequence
+// automatique de ce calcul.
 function computeReadyTasks(tasks) {
   const tasksById = new Map(tasks.map((t) => [t.id, t]));
-  return tasks
-    .filter((t) => (t.status === "pending" || t.status === "blocked") && dependenciesSatisfied(t, tasksById))
-    .map((t) => t.id);
+  return tasks.filter((t) => t.status === "pending" && dependenciesSatisfied(t, tasksById)).map((t) => t.id);
 }
 
 function validateDependenciesExist(tasks) {

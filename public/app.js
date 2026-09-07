@@ -14,8 +14,16 @@ function showError(message) {
 // "Fichiers touches" et "Debogage" restent en dehors des deux onglets (voir
 // index.html) : ils sont utiles peu importe le mode actif, le chat pouvant
 // lui aussi ecrire des fichiers.
-const modeViews = { chat: document.getElementById("modeChat"), orch: document.getElementById("modeOrch") };
-const modeTabs = { chat: document.getElementById("modeTabChat"), orch: document.getElementById("modeTabOrch") };
+const modeViews = {
+  chat: document.getElementById("modeChat"),
+  orch: document.getElementById("modeOrch"),
+  team: document.getElementById("modeTeam"),
+};
+const modeTabs = {
+  chat: document.getElementById("modeTabChat"),
+  orch: document.getElementById("modeTabOrch"),
+  team: document.getElementById("modeTabTeam"),
+};
 
 function setMode(mode) {
   for (const key of Object.keys(modeViews)) {
@@ -27,6 +35,10 @@ function setMode(mode) {
 
 modeTabs.chat.addEventListener("click", () => setMode("chat"));
 modeTabs.orch.addEventListener("click", () => setMode("orch"));
+modeTabs.team.addEventListener("click", () => {
+  setMode("team");
+  refreshTeamState();
+});
 
 const consoles = {
   claude: document.getElementById("console-claude"),
@@ -287,6 +299,20 @@ function connect() {
         break;
       case "agent-control":
         if (typeof msg.paused === "boolean") setPauseState(msg.agent, msg.paused);
+        break;
+      case "team-proposal":
+        if (msg.proposal) renderTeamProposal(msg.proposalId, msg.proposal);
+        break;
+      case "team-status":
+      case "task-update":
+      case "agent-update":
+      case "decision":
+      case "stop-all":
+        // Plutot que de patcher finement le DOM pour chaque type
+        // d'evenement, on relit l'etat courant en une fois : plus simple,
+        // pas de risque de desynchronisation, et le volume (quelques
+        // agents/taches) rend ce cout negligeable.
+        refreshTeamState();
         break;
     }
   };
@@ -652,3 +678,286 @@ document.getElementById("dirSave").addEventListener("click", async () => {
     ? `Dossier actif : ${data.projectDir}`
     : `Erreur : ${data.error}`;
 });
+
+// --- Onglet Equipe (mode multi-agents dynamique) ----------------------------
+// Additif : ne modifie rien au chat ni a l'orchestration classique ci-dessus.
+// Toute donnee affichee ici peut venir d'un LLM (role, titre de tache,
+// message de decision) : on construit toujours le DOM via textContent,
+// jamais via innerHTML avec du contenu interpole (meme principe que
+// buildBubble/addHandoffEntry plus haut).
+
+let plannerProvider = "claude";
+let currentProposal = null; // { proposalId, proposal }
+
+document.querySelectorAll(".pill[data-planner]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".pill[data-planner]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    plannerProvider = btn.dataset.planner;
+  });
+});
+
+const teamProposalSection = document.getElementById("teamProposalSection");
+const teamProposalSummary = document.getElementById("teamProposalSummary");
+const teamProposalAgents = document.getElementById("teamProposalAgents");
+const teamViewSection = document.getElementById("teamViewSection");
+const teamRunStatus = document.getElementById("teamRunStatus");
+const teamAgentsGrid = document.getElementById("teamAgentsGrid");
+const taskBoardSection = document.getElementById("taskBoardSection");
+const taskBoardColumns = document.getElementById("taskBoardColumns");
+const teamDecisionsSection = document.getElementById("teamDecisionsSection");
+const teamDecisionsFeed = document.getElementById("teamDecisionsFeed");
+const teamStopBtn = document.getElementById("teamStopBtn");
+
+const TASK_BOARD_COLUMNS = ["pending", "ready", "working", "review", "blocked", "completed", "failed"];
+const TASK_STATUS_LABELS = {
+  pending: "A faire",
+  ready: "Pret",
+  working: "En cours",
+  review: "Revue",
+  blocked: "Bloque",
+  completed: "Termine",
+  failed: "Echec",
+};
+const TEAM_EVENT_LABELS = {
+  agent_created: "Agent cree",
+  agent_request_approved: "Sous-agent approuve",
+  agent_request_denied: "Sous-agent refuse",
+  task_queued: "Tache mise en file",
+  task_started: "Tache demarree",
+  task_completed: "Tache terminee",
+  task_failed: "Tache en echec",
+  run_interrupted: "Run interrompu",
+  stop_requested: "Arret demande",
+  plan_rejected: "Plan rejete",
+  state_corrupted: "Etat corrompu recupere",
+};
+
+document.getElementById("teamAnalyzeBtn").addEventListener("click", async () => {
+  const goal = document.getElementById("teamGoalInput").value.trim();
+  if (!goal) return;
+  const btn = document.getElementById("teamAnalyzeBtn");
+  btn.disabled = true;
+  teamProposalSection.hidden = true;
+  try {
+    const res = await fetch("/api/team/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal, plannerProvider }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || "Echec de l'analyse.");
+    } else {
+      renderTeamProposal(data.proposalId, data.proposal);
+    }
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function renderTeamProposal(proposalId, proposal) {
+  currentProposal = { proposalId, proposal };
+  const complexityLabel = proposal.complexity === "complex" ? "Complexe" : "Simple";
+  teamProposalSummary.textContent =
+    `${complexityLabel} — ${proposal.agents.length} agent(s), ${proposal.tasks.length} tache(s).` +
+    (proposal.reason ? ` ${proposal.reason}` : "");
+  teamProposalAgents.innerHTML = "";
+  proposal.agents.forEach((agent) => {
+    const chip = document.createElement("span");
+    chip.className = `team-chip team-chip-${agent.provider}`;
+    chip.textContent = `${agent.provider === "claude" ? "Claude" : "Codex"} — ${agent.role}`;
+    teamProposalAgents.appendChild(chip);
+  });
+  teamProposalSection.hidden = false;
+}
+
+document.getElementById("teamCancelBtn").addEventListener("click", () => {
+  currentProposal = null;
+  teamProposalSection.hidden = true;
+});
+
+document.getElementById("teamLaunchBtn").addEventListener("click", async () => {
+  if (!currentProposal) return;
+  const btn = document.getElementById("teamLaunchBtn");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/team/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ proposalId: currentProposal.proposalId }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || "Echec du lancement.");
+    } else {
+      teamProposalSection.hidden = true;
+      currentProposal = null;
+      refreshTeamState();
+    }
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+teamStopBtn.addEventListener("click", async () => {
+  try {
+    await fetch("/api/team/stop", { method: "POST" });
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  }
+  refreshTeamState();
+});
+
+document.getElementById("stopAllBtn").addEventListener("click", async () => {
+  try {
+    await fetch("/api/stop-all", { method: "POST" });
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  }
+  refreshTeamState();
+});
+
+async function refreshTeamState() {
+  try {
+    const res = await fetch("/api/team/state");
+    const data = await res.json();
+    if (data.ok) renderTeamState(data);
+  } catch (err) {
+    // Un rafraichissement manque une fois n'est pas grave : le prochain
+    // evenement WS ou changement d'onglet en redeclenchera un.
+  }
+}
+
+function renderTeamState(state) {
+  const { run, agents, tasks, decisions } = state;
+  const hasRun = !!run;
+  teamViewSection.hidden = !hasRun;
+  taskBoardSection.hidden = !hasRun;
+  teamDecisionsSection.hidden = !decisions.length;
+
+  if (hasRun) {
+    teamRunStatus.textContent = run.status;
+    teamRunStatus.className = `team-run-status status-${run.status}`;
+    teamStopBtn.disabled = !["planning", "executing"].includes(run.status);
+  }
+
+  renderTeamAgents(agents, tasks);
+  renderTaskBoard(tasks, agents);
+  renderTeamDecisions(decisions);
+}
+
+function renderTeamAgents(agents, tasks) {
+  teamAgentsGrid.innerHTML = "";
+  agents.forEach((agent) => {
+    const card = document.createElement("div");
+    card.className = `team-agent-card team-agent-${agent.provider}`;
+
+    const head = document.createElement("div");
+    head.className = "team-agent-head";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    const name = document.createElement("b");
+    name.textContent = agent.name;
+    const providerTag = document.createElement("span");
+    providerTag.className = "team-agent-provider";
+    providerTag.textContent = agent.provider;
+    head.append(dot, name, providerTag);
+
+    const role = document.createElement("div");
+    role.className = "team-agent-role";
+    role.textContent = agent.role;
+
+    const taskLine = document.createElement("div");
+    taskLine.className = "team-agent-task";
+    const currentTask = tasks.find((t) => t.id === agent.currentTaskId);
+    taskLine.textContent = currentTask ? currentTask.title : "—";
+
+    const status = document.createElement("span");
+    status.className = `team-agent-status status-${agent.status}`;
+    status.textContent = agent.status;
+
+    card.append(head, role, taskLine, status);
+    teamAgentsGrid.appendChild(card);
+  });
+}
+
+function renderTaskBoard(tasks, agents) {
+  taskBoardColumns.innerHTML = "";
+  TASK_BOARD_COLUMNS.forEach((status) => {
+    const columnTasks = tasks.filter((t) => t.status === status);
+    const column = document.createElement("div");
+    column.className = "task-column";
+
+    const heading = document.createElement("h4");
+    const label = document.createElement("span");
+    label.textContent = TASK_STATUS_LABELS[status] || status;
+    const count = document.createElement("span");
+    count.className = "task-count";
+    count.textContent = String(columnTasks.length);
+    heading.append(label, count);
+    column.appendChild(heading);
+
+    columnTasks.forEach((task) => {
+      const agent = agents.find((a) => a.id === task.assignedAgentId);
+      const card = document.createElement("div");
+      card.className = "task-card";
+
+      const title = document.createElement("div");
+      title.className = "task-card-title";
+      title.textContent = task.title;
+      card.appendChild(title);
+
+      if (agent) {
+        const meta = document.createElement("div");
+        meta.className = "task-card-meta";
+        meta.textContent = `${agent.provider} · ${agent.role}`;
+        card.appendChild(meta);
+      }
+      if (task.dependencies.length) {
+        const deps = document.createElement("div");
+        deps.className = "task-card-deps";
+        deps.textContent = `${task.dependencies.length} dependance(s)`;
+        card.appendChild(deps);
+      }
+      if (task.reviewCount) {
+        const reviews = document.createElement("div");
+        reviews.className = "task-card-reviews";
+        reviews.textContent = `${task.reviewCount} revue(s)`;
+        card.appendChild(reviews);
+      }
+      column.appendChild(card);
+    });
+
+    taskBoardColumns.appendChild(column);
+  });
+}
+
+function renderTeamDecisions(decisions) {
+  teamDecisionsFeed.innerHTML = "";
+  if (!decisions.length) {
+    const empty = document.createElement("p");
+    empty.className = "team-decisions-empty";
+    empty.textContent = "Rien a signaler pour l'instant.";
+    teamDecisionsFeed.appendChild(empty);
+    return;
+  }
+  decisions.forEach((entry) => {
+    const row = document.createElement("div");
+    row.className = "team-decision-item";
+    const time = document.createElement("span");
+    time.className = "team-decision-time";
+    time.textContent = new Date(entry.time).toLocaleTimeString();
+    const text = document.createElement("span");
+    text.className = "team-decision-text";
+    text.textContent = entry.type === "decision" ? entry.payload.message : TEAM_EVENT_LABELS[entry.type] || entry.type;
+    row.append(time, text);
+    teamDecisionsFeed.appendChild(row);
+  });
+}
+
+refreshTeamState();

@@ -722,4 +722,196 @@ body {
 .debug-item { display: flex; gap: 10px; }
 .debug-time { color: var(--muted); flex-shrink: 0; }
 .debug-msg { color: var(--text); word-break: break-word; }
+
+/* --- Arret global (STOP ALL) --- */
+
+.stop-all-btn {
+  border: 1px solid var(--danger);
+  background: rgba(226, 87, 76, 0.1);
+  color: var(--danger);
+  border-radius: var(--radius);
+  padding: 8px 16px;
+  font-family: var(--font-head);
+  font-weight: 700;
+  font-size: 0.78rem;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  width: 100%;
+  order: -1;
+}
+.stop-all-btn:hover { background: rgba(226, 87, 76, 0.2); }
+
+/* --- Onglet Equipe : proposition --- */
+
+.team-proposal-summary {
+  font-size: 0.88rem;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+
+.team-proposal-agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.team-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+.team-chip-claude { color: var(--claude); border-color: var(--claude); background: var(--claude-dim); }
+.team-chip-codex { color: var(--codex); border-color: var(--codex); background: var(--codex-dim); }
+
+/* --- Onglet Equipe : vue equipe --- */
+
+.team-view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.team-view-head h3 { margin: 0; font-size: 0.95rem; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+
+.team-run-status {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  text-transform: lowercase;
+}
+.team-run-status.status-executing, .team-run-status.status-planning { color: var(--success); border-color: var(--success); }
+.team-run-status.status-failed { color: var(--danger); border-color: var(--danger); }
+.team-run-status.status-stopped { color: var(--muted); }
+
+.team-agents-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.team-agent-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.team-agent-claude { border-top: 3px solid var(--claude); }
+.team-agent-codex { border-top: 3px solid var(--codex); }
+
+.team-agent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.team-agent-provider {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.team-agent-role {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-bottom: 8px;
+  text-transform: capitalize;
+}
+
+.team-agent-task {
+  font-size: 0.8rem;
+  color: var(--text);
+  margin-bottom: 8px;
+  min-height: 1.2em;
+}
+
+.team-agent-status {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  text-transform: lowercase;
+}
+.team-agent-status.status-working { color: var(--success); border-color: var(--success); }
+.team-agent-status.status-error { color: var(--danger); border-color: var(--danger); }
+
+/* --- Onglet Equipe : tableau des taches --- */
+
+.task-board-columns {
+  display: flex;
+  gap: 14px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.task-column {
+  background: var(--panel-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px;
+  min-width: 200px;
+  flex: 1;
+}
+
+.task-column h4 {
+  margin: 0 0 10px;
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  display: flex;
+  justify-content: space-between;
+}
+
+.task-count {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.task-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 0.78rem;
+}
+
+.task-card-title { color: var(--text); margin-bottom: 4px; }
+.task-card-meta { color: var(--muted); font-family: var(--font-mono); font-size: 0.7rem; }
+.task-card-deps, .task-card-reviews { color: var(--muted); font-family: var(--font-mono); font-size: 0.68rem; margin-top: 2px; }
+
+/* --- Onglet Equipe : decisions --- */
+
+.team-decisions-feed {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.team-decisions-empty { color: var(--muted); font-size: 0.8rem; margin: 0; }
+
+.team-decision-item { display: flex; gap: 10px; }
+.team-decision-time { color: var(--muted); flex-shrink: 0; }
+.team-decision-text { color: var(--text); word-break: break-word; }
 .debug-item.debug-error .debug-msg { color: var(--danger); }

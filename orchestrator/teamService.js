@@ -23,6 +23,53 @@ const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
 const ACTIVE_RUN_STATUSES = ["planning", "executing"];
 const UNFINISHED_TASK_STATUSES = ["pending", "ready", "working", "review", "blocked"];
+// Une tentative, un rappel explicite si rien de reel ne s'est produit, puis
+// on arrete d'insister — jamais de boucle infinie sur un agent qui pretend
+// reussir sans rien produire.
+const MAX_TASK_ATTEMPTS = 2;
+
+// Empreinte d'un fichier : jamais de confiance dans le texte de l'agent pour
+// savoir s'il a "vraiment" fait le travail — seul un changement observable
+// sur le disque compte. Le hash de contenu est la verification la plus
+// fiable (detecte une reecriture au meme mtime/taille, improbable mais pas
+// impossible) ; en repli, mtime+taille si la lecture echoue (fichier
+// verrouille, binaire illisible, etc.) plutot que de planter.
+function fileFingerprint(fullPath) {
+  let stat;
+  try {
+    stat = fs.statSync(fullPath);
+  } catch {
+    return { existed: false, hash: null, mtimeMs: null, size: null };
+  }
+  if (!stat.isFile()) return { existed: true, hash: null, mtimeMs: stat.mtimeMs, size: stat.size };
+  try {
+    const hash = crypto.createHash("sha1").update(fs.readFileSync(fullPath)).digest("hex");
+    return { existed: true, hash, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return { existed: true, hash: null, mtimeMs: stat.mtimeMs, size: stat.size };
+  }
+}
+
+function snapshotTaskFiles(dir, files) {
+  return files.map((file) => ({ file, before: fileFingerprint(path.join(dir, file)) }));
+}
+
+// Renvoie les fichiers annonces par la tache qui n'ont subi AUCUN changement
+// observable depuis l'instantane "before" : ni creation, ni modification de
+// contenu (ou, a defaut de hash lisible, de mtime/taille). Un fichier qui
+// existait puis a disparu est considere comme une modification volontaire,
+// pas comme "non touche".
+function detectUntouchedFiles(dir, snapshots) {
+  return snapshots
+    .filter(({ file, before }) => {
+      const after = fileFingerprint(path.join(dir, file));
+      if (!before.existed) return !after.existed;
+      if (!after.existed) return false;
+      if (before.hash !== null && after.hash !== null) return before.hash === after.hash;
+      return before.mtimeMs === after.mtimeMs && before.size === after.size;
+    })
+    .map(({ file }) => file);
+}
 
 // Erreur "metier" (validation, regle refusee...) distincte d'un bug : server.js
 // s'en sert pour distinguer un code d'erreur exploitable par l'UI d'une
@@ -309,30 +356,59 @@ function createTeamService(deps) {
     }
 
     const dependencyTasks = task.dependencies.map(findTask).filter(Boolean);
-    const prompt = buildTaskPrompt(task, agent, dependencyTasks);
+    const hasExpectedFiles = task.files.length > 0;
 
+    // Ne se fie JAMAIS au seul texte de l'agent pour declarer un succes : si
+    // la tache annonce des fichiers, on compare une empreinte avant/apres
+    // reelle (fileFingerprint) — creation ou modification de contenu
+    // effective, jamais la parole du LLM. Une seule tentative de rappel
+    // explicite si rien de reel ne s'est produit, puis on arrete (voir
+    // MAX_TASK_ATTEMPTS) : ce n'est PAS le meme genre de retry qu'un
+    // probleme reseau, c'est un doute sur la sincerite du resultat.
     let res;
+    let untouchedFiles = [];
     try {
-      // Toujours un appel frais (pas de --continue) : le contexte utile est
-      // entierement dans le prompt (voir buildTaskPrompt), donc plusieurs
-      // agents sur le meme provider n'ont pas besoin de partager une notion
-      // ambigue de "derniere session". DETTE P1 (voir le plan) : brancher la
-      // reprise de session PAR AGENT (sessionIds.js, M2, deja construit et
-      // teste) reste a faire — mais son interet reel (cache de tokens via
-      // --resume/session id vs. contexte frais a chaque appel) n'a PAS
-      // encore ete mesure. Ne pas presenter ce choix comme une economie
-      // acquise avant d'avoir compare les deux approches sur un cas reel.
-      res = await runOnce(agent.provider, prompt, agent.permissions.join(","), false);
+      for (let attempt = 1; attempt <= MAX_TASK_ATTEMPTS; attempt++) {
+        const beforeSnapshot = hasExpectedFiles ? snapshotTaskFiles(dir, task.files) : [];
+        const retryNotice =
+          attempt > 1
+            ? `RAPPEL : ta tentative precedente a repondu sans erreur mais AUCUN changement reel n'a ete detecte sur le disque pour ${untouchedFiles.join(", ")}. Cette fois, cree/modifie VRAIMENT le(s) fichier(s) — ne termine pas tant que ce n'est pas fait. Si tu n'as pas les permissions necessaires pour le faire, dis-le EXPLICITEMENT dans ta reponse plutot que de pretendre avoir reussi. `
+            : "";
+        // Toujours un appel frais (pas de --continue) : le contexte utile
+        // est entierement dans le prompt (voir buildTaskPrompt), donc
+        // plusieurs agents sur le meme provider n'ont pas besoin de
+        // partager une notion ambigue de "derniere session". DETTE P1 (voir
+        // le plan) : brancher la reprise de session PAR AGENT (sessionIds.js,
+        // M2, deja construit et teste) reste a faire — mais son interet reel
+        // (cache de tokens via --resume/session id vs. contexte frais a
+        // chaque appel) n'a PAS encore ete mesure. Ne pas presenter ce choix
+        // comme une economie acquise avant d'avoir compare les deux
+        // approches sur un cas reel.
+        res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false);
+
+        if (res.stoppedByUser || res.code !== 0 || !hasExpectedFiles) {
+          untouchedFiles = [];
+          break;
+        }
+        untouchedFiles = detectUntouchedFiles(dir, beforeSnapshot);
+        if (!untouchedFiles.length) break; // changement reel detecte : pas besoin de reessayer
+
+        if (attempt < MAX_TASK_ATTEMPTS) {
+          logDebug("info", `[Equipe] Tache ${task.id} : code 0 mais aucun changement reel detecte, nouvelle tentative.`);
+        }
+      }
     } finally {
       fileLocks.release(task.id);
     }
 
     agent.currentTaskId = null;
+    const canWrite = agent.permissions.includes("Write") || agent.permissions.includes("Edit");
+
     if (res.stoppedByUser) {
       taskManager.forceFail(task, { interrupted: true, agentNotes: "Arrete par l'utilisateur." });
       agent.status = "stopped";
       decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: "arrete par l'utilisateur" });
-    } else if (res.code === 0) {
+    } else if (res.code === 0 && !untouchedFiles.length) {
       taskManager.transition(task, "completed", {
         result: { exitCode: 0, checks: [], agentNotes: (res.output || "").trim().slice(-2000), passed: true, interrupted: false },
       });
@@ -340,6 +416,46 @@ function createTeamService(deps) {
       agentModel.addHistory(agent, "task_completed", task.title);
       decisions.logEvent(run.id, "task_completed", { taskId: task.id });
       maybeRequestSubAgent(run, task, agent, res.output);
+    } else if (res.code === 0 && untouchedFiles.length) {
+      // Le CLI n'a signale aucune erreur, mais AUCUN changement reel n'a ete
+      // detecte sur les fichiers annonces, meme apres un rappel explicite.
+      const reason = `Aucun changement reel detecte sur ${untouchedFiles.join(", ")} apres ${MAX_TASK_ATTEMPTS} tentative(s) (code de sortie 0 mais rien sur le disque).`;
+      if (!canWrite) {
+        // Cause identifiee avec CERTITUDE (fait structurel connu, pas une
+        // supposition sur le texte de l'agent) : cet agent n'a pas la
+        // permission d'ecrire/editer. "blocked", pas "failed" : ce n'est pas
+        // l'agent qui a echoue, c'est une erreur d'affectation — un agent
+        // avec les bonnes permissions pourrait reprendre ce travail.
+        taskManager.transition(task, "blocked", {
+          result: { exitCode: 0, checks: [], agentNotes: `${reason} Permissions de l'agent : ${agent.permissions.join(",")}.`, passed: false, interrupted: false },
+        });
+        agent.status = "error";
+        decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: `permissions insuffisantes (${agent.permissions.join(",")})` });
+        // Demande DETERMINISTE d'un agent "developer" (role canonique
+        // writable) plutot que de laisser l'agent bloque en re-demander un
+        // clone de lui-meme : l'orchestrateur, pas le texte de l'agent,
+        // decide ici du role de remplacement.
+        try {
+          requestAgent({
+            runId: run.id,
+            requestingAgentId: agent.id,
+            role: "developer",
+            reason: `La tache "${task.title}" necessite des permissions d'ecriture que l'agent ${agent.role} n'a pas.`,
+            preferredProvider: agent.provider,
+          });
+        } catch (err) {
+          logDebug("info", `Demande automatique de developer ignoree (tache ${task.id}) : ${err.message}`);
+        }
+      } else {
+        // L'agent AVAIT les permissions necessaires et pretend quand meme
+        // avoir termine : ce n'est pas un probleme d'affectation, c'est
+        // l'agent qui n'a pas fait le travail annonce.
+        taskManager.transition(task, "failed", {
+          result: { exitCode: 0, checks: [], agentNotes: reason, passed: false, interrupted: false },
+        });
+        agent.status = "error";
+        decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason });
+      }
     } else {
       const authError = detectAuthError(agent.provider, res.output);
       taskManager.transition(task, "failed", {
@@ -561,8 +677,19 @@ function createTeamService(deps) {
       return { approved: false, reason: `limite de ${maxAgents} agents atteinte`, requestId };
     }
 
+    // Un sous-agent n'herite JAMAIS aveuglement d'un nom de role ambigu :
+    // "generalist"/"software-engineer"/... sont toujours normalises vers
+    // leur role canonique writable (ex: "developer") ici, sans la condition
+    // "seulement si la tache a besoin d'ecrire" de validateTeamProposal —
+    // par definition, une DEMANDE de sous-agent signale deja un besoin non
+    // couvert par l'agent demandeur, donc cloner son role ambigu (souvent
+    // celui qui vient de bloquer, voir executeTask) n'aurait aucun sens. Un
+    // role vraiment specialise (ex: "postgresql-specialist") n'est PAS un
+    // alias connu et reste donc inchange (toujours Read par defaut).
+    const effectiveRole = agentModel.resolveRoleAlias(role.trim());
+
     const agent = agentModel.createAgent({
-      role: role.trim(),
+      role: effectiveRole,
       provider,
       objective: reason.trim(),
       permissions: undefined, // toujours recalculees a partir du role, jamais fournies par l'appelant

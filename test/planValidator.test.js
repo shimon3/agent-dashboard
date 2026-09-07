@@ -132,6 +132,42 @@ test("validateTeamProposal rejette assignedAgentId qui ne reference aucun agent 
   assert.match(result.error, /assignedAgentId invalide/);
 });
 
+test("validateTeamProposal normalise un role alias (generalist) vers developer QUAND sa tache doit ecrire", () => {
+  const proposal = {
+    complexity: "simple",
+    agents: [{ id: "a1", role: "generalist", provider: "claude" }],
+    tasks: [{ id: "t1", title: "Creer un fichier", assignedAgentId: "a1", dependencies: [], files: ["out.txt"] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.agents[0].role, "developer");
+  assert.ok(result.value.agents[0].permissions.includes("Write"));
+});
+
+test("validateTeamProposal NE normalise PAS generalist si aucune de ses taches n'ecrit (reste Read seul)", () => {
+  const proposal = {
+    complexity: "simple",
+    agents: [{ id: "a1", role: "generalist", provider: "claude" }],
+    tasks: [{ id: "t1", title: "Analyser le code existant", assignedAgentId: "a1", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.agents[0].role, "generalist"); // pas promu, pas de besoin d'ecriture
+  assert.deepEqual(result.value.agents[0].permissions, ["Read"]);
+});
+
+test("validateTeamProposal ne rend jamais un role specialise inconnu automatiquement writable", () => {
+  const proposal = {
+    complexity: "simple",
+    agents: [{ id: "a1", role: "postgresql-specialist", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Migrer le schema", assignedAgentId: "a1", dependencies: [], files: ["schema.sql"] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.agents[0].role, "postgresql-specialist"); // pas un alias connu : jamais promu
+  assert.deepEqual(result.value.agents[0].permissions, ["Read"]);
+});
+
 test("validateTeamProposal renvoie une erreur si aucun JSON n'est trouve", () => {
   const result = validateTeamProposal("le LLM a juste raconte sa vie sans JSON");
   assert.equal(result.ok, false);

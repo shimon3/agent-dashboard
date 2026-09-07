@@ -9,7 +9,7 @@
 // maitre/esclave existant, qui reste intouche.
 
 const path = require("path");
-const { PROVIDERS, sanitizePermissions } = require("./agentModel");
+const { PROVIDERS, sanitizePermissions, resolveRoleAlias } = require("./agentModel");
 const { detectCycle } = require("./taskManager");
 
 const MAX_AGENTS_DEFAULT = 5;
@@ -94,8 +94,12 @@ function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) 
     return { ok: false, error: `Trop d'agents proposes (${obj.agents.length} > ${maxAgents}).` };
   }
 
+  // Premiere passe : forme de chaque agent (id/role/provider valides), SANS
+  // encore calculer ses permissions — on ne sait pas encore si une de ses
+  // taches a reellement besoin d'ecrire (voir la normalisation de role plus
+  // bas, apres avoir lu les taches).
   const agentIds = new Set();
-  const agents = [];
+  const rawAgents = [];
   for (const raw of obj.agents) {
     const id = isNonEmptyString(raw?.id) ? raw.id.trim() : null;
     const role = isNonEmptyString(raw?.role) ? raw.role.trim() : null;
@@ -108,13 +112,13 @@ function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) 
       return { ok: false, error: `Provider invalide pour l'agent ${id}: ${JSON.stringify(provider)}` };
     }
     agentIds.add(id);
-    agents.push({
+    rawAgents.push({
       id,
       role,
       name: isNonEmptyString(raw?.name) ? raw.name.trim() : role,
       provider,
       objective: isNonEmptyString(raw?.objective) ? raw.objective.trim() : "",
-      permissions: sanitizePermissions(raw?.permissions, role),
+      requestedPermissions: raw?.permissions,
     });
   }
 
@@ -185,6 +189,31 @@ function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) 
       fileOwner.set(f, t.assignedAgentId);
     }
   }
+
+  // Deuxieme passe : normalise le role de chaque agent MAINTENANT qu'on sait
+  // quelles taches lui sont reellement assignees. Un role "alias" generique
+  // (generalist, software-engineer...) n'est promu vers son role canonique
+  // (ex: "developer") QUE si au moins une de ses taches a des fichiers a
+  // produire — sinon il reste tel quel et retombe sur Read via
+  // sanitizePermissions, comme n'importe quel role non reconnu. Ca empeche
+  // un planificateur d'obtenir de l'ecriture juste en choisissant un nom de
+  // role vague, sans qu'aucune tache n'en ait reellement besoin ; et ca evite
+  // qu'un role invente qui a vraiment besoin d'ecrire retombe silencieusement
+  // sur Read seul (le bug observe en pratique : un agent "generalist" charge
+  // de creer un fichier, mais sans la permission de le faire).
+  const agents = rawAgents.map((raw) => {
+    const needsWrite = tasks.some((t) => t.assignedAgentId === raw.id && t.files.length > 0);
+    const alias = resolveRoleAlias(raw.role);
+    const effectiveRole = alias !== raw.role && needsWrite ? alias : raw.role;
+    return {
+      id: raw.id,
+      role: effectiveRole,
+      name: raw.name,
+      provider: raw.provider,
+      objective: raw.objective,
+      permissions: sanitizePermissions(raw.requestedPermissions, effectiveRole),
+    };
+  });
 
   return {
     ok: true,

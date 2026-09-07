@@ -28,8 +28,37 @@ const AGENT_STATUSES = ["idle", "working", "waiting", "paused", "stopped", "done
 
 const MAX_HISTORY = 20;
 
+// Alias connus vers un role SUPPORTE (jamais l'inverse) : un planificateur
+// LLM invente parfois un nom de role generique ("generalist",
+// "software-engineer"...) au lieu d'un des roles suggeres dans le prompt.
+// Sans normalisation, ce nom tombe dans le trou "role inconnu" et retombe
+// silencieusement sur Read seul (securite de dernier recours) — meme quand
+// la tache associee a clairement besoin d'ecrire. La normalisation ne
+// s'applique QUE quand l'appelant confirme que le besoin d'ecriture est
+// reel (voir planValidator.validateTeamProposal) ; sans cette confirmation,
+// le role reste tel quel et retombe donc sur Read, comme avant. Un role
+// vraiment specialise et inconnu (ex: "postgresql-specialist") n'est PAS
+// dans cette liste et n'est donc jamais rendu automatiquement writable.
+const ROLE_ALIASES = {
+  generalist: "developer",
+  "general-purpose": "developer",
+  "software-engineer": "developer",
+  "software engineer": "developer",
+  engineer: "developer",
+  programmer: "developer",
+  coder: "developer",
+  implementer: "developer",
+};
+
 function isValidProvider(provider) {
   return PROVIDERS.includes(provider);
+}
+
+// Renvoie le role canonique correspondant a un alias connu, ou le role
+// fourni tel quel si ce n'est pas un alias reconnu.
+function resolveRoleAlias(role) {
+  if (typeof role !== "string" || !role.trim()) return role;
+  return ROLE_ALIASES[role.trim().toLowerCase()] || role;
 }
 
 function permissionsForRole(role) {
@@ -119,8 +148,10 @@ module.exports = {
   PROVIDERS,
   ALL_PERMISSIONS,
   ROLE_PERMISSIONS,
+  ROLE_ALIASES,
   AGENT_STATUSES,
   isValidProvider,
+  resolveRoleAlias,
   permissionsForRole,
   sanitizePermissions,
   resolveProviderCapabilities,

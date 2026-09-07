@@ -79,6 +79,14 @@ const COMPLEX_PROPOSAL = JSON.stringify({
   ],
 });
 
+function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"] } = {}) {
+  return JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role, provider }],
+    tasks: [{ id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files }],
+  });
+}
+
 function baseDeps(overrides = {}) {
   const projectDir = overrides.projectDir || tempProjectDir();
   return {
@@ -220,6 +228,7 @@ test("start cree agents/taches et refuse un second lancement pendant qu'un run e
 
 test("une tache attend que sa dependance soit completed avant de demarrer", async () => {
   const order = [];
+  const projectDir = tempProjectDir();
   const proposalWithDep = JSON.stringify({
     complexity: "simple",
     agents: [{ id: "a1", role: "backend", provider: "codex" }],
@@ -232,14 +241,16 @@ test("une tache attend que sa dependance soit completed avant de demarrer", asyn
     async () => ({ code: 0, output: proposalWithDep }),
     async () => {
       order.push("t1");
+      fs.writeFileSync(path.join(projectDir, "a.txt"), "contenu a", "utf8"); // simule un vrai agent qui ecrit reellement
       return { code: 0, output: "ok" };
     },
     async () => {
       order.push("t2");
+      fs.writeFileSync(path.join(projectDir, "b.txt"), "contenu b", "utf8");
       return { code: 0, output: "ok" };
     },
   ]);
-  const service = createTeamService(baseDeps({ runOnce }));
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const proposal = await service.analyze({ goal: "deux etapes" });
   service.start({ proposalId: proposal.proposalId });
   await settle(6);
@@ -251,22 +262,25 @@ test("deux agents de providers differents executent leurs taches en parallele (a
   const dCodex = deferred();
   const dClaude = deferred();
   const order = [];
+  const projectDir = tempProjectDir();
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: COMPLEX_PROPOSAL }),
     async (provider) => {
       order.push(`${provider}-start`);
       const res = provider === "codex" ? await dCodex.promise : await dClaude.promise;
+      fs.writeFileSync(path.join(projectDir, provider === "codex" ? "api.js" : "ui.js"), "// genere", "utf8");
       order.push(`${provider}-end`);
       return res;
     },
     async (provider) => {
       order.push(`${provider}-start`);
       const res = provider === "codex" ? await dCodex.promise : await dClaude.promise;
+      fs.writeFileSync(path.join(projectDir, provider === "codex" ? "api.js" : "ui.js"), "// genere", "utf8");
       order.push(`${provider}-end`);
       return res;
     },
   ]);
-  const service = createTeamService(baseDeps({ runOnce }));
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const proposal = await service.analyze({ goal: "deux fronts" });
   service.start({ proposalId: proposal.proposalId });
   await settle();
@@ -303,14 +317,15 @@ test("un agent Equipe ne demarre pas tant que busy[provider] indique un chat en 
 test("un fichier est verrouille pendant l'execution de sa tache puis libere apres", async () => {
   const gate = deferred();
   let lockedDuring = null;
+  const projectDir = tempProjectDir();
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
     async () => {
       await gate.promise;
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "contenu", "utf8");
       return { code: 0, output: "ok" };
     },
   ]);
-  const projectDir = tempProjectDir();
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const proposal = await service.analyze({ goal: "ecris un fichier" });
   service.start({ proposalId: proposal.proposalId });
@@ -320,6 +335,138 @@ test("un fichier est verrouille pendant l'execution de sa tache puis libere apre
   await settle(6);
   assert.equal(lockedDuring, true);
   assert.equal(fileLocks.isLocked(projectDir, "out.txt"), false);
+  assert.equal(service.getState().tasks[0].status, "completed");
+});
+
+// --- Verification reelle du livrable (jamais la parole du LLM seule) ------
+
+test("exitCode 0 sans AUCUN changement reel => jamais completed (failed si l'agent a la permission d'ecrire)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend" }) }),
+    async () => ({ code: 0, output: "Fait !" }), // pretend avoir termine sans rien ecrire
+    async () => ({ code: 0, output: "Toujours fait, promis." }), // 2e tentative : toujours rien
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+
+  const snap = service.getState();
+  assert.equal(snap.tasks[0].status, "failed"); // "backend" a Write : c'est l'agent qui n'a pas fait le travail
+  assert.match(snap.tasks[0].result.agentNotes, /Aucun changement reel/);
+  assert.equal(runOnce.calls.length, 3); // 1 planification + 2 VRAIES tentatives d'execution
+});
+
+test("exitCode 0 sans changement + agent SANS permission d'ecrire => blocked, et un developer est demande automatiquement", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "architect", files: ["out.txt"] }) }),
+    async () => ({ code: 0, output: "Voici mon plan." }),
+    async () => ({ code: 0, output: "Toujours pas de fichier, mais voici encore le plan." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "cree un plan puis le fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+
+  const snap = service.getState();
+  assert.equal(snap.tasks[0].status, "blocked"); // erreur d'affectation, pas un echec de l'agent
+  assert.match(snap.tasks[0].result.agentNotes, /permission/i);
+  const developerAgent = snap.agents.find((a) => a.role === "developer");
+  assert.ok(developerAgent, "un agent developer aurait du etre demande automatiquement");
+  assert.equal(developerAgent.parentAgentId, snap.agents[0].id);
+  assert.ok(developerAgent.permissions.includes("Write"));
+});
+
+test("un fichier reellement CREE => la tache est completed", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend" }) }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "Fait." };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  assert.equal(service.getState().tasks[0].status, "completed");
+});
+
+test("un fichier EXISTANT dont le contenu change reellement => la tache est completed", async () => {
+  const projectDir = tempProjectDir();
+  fs.writeFileSync(path.join(projectDir, "out.txt"), "ancien contenu", "utf8");
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend" }) }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "nouveau contenu", "utf8");
+      return { code: 0, output: "Mis a jour." };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "met a jour out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  assert.equal(service.getState().tasks[0].status, "completed");
+});
+
+test("premier essai sans changement puis rappel reussi => completed (une seule retentative)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend" }) }),
+    async () => ({ code: 0, output: "Fait (mais rien ecrit)." }),
+    async (provider, prompt) => {
+      assert.match(prompt, /RAPPEL/); // confirme qu'un rappel explicite a bien ete envoye
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "Fait, pour de vrai cette fois." };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  assert.equal(service.getState().tasks[0].status, "completed");
+  assert.equal(runOnce.calls.length, 3); // 1 planification + 2 tentatives d'execution
+});
+
+test("requestAgent normalise TOUJOURS un role alias demande par un sous-agent (jamais un clone du role bloque)", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const { service, runId, requesterId } = await startedSimpleRun(runOnce);
+
+  const result = service.requestAgent({
+    runId,
+    requestingAgentId: requesterId,
+    role: "generalist", // le demandeur essaie de cloner un nom de role ambigu
+    reason: "besoin d'un autre generaliste",
+  });
+  assert.equal(result.approved, true);
+  assert.equal(result.agent.role, "developer"); // normalise, jamais "generalist" tel quel
+  assert.ok(result.agent.permissions.includes("Write"));
+
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
+});
+
+test("requestAgent laisse un role vraiment specialise inchange (pas un alias connu, reste Read par defaut)", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const { service, runId, requesterId } = await startedSimpleRun(runOnce);
+
+  const result = service.requestAgent({
+    runId,
+    requestingAgentId: requesterId,
+    role: "postgresql-specialist",
+    reason: "RLS complexe",
+  });
+  assert.equal(result.approved, true);
+  assert.equal(result.agent.role, "postgresql-specialist");
+  assert.deepEqual(result.agent.permissions, ["Read"]);
+
+  blocker.resolve({ code: 0, output: "ok" });
+  await settle();
 });
 
 // --- getState -------------------------------------------------------------
