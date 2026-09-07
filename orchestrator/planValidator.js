@@ -10,7 +10,7 @@
 
 const path = require("path");
 const { PROVIDERS, sanitizePermissions, resolveRoleAlias } = require("./agentModel");
-const { detectCycle } = require("./taskManager");
+const { detectCycle, TASK_TYPES } = require("./taskManager");
 
 const MAX_AGENTS_DEFAULT = 5;
 
@@ -145,12 +145,23 @@ function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) 
         return { ok: false, error: `Chemin de fichier suspect dans la tache ${id}: ${JSON.stringify(f)}` };
       }
     }
+    // taskType ABSENT (plan plus ancien) est accepte tel quel (null) : le
+    // repli prudent et deterministe (normalizeTaskType, base sur
+    // files.length) est applique plus tard, a la creation reelle de la
+    // tache (voir teamService.start -> taskManager.createTask). Un taskType
+    // present mais qui n'est PAS une valeur reconnue est en revanche une
+    // vraie erreur de plan, rejetee ici comme le reste des enums.
+    const taskType = isNonEmptyString(raw?.taskType) ? raw.taskType.trim() : null;
+    if (taskType !== null && !TASK_TYPES.includes(taskType)) {
+      return { ok: false, error: `taskType invalide pour la tache ${id}: ${JSON.stringify(raw?.taskType)}` };
+    }
     taskIds.add(id);
     tasks.push({
       id,
       title,
       description: isNonEmptyString(raw?.description) ? raw.description.trim() : "",
       assignedAgentId: raw.assignedAgentId,
+      taskType,
       dependencies,
       files: rawFiles,
     });

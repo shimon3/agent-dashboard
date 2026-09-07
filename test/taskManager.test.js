@@ -9,6 +9,8 @@ const {
   detectCycle,
   forceFail,
   reconcileAfterRestart,
+  normalizeTaskType,
+  requiresFileVerification,
 } = require("../orchestrator/taskManager");
 
 test("createTask pose les valeurs par defaut attendues", () => {
@@ -18,6 +20,36 @@ test("createTask pose les valeurs par defaut attendues", () => {
   assert.equal(task.maxReviewRounds, 2);
   assert.deepEqual(task.dependencies, []);
   assert.equal(task.result, null);
+  assert.equal(task.taskType, "verify"); // pas de fichier attendu : rien a verifier
+});
+
+test("createTask stocke un taskType explicite valide tel quel", () => {
+  const task = createTask({ title: "Verifie", taskType: "verify", files: ["a.txt"] });
+  assert.equal(task.taskType, "verify"); // pas ecrase par le fallback base sur files.length
+});
+
+test("normalizeTaskType garde un type reconnu tel quel", () => {
+  assert.equal(normalizeTaskType("create", true), "create");
+  assert.equal(normalizeTaskType("verify", false), "verify");
+  assert.equal(normalizeTaskType("command", false), "command");
+});
+
+test("normalizeTaskType retombe sur 'modify' pour un plan sans type qui annonce des fichiers", () => {
+  assert.equal(normalizeTaskType(undefined, true), "modify");
+  assert.equal(normalizeTaskType(null, true), "modify");
+  assert.equal(normalizeTaskType("delete", true), "modify"); // type invalide = comme absent
+});
+
+test("normalizeTaskType retombe sur 'verify' pour un plan sans type et sans fichier", () => {
+  assert.equal(normalizeTaskType(undefined, false), "verify");
+  assert.equal(normalizeTaskType("bogus", false), "verify");
+});
+
+test("requiresFileVerification distingue les types mutatifs des types de verification", () => {
+  assert.equal(requiresFileVerification("create"), true);
+  assert.equal(requiresFileVerification("modify"), true);
+  assert.equal(requiresFileVerification("verify"), false);
+  assert.equal(requiresFileVerification("command"), false);
 });
 
 test("createTask refuse un titre vide", () => {

@@ -79,11 +79,13 @@ const COMPLEX_PROPOSAL = JSON.stringify({
   ],
 });
 
-function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"] } = {}) {
+function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"], taskType } = {}) {
+  const task = { id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files };
+  if (taskType !== undefined) task.taskType = taskType; // omis => teste le repli sans taskType (retro-compat)
   return JSON.stringify({
     complexity: "simple",
     agents: [{ id: "a1", role, provider }],
-    tasks: [{ id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files }],
+    tasks: [task],
   });
 }
 
@@ -467,6 +469,134 @@ test("requestAgent laisse un role vraiment specialise inchange (pas un alias con
 
   blocker.resolve({ code: 0, output: "ok" });
   await settle();
+});
+
+// --- taskType : distingue taches mutatives et taches de verification ------
+// (bug reel observe : une derniere tache de VERIFICATION d'une app par
+// ailleurs correctement construite finissait "failed" juste parce qu'elle
+// n'avait rien eu a modifier — files melangeait "fichiers concernes" et
+// "fichier obligatoirement modifie". taskType separe les deux.)
+
+test("taskType create + exitCode 0 + aucun fichier cree => failed (protection conservee)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", taskType: "create" }) }),
+    async () => ({ code: 0, output: "Fait !" }),
+    async () => ({ code: 0, output: "Toujours fait, promis." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.taskType, "create");
+  assert.equal(task.status, "failed");
+});
+
+test("taskType modify + exitCode 0 + aucun changement => failed (protection conservee)", async () => {
+  const projectDir = tempProjectDir();
+  fs.writeFileSync(path.join(projectDir, "out.txt"), "ancien", "utf8");
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", taskType: "modify" }) }),
+    async () => ({ code: 0, output: "Mis a jour (soi-disant)." }),
+    async () => ({ code: 0, output: "Toujours mis a jour (soi-disant)." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "met a jour out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.taskType, "modify");
+  assert.equal(task.status, "failed");
+});
+
+test("taskType verify + exitCode 0 + aucun changement de fichier => completed (le vrai bug corrige)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: ["out.txt"] }) }),
+    async () => ({ code: 0, output: "Verification faite : tout est correct, rien a changer." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.taskType, "verify");
+  assert.equal(task.status, "completed"); // aucune modification requise pour une verification
+  assert.equal(runOnce.calls.length, 2); // 1 planification + 1 SEULE execution : pas de retry inutile
+});
+
+test("taskType verify qui detecte puis corrige un fichier => completed (correction non obligatoire mais permise)", async () => {
+  const projectDir = tempProjectDir();
+  fs.writeFileSync(path.join(projectDir, "out.txt"), "bug", "utf8");
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "developer", taskType: "verify", files: ["out.txt"] }) }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "corrige", "utf8"); // corrige un probleme trouve en verifiant
+      return { code: 0, output: "Bug trouve et corrige." };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie et corrige si besoin" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.status, "completed"); // avoir corrige ne penalise pas, mais ne l'exigeait pas non plus
+});
+
+test("taskType verify dont la verification echoue reellement (exitCode != 0) => failed", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] }) }),
+    async () => ({ code: 1, output: "Les tests echouent." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "lance les tests" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.status, "failed"); // un exitCode reel non nul reste toujours un echec, quel que soit le type
+});
+
+test("un plan SANS taskType qui annonce des fichiers reste protege (retro-compatibilite sure)", async () => {
+  const projectDir = tempProjectDir();
+  const legacyProposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files: ["out.txt"] }], // pas de taskType
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: legacyProposal }),
+    async () => ({ code: 0, output: "Fait (mais rien ecrit)." }),
+    async () => ({ code: 0, output: "Toujours rien ecrit." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "ecris out.txt" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.taskType, "modify"); // repli deduit de files.length > 0
+  assert.equal(task.status, "failed"); // toujours protege malgre l'absence de taskType explicite
+});
+
+test("un plan SANS taskType et SANS fichier attendu se comporte comme verify (pas de blocage inutile)", async () => {
+  const projectDir = tempProjectDir();
+  const legacyProposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "qa", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Analyser le code", assignedAgentId: "a1", dependencies: [], files: [] }],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: legacyProposal }),
+    async () => ({ code: 0, output: "Analyse terminee." }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "analyse le code" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  const task = service.getState().tasks[0];
+  assert.equal(task.taskType, "verify"); // repli deduit de l'absence de fichier
+  assert.equal(task.status, "completed");
 });
 
 // --- getState -------------------------------------------------------------

@@ -7,6 +7,39 @@ const crypto = require("crypto");
 
 const STATUSES = ["pending", "ready", "working", "review", "completed", "failed", "blocked"];
 
+// "files" decrit les fichiers CONCERNES par la tache (utile pour le
+// verrouillage, voir fileLocks.js) — ca ne dit rien de si un changement y
+// est OBLIGATOIRE pour reussir. C'est taskType qui porte cette information :
+// - create/modify : une tache MUTATIVE — completed exige un changement REEL
+//   observe sur le disque (voir teamService.executeTask), jamais la seule
+//   parole de l'agent.
+// - verify : une tache de VERIFICATION (tests, build, relecture...). Aucun
+//   changement de fichier n'est requis pour reussir ; elle peut neanmoins en
+//   corriger un si elle en a les permissions, mais ca ne determine jamais
+//   son succes a soi seul.
+// - command : execute une commande et juge son succes sur son resultat reel
+//   (code de sortie) — traitee comme "verify" pour la verification de
+//   fichiers (aucune exigee) ; la capture d'un exitCode de commande INTERNE
+//   a l'agent (pas celui du CLI lui-meme) est une extension P1 (voir le
+//   plan, "Agent QA").
+const TASK_TYPES = ["create", "modify", "verify", "command"];
+const MUTATIVE_TASK_TYPES = ["create", "modify"];
+
+// Repli prudent et deterministe pour un plan SANS taskType (retro-
+// compatibilite) : reproduit EXACTEMENT le comportement d'avant l'ajout de
+// ce champ — une tache qui annonce des fichiers est traitee comme mutative
+// (verification stricte, protection contre les faux "completed" conservee),
+// une tache sans fichier n'est jamais bloquee par une verification qui n'a
+// de toute facon rien a verifier.
+function normalizeTaskType(taskType, hasFiles) {
+  if (TASK_TYPES.includes(taskType)) return taskType;
+  return hasFiles ? "modify" : "verify";
+}
+
+function requiresFileVerification(taskType) {
+  return MUTATIVE_TASK_TYPES.includes(taskType);
+}
+
 // Transitions autorisees : empeche un bug ailleurs de faire sauter une tache
 // dans un etat incoherent (ex: "completed" directement depuis "pending").
 // "failed" et "completed" sont terminaux pour le P0 (pas de retry automatique).
@@ -23,8 +56,9 @@ const TRANSITIONS = {
   completed: [],
 };
 
-function createTask({ title, description, assignedAgentId, provider, dependencies, files, maxReviewRounds, runId }) {
+function createTask({ title, description, assignedAgentId, provider, dependencies, files, taskType, maxReviewRounds, runId }) {
   if (!title) throw new Error("Le titre de la tache est requis.");
+  const normalizedFiles = Array.isArray(files) ? [...files] : [];
   return {
     id: crypto.randomUUID(),
     title,
@@ -32,8 +66,9 @@ function createTask({ title, description, assignedAgentId, provider, dependencie
     assignedAgentId: assignedAgentId || null,
     provider: provider || null,
     status: "pending",
+    taskType: normalizeTaskType(taskType, normalizedFiles.length > 0),
     dependencies: Array.isArray(dependencies) ? [...dependencies] : [],
-    files: Array.isArray(files) ? [...files] : [],
+    files: normalizedFiles,
     result: null,
     reviewCount: 0,
     maxReviewRounds: typeof maxReviewRounds === "number" ? maxReviewRounds : 2,
@@ -174,6 +209,10 @@ function reconcileAfterRestart(tasks) {
 
 module.exports = {
   STATUSES,
+  TASK_TYPES,
+  MUTATIVE_TASK_TYPES,
+  normalizeTaskType,
+  requiresFileVerification,
   createTask,
   canTransition,
   transition,

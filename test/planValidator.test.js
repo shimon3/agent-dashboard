@@ -168,6 +168,36 @@ test("validateTeamProposal ne rend jamais un role specialise inconnu automatique
   assert.deepEqual(result.value.agents[0].permissions, ["Read"]);
 });
 
+test("validateTeamProposal accepte un taskType explicite valide (verify) et le preserve", () => {
+  const proposal = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "Verifie le build", assignedAgentId: "a1", taskType: "verify", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.tasks[0].taskType, "verify");
+});
+
+test("validateTeamProposal rejette un taskType explicite qui n'est pas une valeur reconnue", () => {
+  const proposal = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "a1", taskType: "delete", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /taskType invalide/);
+});
+
+test("validateTeamProposal accepte l'absence de taskType (plan ancien) : reste null, sans erreur", () => {
+  const proposal = {
+    ...VALID_PROPOSAL,
+    tasks: [{ id: "t1", title: "T1", assignedAgentId: "a1", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.tasks[0].taskType, null); // le repli est applique plus tard, a la creation reelle
+});
+
 test("validateTeamProposal renvoie une erreur si aucun JSON n'est trouve", () => {
   const result = validateTeamProposal("le LLM a juste raconte sa vie sans JSON");
   assert.equal(result.ok, false);

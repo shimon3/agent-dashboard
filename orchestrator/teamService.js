@@ -287,6 +287,7 @@ function createTeamService(deps) {
         description: proposed.description,
         assignedAgentId,
         provider: findAgent(assignedAgentId).provider,
+        taskType: proposed.taskType, // null (plan sans type) -> repli deterministe applique par createTask
         files: proposed.files,
         runId,
       });
@@ -356,20 +357,29 @@ function createTeamService(deps) {
     }
 
     const dependencyTasks = task.dependencies.map(findTask).filter(Boolean);
-    const hasExpectedFiles = task.files.length > 0;
+    // "files" dit quels fichiers sont CONCERNES (utile pour fileLocks
+    // ci-dessus, quel que soit le type) ; seul taskType dit si un changement
+    // y est OBLIGATOIRE pour reussir. Une tache "verify"/"command" peut
+    // legitimement reussir sans toucher a rien — voir taskManager.js pour la
+    // justification complete. Ne verifier une empreinte de fichier QUE pour
+    // les types mutatifs (create/modify) evite exactement le bug observe en
+    // pratique : une tache de verification finale declaree "failed" alors
+    // qu'elle avait reellement fait son travail (verifier), juste parce
+    // qu'elle n'avait rien eu a modifier.
+    const needsFileVerification = taskManager.requiresFileVerification(task.taskType) && task.files.length > 0;
 
     // Ne se fie JAMAIS au seul texte de l'agent pour declarer un succes : si
-    // la tache annonce des fichiers, on compare une empreinte avant/apres
-    // reelle (fileFingerprint) — creation ou modification de contenu
-    // effective, jamais la parole du LLM. Une seule tentative de rappel
-    // explicite si rien de reel ne s'est produit, puis on arrete (voir
-    // MAX_TASK_ATTEMPTS) : ce n'est PAS le meme genre de retry qu'un
-    // probleme reseau, c'est un doute sur la sincerite du resultat.
+    // la tache est mutative, on compare une empreinte avant/apres reelle
+    // (fileFingerprint) — creation ou modification de contenu effective,
+    // jamais la parole du LLM. Une seule tentative de rappel explicite si
+    // rien de reel ne s'est produit, puis on arrete (voir MAX_TASK_ATTEMPTS) :
+    // ce n'est PAS le meme genre de retry qu'un probleme reseau, c'est un
+    // doute sur la sincerite du resultat.
     let res;
     let untouchedFiles = [];
     try {
       for (let attempt = 1; attempt <= MAX_TASK_ATTEMPTS; attempt++) {
-        const beforeSnapshot = hasExpectedFiles ? snapshotTaskFiles(dir, task.files) : [];
+        const beforeSnapshot = needsFileVerification ? snapshotTaskFiles(dir, task.files) : [];
         const retryNotice =
           attempt > 1
             ? `RAPPEL : ta tentative precedente a repondu sans erreur mais AUCUN changement reel n'a ete detecte sur le disque pour ${untouchedFiles.join(", ")}. Cette fois, cree/modifie VRAIMENT le(s) fichier(s) — ne termine pas tant que ce n'est pas fait. Si tu n'as pas les permissions necessaires pour le faire, dis-le EXPLICITEMENT dans ta reponse plutot que de pretendre avoir reussi. `
@@ -386,7 +396,7 @@ function createTeamService(deps) {
         // approches sur un cas reel.
         res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false);
 
-        if (res.stoppedByUser || res.code !== 0 || !hasExpectedFiles) {
+        if (res.stoppedByUser || res.code !== 0 || !needsFileVerification) {
           untouchedFiles = [];
           break;
         }
@@ -744,10 +754,11 @@ function buildAnalyzePrompt(goal, maxAgents) {
     'Si un seul agent suffit largement, propose complexity="simple" avec un seul agent et une ou plusieurs taches sequentielles pour lui.',
     'Si l\'objectif necessite plusieurs competences (architecture, backend, frontend, QA, revue de securite...), propose complexity="complex" avec plusieurs agents.',
     'Pour chaque agent, choisis un role explicite (ex: architect, backend, frontend, qa, security-reviewer, devops) et un provider ("claude" ou "codex") — le choix du provider doit dependre de la tache, pas d\'une regle fixe.',
-    'Decoupe le travail en taches precises, chacune assignee a un seul agent, avec les fichiers exacts a creer/modifier dans "files". Utilise "dependencies" (liste d\'ids de taches) pour les taches qui doivent attendre qu\'une autre soit terminee — les taches sans dependance commune peuvent etre executees en parallele.',
+    'Decoupe le travail en taches precises, chacune assignee a un seul agent, avec les fichiers concernes dans "files" (ceux que la tache va lire, creer ou modifier — voir taskType ci-dessous pour savoir lesquels sont OBLIGATOIRES). Utilise "dependencies" (liste d\'ids de taches) pour les taches qui doivent attendre qu\'une autre soit terminee — les taches sans dependance commune peuvent etre executees en parallele.',
+    'Pour CHAQUE tache, precise aussi "taskType", une des 4 valeurs suivantes : "create" (cree un ou plusieurs NOUVEAUX fichiers — un changement reel sur le disque est OBLIGATOIRE pour reussir), "modify" (modifie un fichier EXISTANT — un changement reel est aussi OBLIGATOIRE), "verify" (verifie quelque chose de deja fait — tests, build, relecture de code, coherence entre les fichiers d\'autres agents — AUCUN changement de fichier n\'est requis pour reussir ; elle peut neanmoins corriger un probleme trouve si elle en a les permissions, mais ce n\'est jamais obligatoire) ou "command" (execute une verification et juge son succes sur son resultat reel, comme "verify"). Choisis "create"/"modify" UNIQUEMENT quand un changement de fichier reel doit exister a la fin pour que la tache soit consideree reussie — une derniere tache de verification globale doit etre "verify", jamais "modify".',
     'IMPORTANT : deux taches assignees a des agents DIFFERENTS ne doivent JAMAIS partager le meme fichier dans "files".',
     "Reponds UNIQUEMENT avec un objet JSON, sans texte avant ni apres, de la forme :",
-    '{"complexity": "simple"|"complex", "reason": "...", "agents": [{"id": "a1", "role": "...", "provider": "claude"|"codex", "objective": "..."}], "tasks": [{"id": "t1", "title": "...", "assignedAgentId": "a1", "dependencies": [], "files": ["..."]}]}',
+    '{"complexity": "simple"|"complex", "reason": "...", "agents": [{"id": "a1", "role": "...", "provider": "claude"|"codex", "objective": "..."}], "tasks": [{"id": "t1", "title": "...", "assignedAgentId": "a1", "taskType": "create"|"modify"|"verify"|"command", "dependencies": [], "files": ["..."]}]}',
   ].join(" ");
 }
 
@@ -761,11 +772,14 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
   return [
     `Tu es l'agent "${agent.name}" (role : ${agent.role}) au sein d'une equipe qui travaille sur le dossier de projet courant, en parallele avec d'autres agents sur d'autres fichiers.`,
     depSummaries ? `Ce qui a deja ete fait par les taches dont tu dependais : ${depSummaries}.` : "",
-    `Ta tache : ${task.title}.`,
+    `Ta tache (type: ${task.taskType}) : ${task.title}.`,
     task.description || "",
     task.files.length
-      ? `Fichiers dont tu es responsable : ${task.files.join(", ")}. Ne modifie aucun autre fichier assigne a un autre agent.`
+      ? `Fichiers concernes : ${task.files.join(", ")}. Ne modifie aucun fichier assigne a un autre agent.`
       : "",
+    task.taskType === "verify" || task.taskType === "command"
+      ? "Ceci est une tache de VERIFICATION : tu n'as PAS besoin de modifier de fichier pour reussir, contente-toi de verifier reellement (tests, build, relecture...) et de rapporter le resultat honnetement. Si tu detectes un probleme que tu peux corriger avec tes permissions actuelles, tu peux le faire, mais ce n'est pas obligatoire pour reussir."
+      : "Ceci est une tache qui doit produire un changement REEL et VERIFIABLE sur le disque (creation ou modification d'un fichier) — ne termine pas en pretendant avoir reussi si le changement n'existe pas vraiment.",
     "Traite cette tache maintenant et reponds en consequence.",
     // Protocole explicite pour la demande de sous-agent (voir
     // maybeRequestSubAgent/isStructuredAgentRequest ci-dessus) : sans cette
