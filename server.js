@@ -377,8 +377,6 @@ app.post("/api/agent/pause", (req, res) => {
   res.json({ ok: true, paused: agentControl[agent].paused });
 });
 
-app.get("/api/debug", (_req, res) => res.json(debugLog.slice(-200)));
-
 // --- Connexion aux comptes depuis l'application (pas de terminal a ouvrir) --
 // Ces commandes ouvrent elles-memes le navigateur pour la page de connexion
 // (comportement natif des deux CLI) : l'app se contente de les lancer et de
