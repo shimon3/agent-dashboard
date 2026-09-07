@@ -514,7 +514,10 @@ test("taskType verify + exitCode 0 + aucun changement de fichier => completed (l
   const projectDir = tempProjectDir();
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: ["out.txt"] }) }),
-    async () => ({ code: 0, output: "Verification faite : tout est correct, rien a changer." }),
+    async () => ({
+      code: 0,
+      output: 'Verification faite : tout est correct, rien a changer. {"taskResult":{"verdict":"passed","summary":"Tout est conforme.","checks":[]}}',
+    }),
   ]);
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const proposal = await service.analyze({ goal: "verifie out.txt" });
@@ -533,7 +536,10 @@ test("taskType verify qui detecte puis corrige un fichier => completed (correcti
     async () => ({ code: 0, output: buildSingleTaskProposal({ role: "developer", taskType: "verify", files: ["out.txt"] }) }),
     async () => {
       fs.writeFileSync(path.join(projectDir, "out.txt"), "corrige", "utf8"); // corrige un probleme trouve en verifiant
-      return { code: 0, output: "Bug trouve et corrige." };
+      return {
+        code: 0,
+        output: 'Bug trouve et corrige. {"taskResult":{"verdict":"passed","summary":"Bug corrige et revalide.","checks":[]}}',
+      };
     },
   ]);
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
@@ -588,7 +594,10 @@ test("un plan SANS taskType et SANS fichier attendu se comporte comme verify (pa
   });
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: legacyProposal }),
-    async () => ({ code: 0, output: "Analyse terminee." }),
+    async () => ({
+      code: 0,
+      output: 'Analyse terminee. {"taskResult":{"verdict":"passed","summary":"Code analyse, rien a signaler.","checks":[]}}',
+    }),
   ]);
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const proposal = await service.analyze({ goal: "analyse le code" });
@@ -597,6 +606,70 @@ test("un plan SANS taskType et SANS fichier attendu se comporte comme verify (pa
   const task = service.getState().tasks[0];
   assert.equal(task.taskType, "verify"); // repli deduit de l'absence de fichier
   assert.equal(task.status, "completed");
+});
+
+// --- Verdict FONCTIONNEL structure vs succes TECHNIQUE (exitCode) --------
+// (bug reel observe : un agent QA Codex concluait explicitement "echec" en
+// prose tout en repondant normalement — exitCode 0 — et la tache finissait
+// quand meme "completed". Le verdict structure {"taskResult":{"verdict":
+// ...}} prime desormais toujours sur le seul exitCode.)
+
+async function runVerifyTask(output, { code = 0 } = {}) {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] }) }),
+    async () => ({ code, output }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  return service.getState().tasks[0];
+}
+
+test("verdict structure exitCode 0 + verdict=passed => completed", async () => {
+  const task = await runVerifyTask('{"taskResult":{"verdict":"passed","summary":"Tout est bon.","checks":[]}}');
+  assert.equal(task.status, "completed");
+  assert.equal(task.result.passed, true);
+});
+
+test("verdict structure exitCode 0 + verdict=failed => failed", async () => {
+  const task = await runVerifyTask('{"taskResult":{"verdict":"failed","summary":"Verdict QA : echec en l\'etat.","checks":[]}}');
+  assert.equal(task.status, "failed");
+  assert.match(task.result.agentNotes, /echec/);
+});
+
+test("verdict structure exitCode 0 + verdict=blocked => blocked", async () => {
+  const task = await runVerifyTask('{"taskResult":{"verdict":"blocked","summary":"Impossible de conclure : dependance manquante.","checks":[]}}');
+  assert.equal(task.status, "blocked");
+});
+
+test("exitCode non-zero sur une tache de verification => failed (jamais completed)", async () => {
+  const task = await runVerifyTask("Le processus a plante.", { code: 1 });
+  assert.equal(task.status, "failed");
+  assert.equal(task.result.exitCode, 1);
+});
+
+test("exitCode 0 sans aucun resultat structure => jamais completed", async () => {
+  const task = await runVerifyTask("Tout s'est bien passe, succes total, aucun probleme trouve.");
+  assert.notEqual(task.status, "completed");
+  assert.equal(task.status, "failed"); // statut sur par defaut, jamais un succes suppose
+  assert.match(task.result.agentNotes, /verdict structure/);
+});
+
+test("le mot 'failed' dans une explication libre n'affecte pas un verdict structure 'passed' (pas de recherche naive de mots)", async () => {
+  const task = await runVerifyTask(
+    'J\'ai corrige un bug qui provoquait un failed sur l\'ancienne version. {"taskResult":{"verdict":"passed","summary":"Corrige et revalide.","checks":[]}}'
+  );
+  assert.equal(task.status, "completed"); // le verdict STRUCTURE l'emporte, jamais un mot repere dans le texte
+});
+
+test("un bloc taskResult malforme (JSON invalide ou verdict hors enum) => jamais completed", async () => {
+  const malformedJson = await runVerifyTask('Voici le resultat : {"taskResult": { verdict PAS DU JSON VALIDE');
+  assert.notEqual(malformedJson.status, "completed");
+
+  const badVerdict = await runVerifyTask('{"taskResult":{"verdict":"peut-etre","summary":"..."}}');
+  assert.notEqual(badVerdict.status, "completed");
 });
 
 // --- getState -------------------------------------------------------------
@@ -832,6 +905,7 @@ test("un agent qui signale un besoin de specialiste dans sa sortie declenche une
   const taskOutput = [
     "Voici mon analyse...",
     JSON.stringify({ type: "agent_request", role: "postgresql-specialist", reason: "RLS complexe", preferredProvider: "codex" }),
+    JSON.stringify({ taskResult: { verdict: "passed", summary: "Analyse terminee, specialiste requis pour la suite.", checks: [] } }),
   ].join("\n");
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: proposalWithSignal }),
@@ -861,6 +935,7 @@ test("un objet {type:agent_request} incomplet (role/reason manquants) n'est PAS 
   const taskOutput = [
     "Voici un exemple de payload que le webhook pourrait recevoir :",
     JSON.stringify({ type: "agent_request", note: "ceci n'est qu'un exemple de donnees, pas une vraie demande" }),
+    JSON.stringify({ taskResult: { verdict: "passed", summary: "Exemple ecrit dans la reponse.", checks: [] } }),
   ].join("\n");
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: proposalSimple }),
@@ -872,7 +947,8 @@ test("un objet {type:agent_request} incomplet (role/reason manquants) n'est PAS 
   await settle(6);
 
   const snap = service.getState();
-  assert.equal(snap.agents.length, 1); // aucun agent supplementaire cree
+  assert.equal(snap.tasks[0].status, "completed"); // le verdict passed est bien pris en compte
+  assert.equal(snap.agents.length, 1); // mais l'objet agent_request incomplet n'a jamais cree d'agent
 });
 
 // --- init() : persistance + reconciliation apres redemarrage ---------------

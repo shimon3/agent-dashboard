@@ -367,6 +367,13 @@ function createTeamService(deps) {
     // qu'elle avait reellement fait son travail (verifier), juste parce
     // qu'elle n'avait rien eu a modifier.
     const needsFileVerification = taskManager.requiresFileVerification(task.taskType) && task.files.length > 0;
+    // verify/command : le succes TECHNIQUE du CLI (exitCode 0) ne dit rien
+    // du verdict FONCTIONNEL de la verification elle-meme — un agent QA peut
+    // repondre normalement (exitCode 0) tout en concluant "echec" en prose.
+    // Ces types exigent donc un verdict STRUCTURE (voir buildTaskPrompt +
+    // planValidator.validateTaskResult), jamais une recherche de mots dans
+    // le texte libre ni le seul exitCode.
+    const isVerificationTask = !taskManager.requiresFileVerification(task.taskType);
 
     // Ne se fie JAMAIS au seul texte de l'agent pour declarer un succes : si
     // la tache est mutative, on compare une empreinte avant/apres reelle
@@ -374,7 +381,9 @@ function createTeamService(deps) {
     // jamais la parole du LLM. Une seule tentative de rappel explicite si
     // rien de reel ne s'est produit, puis on arrete (voir MAX_TASK_ATTEMPTS) :
     // ce n'est PAS le meme genre de retry qu'un probleme reseau, c'est un
-    // doute sur la sincerite du resultat.
+    // doute sur la sincerite du resultat. Les taches de verification
+    // n'utilisent pas cette boucle (un seul appel : le point critique pour
+    // elles est le verdict structure, pas un changement de fichier).
     let res;
     let untouchedFiles = [];
     try {
@@ -396,7 +405,7 @@ function createTeamService(deps) {
         // approches sur un cas reel.
         res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false);
 
-        if (res.stoppedByUser || res.code !== 0 || !needsFileVerification) {
+        if (isVerificationTask || res.stoppedByUser || res.code !== 0 || !needsFileVerification) {
           untouchedFiles = [];
           break;
         }
@@ -413,11 +422,76 @@ function createTeamService(deps) {
 
     agent.currentTaskId = null;
     const canWrite = agent.permissions.includes("Write") || agent.permissions.includes("Edit");
+    const taskResultValidation =
+      isVerificationTask && !res.stoppedByUser ? planValidator.validateTaskResult(res.output) : null;
 
     if (res.stoppedByUser) {
       taskManager.forceFail(task, { interrupted: true, agentNotes: "Arrete par l'utilisateur." });
       agent.status = "stopped";
       decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: "arrete par l'utilisateur" });
+    } else if (isVerificationTask) {
+      if (res.code !== 0) {
+        // exitCode != 0 : echec TECHNIQUE reel du CLI. "blocked" seulement
+        // si la cause identifiee est externe/recuperable (auth/connexion),
+        // "failed" sinon — jamais "completed" quoi qu'il arrive.
+        const authError = detectAuthError(agent.provider, res.output);
+        if (authError) {
+          taskManager.transition(task, "blocked", {
+            result: { exitCode: res.code, checks: [], agentNotes: authError, passed: false, interrupted: false },
+          });
+          agent.status = "error";
+          decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: authError });
+        } else {
+          taskManager.transition(task, "failed", {
+            result: {
+              exitCode: res.code,
+              checks: [],
+              agentNotes: (res.output || "").trim().slice(-2000),
+              passed: false,
+              interrupted: false,
+            },
+          });
+          agent.status = "error";
+          decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: `code de sortie ${res.code}` });
+        }
+      } else if (taskResultValidation && taskResultValidation.ok) {
+        // Verdict STRUCTURE trouve et valide : c'est LUI qui decide, jamais
+        // exitCode seul ni un mot-cle repere dans le texte libre.
+        const { verdict, summary, checks } = taskResultValidation.value;
+        const agentNotes = summary || (res.output || "").trim().slice(-2000);
+        if (verdict === "passed") {
+          taskManager.transition(task, "completed", {
+            result: { exitCode: 0, checks, agentNotes, passed: true, interrupted: false },
+          });
+          agent.status = "idle";
+          agentModel.addHistory(agent, "task_completed", task.title);
+          decisions.logEvent(run.id, "task_completed", { taskId: task.id });
+          maybeRequestSubAgent(run, task, agent, res.output);
+        } else if (verdict === "blocked") {
+          taskManager.transition(task, "blocked", {
+            result: { exitCode: 0, checks, agentNotes, passed: false, interrupted: false },
+          });
+          agent.status = "error";
+          decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: agentNotes });
+        } else {
+          taskManager.transition(task, "failed", {
+            result: { exitCode: 0, checks, agentNotes, passed: false, interrupted: false },
+          });
+          agent.status = "error";
+          decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: agentNotes });
+        }
+      } else {
+        // Aucun verdict structure exploitable (bloc absent ou malforme) :
+        // ne JAMAIS declarer completed par defaut — voir la regle explicite.
+        const reason = `Aucun verdict structure exploitable dans la reponse (bloc taskResult attendu)${
+          taskResultValidation ? ` : ${taskResultValidation.error}` : ""
+        }.`;
+        taskManager.transition(task, "failed", {
+          result: { exitCode: 0, checks: [], agentNotes: reason, passed: false, interrupted: false },
+        });
+        agent.status = "error";
+        decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason });
+      }
     } else if (res.code === 0 && !untouchedFiles.length) {
       taskManager.transition(task, "completed", {
         result: { exitCode: 0, checks: [], agentNotes: (res.output || "").trim().slice(-2000), passed: true, interrupted: false },
@@ -778,7 +852,14 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
       ? `Fichiers concernes : ${task.files.join(", ")}. Ne modifie aucun fichier assigne a un autre agent.`
       : "",
     task.taskType === "verify" || task.taskType === "command"
-      ? "Ceci est une tache de VERIFICATION : tu n'as PAS besoin de modifier de fichier pour reussir, contente-toi de verifier reellement (tests, build, relecture...) et de rapporter le resultat honnetement. Si tu detectes un probleme que tu peux corriger avec tes permissions actuelles, tu peux le faire, mais ce n'est pas obligatoire pour reussir."
+      ? [
+          "Ceci est une tache de VERIFICATION : tu n'as PAS besoin de modifier de fichier pour reussir, contente-toi de verifier reellement (tests, build, relecture...) et de rapporter le resultat honnetement. Si tu detectes un probleme que tu peux corriger avec tes permissions actuelles, tu peux le faire, mais ce n'est pas obligatoire pour reussir.",
+          // Protocole explicite du verdict (voir planValidator.validateTaskResult
+          // et teamService.executeTask) : le succes de cette tache n'est
+          // JAMAIS deduit du texte libre ni du seul fait que tu repondes sans
+          // planter — seul ce bloc JSON final compte.
+          'IMPORTANT : termine IMPERATIVEMENT ta reponse par UN SEUL bloc JSON de cette forme exacte, sans rien d\'autre sur cette ligne : {"taskResult":{"verdict":"passed"|"failed"|"blocked","summary":"resume honnete en une phrase","checks":[{"label":"...","passed":true|false}]}}. Le champ "verdict" doit refleter ton evaluation REELLE, jamais "passed" par defaut : utilise "failed" si la verification echoue reellement, "blocked" si tu ne peux pas conclure (permissions insuffisantes, dependance manquante, information indisponible...). Sans ce bloc JSON exploitable, ta tache sera consideree en echec meme si le reste de ta reponse semble positif.',
+        ].join(" ")
       : "Ceci est une tache qui doit produire un changement REEL et VERIFIABLE sur le disque (creation ou modification d'un fichier) — ne termine pas en pretendant avoir reussi si le changement n'existe pas vraiment.",
     "Traite cette tache maintenant et reponds en consequence.",
     // Protocole explicite pour la demande de sous-agent (voir

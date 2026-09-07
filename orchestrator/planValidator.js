@@ -258,10 +258,42 @@ function validateReviewVerdict(rawText) {
   };
 }
 
+const TASK_RESULT_VERDICTS = ["passed", "failed", "blocked"];
+
+// Verdict FONCTIONNEL d'une tache verify/command — distinct du succes
+// TECHNIQUE du processus CLI (exitCode). Un exitCode 0 dit seulement "le CLI
+// n'a pas plante", pas "la verification a reussi" : un agent QA peut tres
+// bien conclure "echec" en prose tout en repondant normalement. On exige
+// donc ce bloc JSON structure plutot que de chercher des mots ("echec",
+// "success"...) dans du texte libre, ce qui serait fragile et manipulable.
+// Si aucun bloc exploitable n'est trouve, l'appelant (teamService) ne doit
+// JAMAIS declarer la tache reussie par defaut.
+function validateTaskResult(rawText) {
+  const obj = extractJsonObject(rawText, (o) => isPlainObject(o) && isPlainObject(o.taskResult));
+  if (!obj) {
+    return { ok: false, error: "Aucun bloc taskResult structure et exploitable dans la reponse." };
+  }
+  const taskResult = obj.taskResult;
+  const verdict = TASK_RESULT_VERDICTS.includes(taskResult.verdict) ? taskResult.verdict : null;
+  if (!verdict) {
+    return { ok: false, error: `verdict invalide ou manquant dans taskResult: ${JSON.stringify(taskResult.verdict)}` };
+  }
+  return {
+    ok: true,
+    value: {
+      verdict,
+      summary: isNonEmptyString(taskResult.summary) ? taskResult.summary.trim() : "",
+      checks: Array.isArray(taskResult.checks) ? taskResult.checks : [],
+    },
+  };
+}
+
 module.exports = {
   MAX_AGENTS_DEFAULT,
+  TASK_RESULT_VERDICTS,
   extractJsonObject,
   looksLikeSafeRelativePath,
   validateTeamProposal,
   validateReviewVerdict,
+  validateTaskResult,
 };

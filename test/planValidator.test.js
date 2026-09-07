@@ -4,6 +4,7 @@ const {
   extractJsonObject,
   validateTeamProposal,
   validateReviewVerdict,
+  validateTaskResult,
 } = require("../orchestrator/planValidator");
 
 const VALID_PROPOSAL = {
@@ -201,6 +202,40 @@ test("validateTeamProposal accepte l'absence de taskType (plan ancien) : reste n
 test("validateTeamProposal renvoie une erreur si aucun JSON n'est trouve", () => {
   const result = validateTeamProposal("le LLM a juste raconte sa vie sans JSON");
   assert.equal(result.ok, false);
+});
+
+test("validateTaskResult extrait un verdict structure valide, meme noye dans du texte libre", () => {
+  const output = [
+    "Voici mon analyse detaillee du build...",
+    "Plusieurs choses semblent correctes mais j'ai trouve un probleme.",
+    '{"taskResult":{"verdict":"failed","summary":"Le build echoue sur une erreur de syntaxe.","checks":[{"label":"build","passed":false}]}}',
+  ].join("\n");
+  const result = validateTaskResult(output);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.verdict, "failed");
+  assert.equal(result.value.summary, "Le build echoue sur une erreur de syntaxe.");
+  assert.equal(result.value.checks.length, 1);
+});
+
+test("validateTaskResult ignore un mot 'failed' dans le texte libre si le verdict structure est 'passed'", () => {
+  const output = [
+    "J'ai corrige un bug qui provoquait un failed sur l'ancienne version.",
+    '{"taskResult":{"verdict":"passed","summary":"Tout est en ordre maintenant.","checks":[]}}',
+  ].join("\n");
+  const result = validateTaskResult(output);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.verdict, "passed"); // jamais une recherche naive de mots dans le texte
+});
+
+test("validateTaskResult rejette un verdict qui n'est pas dans l'enum", () => {
+  const result = validateTaskResult('{"taskResult":{"verdict":"maybe","summary":"..."}}');
+  assert.equal(result.ok, false);
+});
+
+test("validateTaskResult echoue sans bloc taskResult exploitable", () => {
+  assert.equal(validateTaskResult("Tout va bien, succes total !").ok, false);
+  assert.equal(validateTaskResult('{"other":"objet sans rapport"}').ok, false);
+  assert.equal(validateTaskResult("{ pas du json valide du tout").ok, false);
 });
 
 test("validateReviewVerdict accepte approved/changes_requested et rejette le reste", () => {
