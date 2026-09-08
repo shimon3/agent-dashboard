@@ -1406,6 +1406,17 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
     task.files.length
       ? `Fichiers concernes : ${task.files.join(", ")}. Ne modifie aucun fichier assigne a un autre agent.`
       : "",
+    // Trouve son origine dans un vrai incident : un agent QA a lance
+    // `taskkill /F /IM node.exe` pour liberer un port deja occupe par SON
+    // PROPRE serveur de test resteant d'une tentative precedente, et a ainsi
+    // tue AUSSI le process orchestrateur (lui-meme un node.exe) qui l'avait
+    // lance — le run est reste bloque indefiniment, sans que le verdict
+    // (pourtant "passed") n'ait jamais pu etre recupere. S'applique a TOUTE
+    // tache ayant Bash, pas seulement verify/command : n'importe quel role
+    // peut avoir besoin de demarrer/arreter un serveur de test.
+    agent.permissions.includes("Bash")
+      ? "Tu as acces a Bash : n'arrete JAMAIS un processus par nom generique ou par image globale — interdits : `taskkill /IM node.exe`, `taskkill /F /IM node.exe`, `pkill node`, `killall node`, `Stop-Process -Name node` (ou tout equivalent qui cible un NOM plutot qu'un PID precis). Un tel nom correspond aussi bien au processus qui t'a lance qu'a ceux des autres agents : le tuer casserait tout le run, pas seulement ton propre serveur de test. Si tu dois arreter un serveur que TU as toi-meme demarre, identifie et cible UNIQUEMENT son PID exact (ex: repere-le via `netstat -ano` ou l'ID renvoye au lancement, puis `taskkill /PID <pid> /F` ou `kill <pid>`). Ne tue jamais le processus parent/orchestrateur, ni un processus que tu n'as pas toi-meme cree."
+      : "",
     task.taskType === "verify" || task.taskType === "command"
       ? [
           "Ceci est une tache de VERIFICATION : tu n'as PAS besoin de modifier de fichier pour reussir, contente-toi de verifier reellement (tests, build, relecture...) et de rapporter le resultat honnetement. Si tu detectes un probleme que tu peux corriger avec tes permissions actuelles, tu peux le faire, mais ce n'est pas obligatoire pour reussir.",

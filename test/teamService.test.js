@@ -2700,3 +2700,81 @@ test("resumeRun puis STOP ALL : la tache reprise et en cours est bien forcee fai
   assert.equal(state.tasks[0].result.interrupted, true);
   assert.equal(state.run.status, "stopped");
 });
+
+// --- Garde-fou process (buildTaskPrompt) ------------------------------------
+// Regression directe d'un incident reel (live test P1.2) : un agent QA a
+// libere un port occupe par son propre serveur de test via
+// `taskkill /F /IM node.exe`, tuant AUSSI le process orchestrateur (lui-meme
+// un node.exe) qui l'avait lance — run reste bloque indefiniment malgre un
+// verdict QA "passed" jamais recupere. Ces tests verifient le CONTENU reel du
+// prompt envoye a runOnce, jamais une phrase figee et fragile : plusieurs
+// assertions/regex simples sur les concepts (interdiction par nom generique,
+// obligation de cibler un PID exact, protection explicite du parent).
+
+test("buildTaskPrompt : un agent avec Bash recoit l'interdiction de tuer un processus par nom generique, l'obligation de cibler un PID exact, et la protection du parent/orchestrateur", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "codex", files: ["out.txt"], taskType: "create" }) }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "cree un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+
+  const taskPrompt = runOnce.calls[1].prompt;
+
+  // Interdiction par nom/image generique : plusieurs formes interdites citees.
+  assert.match(taskPrompt, /taskkill/i);
+  assert.match(taskPrompt, /\/IM node\.exe/i);
+  assert.match(taskPrompt, /pkill node/i);
+  assert.match(taskPrompt, /killall node/i);
+  assert.match(taskPrompt, /Stop-Process -Name node/i);
+
+  // Obligation de cibler un PID exact plutot qu'un nom.
+  assert.match(taskPrompt, /PID/);
+  assert.match(taskPrompt, /pid exact|pid precis/i);
+
+  // Protection explicite du process parent/orchestrateur.
+  assert.match(taskPrompt, /processus parent|parent\/orchestrateur|orchestrateur/i);
+  assert.match(taskPrompt, /ne tue jamais/i);
+});
+
+test("buildTaskPrompt : un agent SANS Bash (Read seul) ne recoit pas la consigne process (rien a en faire)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "architect", provider: "claude", files: [], taskType: "verify" }) }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+
+  const taskPrompt = runOnce.calls[1].prompt;
+  assert.doesNotMatch(taskPrompt, /taskkill/i);
+  assert.doesNotMatch(taskPrompt, /pkill/i);
+});
+
+test("buildTaskPrompt : la consigne process s'applique a TOUTE tache avec Bash, pas seulement verify/command (ex: une tache create)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" }) }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle();
+
+  // "qa" (Bash) sur une tache verify : deja couvert par le 1er test avec
+  // "backend"/create ci-dessus. Confirme ici que ce n'est pas specifique a
+  // un seul taskType : les deux recoivent la consigne des lors que Bash est
+  // present, quel que soit task.taskType.
+  const taskPrompt = runOnce.calls[1].prompt;
+  assert.match(taskPrompt, /taskkill/i);
+  assert.match(taskPrompt, /pid exact|pid precis/i);
+});
