@@ -688,6 +688,20 @@ document.getElementById("dirSave").addEventListener("click", async () => {
 
 let plannerProvider = "claude";
 let currentProposal = null; // { proposalId, proposal }
+let teamConfig = { roles: [], providers: ["claude", "codex"] };
+
+async function loadTeamConfig() {
+  try {
+    const res = await fetch("/api/team/config");
+    const data = await res.json();
+    if (data.ok) teamConfig = { roles: data.roles, providers: data.providers };
+  } catch (err) {
+    // Sans config chargee, l'edition de proposition retombe sur une liste de
+    // roles vide (select limite au role courant de chaque agent) : degrade
+    // proprement plutot que de planter l'affichage de la proposition.
+  }
+}
+loadTeamConfig();
 
 document.querySelectorAll(".pill[data-planner]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -771,13 +785,78 @@ function renderTeamProposal(proposalId, proposal) {
     `${complexityLabel} — ${proposal.agents.length} agent(s), ${proposal.tasks.length} tache(s).` +
     (proposal.reason ? ` ${proposal.reason}` : "");
   teamProposalAgents.innerHTML = "";
+  const canRemove = proposal.agents.length > 1;
+
   proposal.agents.forEach((agent) => {
-    const chip = document.createElement("span");
-    chip.className = `team-chip team-chip-${agent.provider}`;
-    chip.textContent = `${agent.provider === "claude" ? "Claude" : "Codex"} — ${agent.role}`;
-    teamProposalAgents.appendChild(chip);
+    const row = document.createElement("div");
+    row.className = "team-proposal-agent";
+
+    const roleSelect = document.createElement("select");
+    roleSelect.className = "team-proposal-agent-role";
+    const roleOptions = teamConfig.roles.includes(agent.role) ? teamConfig.roles : [agent.role, ...teamConfig.roles];
+    roleOptions.forEach((role) => {
+      const opt = document.createElement("option");
+      opt.value = role;
+      opt.textContent = role;
+      if (role === agent.role) opt.selected = true;
+      roleSelect.appendChild(opt);
+    });
+    roleSelect.addEventListener("change", () => {
+      editProposalRequest(agent.id, { role: roleSelect.value });
+    });
+
+    const providers = document.createElement("div");
+    providers.className = "target-pills team-proposal-agent-providers";
+    teamConfig.providers.forEach((provider) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `pill pill-${provider}${agent.provider === provider ? " active" : ""}`;
+      btn.textContent = provider === "claude" ? "Claude" : "Codex";
+      btn.addEventListener("click", () => {
+        if (agent.provider === provider) return;
+        editProposalRequest(agent.id, { provider });
+      });
+      providers.appendChild(btn);
+    });
+
+    const taskCount = proposal.tasks.filter((t) => t.assignedAgentId === agent.id).length;
+    const tasksLabel = document.createElement("span");
+    tasksLabel.className = "team-proposal-agent-tasks";
+    tasksLabel.textContent = `${taskCount} tache(s)`;
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn-ghost btn-small team-proposal-agent-remove";
+    removeBtn.textContent = "Retirer";
+    removeBtn.disabled = !canRemove;
+    removeBtn.title = canRemove ? "" : "Impossible de retirer le dernier agent.";
+    removeBtn.addEventListener("click", () => {
+      editProposalRequest(agent.id, { remove: true });
+    });
+
+    row.append(roleSelect, providers, tasksLabel, removeBtn);
+    teamProposalAgents.appendChild(row);
   });
   teamProposalSection.hidden = false;
+}
+
+async function editProposalRequest(agentId, patch) {
+  if (!currentProposal) return;
+  try {
+    const res = await fetch("/api/team/proposal/edit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ proposalId: currentProposal.proposalId, agentId, ...patch }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || "Echec de la modification de la proposition.");
+      return;
+    }
+    renderTeamProposal(data.proposalId, data.proposal);
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  }
 }
 
 document.getElementById("teamCancelBtn").addEventListener("click", () => {

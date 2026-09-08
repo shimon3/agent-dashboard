@@ -1127,6 +1127,36 @@ app.post("/api/team/analyze", async (req, res) => {
   }
 });
 
+// Liste des roles canoniques (et providers) que l'UI d'edition de
+// proposition peut proposer — jamais duplique en dur cote front.
+app.get("/api/team/config", (_req, res) => {
+  try {
+    res.json({ ok: true, ...teamService.getConfig() });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Modifie une proposition avant lancement : retire un agent (et ses taches)
+// ou change le role/provider d'un agent existant. Ne lance rien.
+app.post("/api/team/proposal/edit", (req, res) => {
+  const requestId = crypto.randomUUID();
+  const { proposalId, agentId, remove, role, provider } = req.body || {};
+  try {
+    const result = teamService.editProposal({
+      proposalId: typeof proposalId === "string" ? proposalId : "",
+      agentId: typeof agentId === "string" ? agentId : "",
+      remove: remove === true,
+      role: typeof role === "string" ? role : undefined,
+      provider: typeof provider === "string" ? provider : undefined,
+      requestId,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
 // Exige une proposition valide et fraiche (voir teamService.start) ; genere
 // un runId et lance reellement l'equipe.
 app.post("/api/team/start", (req, res) => {

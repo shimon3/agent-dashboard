@@ -264,6 +264,82 @@ function createTeamService(deps) {
     return { proposalId, projectId, requestId, proposal: validated.value };
   }
 
+  // --- Edition d'une proposition avant lancement (retirer un agent, changer
+  // son role/provider) : mute directement record.value, jamais persiste
+  // (proposalsByProject est ephemere, comme dans analyze() ci-dessus) — le
+  // seul etat qui compte reellement est ecrit au disque au moment de start().
+  function editProposal({ proposalId, agentId, remove, role, provider, requestId }) {
+    const dir = ensureProjectDir();
+    const projectId = projectIdFor(dir);
+    const record = proposalsByProject.get(projectId);
+    if (!record || record.proposalId !== proposalId) {
+      throw apiError(
+        "PROPOSAL_NOT_FOUND",
+        "Cette proposition n'existe plus ou correspond a un autre projet — relance /api/team/analyze."
+      );
+    }
+    if (typeof agentId !== "string" || !agentId) {
+      throw apiError("INVALID_AGENT_ID", "agentId est requis.");
+    }
+    const agents = record.value.agents;
+    const agent = agents.find((a) => a.id === agentId);
+    if (!agent) {
+      throw apiError("AGENT_NOT_FOUND", "Cet agent ne fait plus partie de la proposition.");
+    }
+
+    if (remove) {
+      if (agents.length <= 1) {
+        throw apiError("LAST_AGENT", "Impossible de retirer le dernier agent de la proposition.");
+      }
+      const remainingTasks = record.value.tasks.filter((t) => t.assignedAgentId !== agentId);
+      if (!remainingTasks.length) {
+        throw apiError(
+          "LAST_AGENT_TASKS",
+          "Cet agent porte toutes les taches de la proposition — change plutot son role/provider au lieu de le retirer."
+        );
+      }
+      // Les dependances vers les taches retirees sont simplement effacees
+      // (jamais de suppression en cascade des taches qui en dependaient) :
+      // une tache qui n'attend plus une dependance disparue devient juste
+      // executable plus tot, ce qui reste plus sur qu'un plan tronque de
+      // proche en proche sur decision d'une seule suppression d'agent.
+      const removedTaskIds = new Set(
+        record.value.tasks.filter((t) => t.assignedAgentId === agentId).map((t) => t.id)
+      );
+      record.value.agents = agents.filter((a) => a.id !== agentId);
+      record.value.tasks = remainingTasks.map((t) => ({
+        ...t,
+        dependencies: t.dependencies.filter((depId) => !removedTaskIds.has(depId)),
+      }));
+      decisions.logDecision(
+        null,
+        `Proposition modifiee : agent "${agent.role}" retire (${removedTaskIds.size} tache(s) avec lui).`,
+        "team_proposal_edit"
+      );
+    } else {
+      if (typeof role === "string" && role.trim()) {
+        if (role.trim().length > 60) throw apiError("INVALID_ROLE", "Role trop long (60 caracteres max).");
+        agent.role = role.trim();
+        // Recalculees a partir du role choisi, jamais conservees telles
+        // quelles depuis l'ancien role — memes garanties qu'a la creation
+        // reelle de l'agent (voir agentModel.createAgent).
+        agent.permissions = agentModel.permissionsForRole(agent.role);
+      }
+      if (typeof provider === "string") {
+        if (!agentModel.isValidProvider(provider)) throw apiError("INVALID_PROVIDER", `Provider invalide: ${provider}`);
+        agent.provider = provider;
+      }
+      decisions.logDecision(
+        null,
+        `Proposition modifiee : agent mis a jour (${agent.role}, ${agent.provider}).`,
+        "team_proposal_edit"
+      );
+    }
+
+    broadcast({ type: "team-proposal", proposalId, proposal: record.value, requestId });
+    return { proposalId, requestId, proposal: record.value };
+  }
+
   // --- Lancement : exige une proposition valide ET fraiche pour CE projet --
   function start({ proposalId, requestId }) {
     if (typeof proposalId !== "string" || !proposalId) {
@@ -1216,11 +1292,21 @@ function createTeamService(deps) {
     return depth;
   }
 
+  // Roles canoniques (et leur permissions par defaut) exposes tels quels a
+  // l'UI d'edition de proposition : jamais duplique en dur cote front, pour
+  // ne jamais desynchroniser la liste de ce que agentModel sait vraiment
+  // faire correspondre a des permissions.
+  function getConfig() {
+    return { roles: Object.keys(agentModel.ROLE_PERMISSIONS), providers: agentModel.PROVIDERS, maxAgents };
+  }
+
   return {
     init,
     analyze,
+    editProposal,
     start,
     getState,
+    getConfig,
     stopRun,
     resumeRun,
     stopAll,
