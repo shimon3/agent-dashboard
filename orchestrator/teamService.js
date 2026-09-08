@@ -1181,7 +1181,13 @@ function createTeamService(deps) {
   // confirmer qu'un runId existe ailleurs.
   function getRunDetail(runId) {
     const run = findRun(runId);
-    if (!run || run.projectId !== currentProjectId()) {
+    // Un run "planning"/"executing" est traite EXACTEMENT comme un run
+    // absent (meme code, meme message) : l'historique ne represente QUE des
+    // runs termines/interrompus (voir TERMINAL_RUN_STATUSES et getHistory
+    // ci-dessus), jamais l'etat live d'un run encore actif — sinon cet
+    // endpoint read-only exposerait des donnees en cours de modification
+    // par le reste de l'app (executeTask, scheduleReadyTasks...).
+    if (!run || run.projectId !== currentProjectId() || !TERMINAL_RUN_STATUSES.includes(run.status)) {
       throw apiError("RUN_NOT_FOUND", "Ce run n'existe pas (ou plus) pour ce projet.");
     }
     const tasks = tasksForRun(runId);

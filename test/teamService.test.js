@@ -2937,6 +2937,76 @@ test("getRunDetail : refuse un runId inconnu (RUN_NOT_FOUND)", async () => {
   throwsWithCode(() => service.getRunDetail("id-qui-n-existe-pas"), "RUN_NOT_FOUND");
 });
 
+// Regression directe du live test P1.3 : GET /api/team/history excluait deja
+// les runs non terminaux, mais GET /api/team/history/:runId, lui, renvoyait
+// encore les donnees live d'un run "executing" — incoherence corrigee ici.
+// Traite un run non terminal EXACTEMENT comme un run absent, meme code.
+
+test("getRunDetail : refuse un run encore executing (RUN_NOT_FOUND, jamais les donnees live)", async () => {
+  const projectDir = tempProjectDir();
+  const gate = deferred();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => {
+      await gate.promise; // reste "working"/"executing" indefiniment
+      return { code: 0, output: "jamais atteint" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "encore en cours" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(service.getState().run.status, "executing");
+  throwsWithCode(() => service.getRunDetail(runId), "RUN_NOT_FOUND");
+});
+
+test("getRunDetail : refuse un run en planning (RUN_NOT_FOUND) — meme si aucun code de production n'assigne ce statut aujourd'hui", async () => {
+  // "planning" fait partie de ACTIVE_RUN_STATUSES mais n'est jamais assigne
+  // par start() (qui passe direct a "executing") : on le simule via un etat
+  // persiste construit a la main, pour couvrir le statut lui-meme et pas
+  // seulement le chemin d'execution qui y menerait aujourd'hui.
+  const projectDir = tempProjectDir();
+  const stateFile = tempStateFile();
+  const projectId = projectIdFor(projectDir);
+  const persistence = require("../orchestrator/persistence");
+  const oldState = persistence.defaultState();
+  oldState.runs.push({
+    id: "run-planning",
+    projectId,
+    goal: "run en planification",
+    status: "planning",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    startedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: null,
+    remediationCycles: 0,
+  });
+  persistence.saveState(oldState, stateFile);
+
+  const service = createTeamService(baseDeps({ projectDir, stateFile, runOnce: makeQueuedRunOnce([]) }));
+  service.init();
+
+  throwsWithCode(() => service.getRunDetail("run-planning"), "RUN_NOT_FOUND");
+});
+
+test("getRunDetail : un run done reste normalement accessible (comportement inchange par ce correctif)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "run termine" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(service.getState().run.status, "done");
+  const detail = service.getRunDetail(runId);
+  assert.equal(detail.run.id, runId);
+  assert.equal(detail.run.status, "done");
+});
+
 test("getHistory/getRunDetail : sans tracking usage injecte, les tokens restent a zero, jamais invente", async () => {
   const projectDir = tempProjectDir();
   const runOnce = makeQueuedRunOnce([
