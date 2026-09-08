@@ -2022,3 +2022,378 @@ test("usage : sans scanUsage/getUsageSnapshot injectes => task.usage et getState
     codex: { input: 0, output: 0, cached: 0, reasoning: 0 },
   });
 });
+
+// --- Edition de proposition (editProposal) ----------------------------------
+
+test("editProposal : retire un agent propose, ses taches, et nettoie les dependances devenues orphelines", async () => {
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "frontend", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "API", assignedAgentId: "a1", dependencies: [], files: ["api.js"] },
+      { id: "t2", title: "UI", assignedAgentId: "a2", dependencies: ["t1"], files: ["ui.js"] },
+    ],
+  });
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: proposal })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+
+  const result = service.editProposal({ proposalId, agentId: "a1", remove: true });
+  assert.equal(result.proposal.agents.length, 1);
+  assert.equal(result.proposal.agents[0].id, "a2");
+  assert.equal(result.proposal.tasks.length, 1);
+  assert.equal(result.proposal.tasks[0].id, "t2");
+  assert.deepEqual(result.proposal.tasks[0].dependencies, []); // t1 supprimee : la dependance est nettoyee, jamais laissee pendante
+});
+
+test("editProposal : change le provider d'un agent (Claude <-> Codex, dans les deux sens)", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: COMPLEX_PROPOSAL })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+
+  let result = service.editProposal({ proposalId, agentId: "a1", provider: "claude" }); // codex -> claude
+  assert.equal(result.proposal.agents.find((a) => a.id === "a1").provider, "claude");
+
+  result = service.editProposal({ proposalId, agentId: "a2", provider: "codex" }); // claude -> codex
+  assert.equal(result.proposal.agents.find((a) => a.id === "a2").provider, "codex");
+});
+
+test("editProposal : change le role d'un agent et recalcule ses permissions depuis le NOUVEAU role", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: COMPLEX_PROPOSAL })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+
+  const result = service.editProposal({ proposalId, agentId: "a1", role: "qa" });
+  const a1 = result.proposal.agents.find((a) => a.id === "a1");
+  assert.equal(a1.role, "qa");
+  assert.deepEqual(a1.permissions, ["Read", "Bash"]); // ROLE_PERMISSIONS.qa, jamais les permissions de l'ancien role
+});
+
+test("editProposal : rejette un agentId inconnu", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: COMPLEX_PROPOSAL })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+  throwsWithCode(() => service.editProposal({ proposalId, agentId: "n-existe-pas", role: "qa" }), "AGENT_NOT_FOUND");
+});
+
+test("editProposal : rejette un provider invalide", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: COMPLEX_PROPOSAL })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+  throwsWithCode(() => service.editProposal({ proposalId, agentId: "a1", provider: "gpt4" }), "INVALID_PROVIDER");
+});
+
+test("editProposal : rejette un role trop long (> 60 caracteres)", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: COMPLEX_PROPOSAL })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+  throwsWithCode(() => service.editProposal({ proposalId, agentId: "a1", role: "x".repeat(61) }), "INVALID_ROLE");
+});
+
+test("editProposal : refuse de retirer le dernier agent restant", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: buildSingleTaskProposal({}) })]) }));
+  const { proposalId } = await service.analyze({ goal: "un seul agent" });
+  throwsWithCode(() => service.editProposal({ proposalId, agentId: "a1", remove: true }), "LAST_AGENT");
+});
+
+test("editProposal : refuse de retirer un agent qui porte TOUTES les taches restantes (change plutot son role/provider)", async () => {
+  // a1 porte les 2 taches, a2 n'en porte aucune : retirer a1 laisserait a2 sans rien a faire.
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "reviewer", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "A", assignedAgentId: "a1", dependencies: [], files: ["a.js"] },
+      { id: "t2", title: "B", assignedAgentId: "a1", dependencies: [], files: ["b.js"] },
+    ],
+  });
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([async () => ({ code: 0, output: proposal })]) }));
+  const { proposalId } = await service.analyze({ goal: "deux agents, un seul avec des taches" });
+  throwsWithCode(() => service.editProposal({ proposalId, agentId: "a1", remove: true }), "LAST_AGENT_TASKS");
+});
+
+test("editProposal : refuse toute modification une fois le run lance (proposition consommee par start())", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: COMPLEX_PROPOSAL }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "api.js"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "ui.js"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "deux agents" });
+  service.start({ proposalId });
+
+  throwsWithCode(() => service.editProposal({ proposalId, agentId: "a1", role: "qa" }), "PROPOSAL_NOT_FOUND");
+
+  await settle(); // laisse les taches deja lancees se terminer proprement avant la fin du test
+});
+
+// --- Retry manuel d'une tache (retryTask) -----------------------------------
+
+test("retryTask : une tache failed repasse pending puis peut reussir", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: "je promets" }), // attempt 1 : pas de vrai fichier
+    async () => ({ code: 0, output: "toujours rien" }), // attempt 2 (MAX_TASK_ATTEMPTS) => failed
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    }, // retry : reussit
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+
+  const result = service.retryTask({ taskId: state.tasks[0].id });
+  assert.equal(result.retried, true);
+  state = service.getState();
+  assert.notEqual(state.tasks[0].status, "failed"); // deja reparti (pending/ready) avant meme le prochain settle
+
+  await settle();
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+});
+
+test("retryTask : une tache blocked peut etre reprise (transition explicitement autorisee par le design)", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"Manque une info.","checks":[]}}' }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"Tout est clair maintenant.","checks":[]}}' }), // retry : reussit
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.equal(state.run.status, "needs_human_review");
+
+  service.retryTask({ taskId: state.tasks[0].id });
+  await settle();
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+});
+
+test("retryTask : refuse une tache deja completed", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  throwsWithCode(() => service.retryTask({ taskId: state.tasks[0].id }), "TASK_NOT_RETRYABLE");
+});
+
+test("retryTask : un second retry immediat sur la meme tache est refuse (pas de double declenchement)", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: "rien" }),
+    async () => ({ code: 0, output: "rien encore" }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+  const taskId = service.getState().tasks[0].id;
+
+  service.retryTask({ taskId }); // 1er retry : la tache repart (pending/ready)
+  throwsWithCode(() => service.retryTask({ taskId }), "TASK_NOT_RETRYABLE"); // 2e retry immediat, meme tick : refuse
+
+  await settle();
+  assert.equal(service.getState().tasks[0].status, "completed");
+});
+
+test("retryTask : si le provider est deja occupe, la tache reprise attend au lieu de s'executer en double", async () => {
+  const projectDir = tempProjectDir();
+  const busy = { claude: false, codex: false };
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "codex", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: "rien" }),
+    async () => ({ code: 0, output: "rien encore" }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, busy, dispatcherRetryIntervalMs: 10 }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+  const taskId = service.getState().tasks[0].id;
+  assert.equal(service.getState().tasks[0].status, "failed");
+
+  busy.codex = true; // simule un chat/orchestration classique deja en cours sur Codex
+  service.retryTask({ taskId });
+  await settle();
+  assert.equal(service.getState().tasks[0].status, "ready"); // pret cote Equipe, mais bloque par le verrou externe : pas de double appel CLI
+
+  busy.codex = false; // le chat se termine
+  await new Promise((r) => setTimeout(r, 40)); // laisse le retry du dispatcher (10ms) se declencher
+  await settle();
+  assert.equal(service.getState().tasks[0].status, "completed");
+});
+
+test("retryTask : conserve l'historique des decisions et CUMULE l'usage/tokens deja consomme avec celui du retry", async () => {
+  const projectDir = tempProjectDir();
+  const { scanUsage, getUsageSnapshot } = makeFakeUsageTracker([
+    { claude: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 } }, // attempt 1 (echoue)
+    { claude: { input: 120, output: 15, cacheRead: 0, cacheWrite: 0 } }, // attempt 2 (echoue, MAX_TASK_ATTEMPTS)
+    { claude: { input: 90, output: 20, cacheRead: 0, cacheWrite: 0 } }, // retry : reussit
+  ]);
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: "rien" }),
+    async () => ({ code: 0, output: "rien encore" }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, scanUsage, getUsageSnapshot }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  assert.deepEqual(state.tasks[0].usage, { input: 220, output: 25, cacheRead: 0, cacheWrite: 0 }); // 2 tentatives echouees deja comptees
+  const decisionsBeforeRetry = state.decisions.length;
+  assert.ok(decisionsBeforeRetry > 0); // l'echec est deja journalise
+
+  service.retryTask({ taskId: state.tasks[0].id });
+  await settle();
+
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  // Le retry AJOUTE au total, ne l'efface jamais : (220+25) des echecs + (90+20) du retry reussi.
+  assert.deepEqual(state.tasks[0].usage, { input: 310, output: 45, cacheRead: 0, cacheWrite: 0 });
+  // L'historique des decisions n'est jamais efface : le fil complet (echec puis retry puis reussite) reste consultable.
+  assert.ok(state.decisions.length > decisionsBeforeRetry);
+  assert.ok(state.decisions.some((d) => d.type === "decision" && d.payload.category === "task_retry"));
+});
+
+test("retryTask : respecte les dependances — retenter la tache en amont ne fait JAMAIS demarrer prematurement celle qui en depend", async () => {
+  // A echoue REELLEMENT (pas un arret manuel : stopRun/stopAll mettent le run
+  // "stopped", un etat volontairement exclu des runs retry-ables — voir
+  // retryTask). B depend de A et reste donc "pending" (jamais dispatchee).
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "frontend", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "A", assignedAgentId: "a1", dependencies: [], files: ["a.js"], taskType: "create" },
+      { id: "t2", title: "B (depend de A)", assignedAgentId: "a2", dependencies: ["t1"], files: ["b.js"], taskType: "create" },
+    ],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: "rien" }), // A, attempt 1 : pas de vrai fichier
+    async () => ({ code: 0, output: "toujours rien" }), // A, attempt 2 (MAX_TASK_ATTEMPTS) => failed
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "a.js"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    }, // retry de A : reussit cette fois
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "b.js"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    }, // B, dispatchee normalement une fois A "completed"
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "A puis B" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  const a = state.tasks.find((t) => t.title === "A");
+  const b = state.tasks.find((t) => t.title.startsWith("B "));
+  assert.equal(a.status, "failed");
+  assert.equal(b.status, "pending"); // attend A, jamais dispatchee
+  assert.equal(state.run.status, "needs_human_review"); // dependance definitivement en echec => filet de securite existant
+
+  // Retry de A (pas de B, qui n'est ni failed ni blocked et resterait de
+  // toute facon refuse par retryTask) :
+  service.retryTask({ taskId: a.id });
+  state = service.getState();
+  const bJustAfterRetry = state.tasks.find((t) => t.id === b.id);
+  // A cet instant precis, A vient juste de repartir (pending/ready) et n'a
+  // PAS encore reellement termine : B doit rester "pending", jamais "ready"
+  // par anticipation — le retry ne contourne jamais le graphe.
+  assert.notEqual(bJustAfterRetry.status, "ready");
+  assert.equal(bJustAfterRetry.status, "pending");
+
+  await settle(); // A termine (completed) => B devient a son tour eligible et s'execute
+  state = service.getState();
+  assert.equal(state.tasks.find((t) => t.id === a.id).status, "completed");
+  assert.equal(state.tasks.find((t) => t.id === b.id).status, "completed");
+  assert.equal(state.run.status, "done");
+});
+
+test("retryTask puis STOP ALL : la tache reprise et en cours est bien forcee failed+interrupted, jamais laissee working", async () => {
+  const projectDir = tempProjectDir();
+  const gate = deferred();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "codex", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: "rien" }), // attempt 1
+    async () => ({ code: 0, output: "rien encore" }), // attempt 2 => failed
+    async () => {
+      await gate.promise; // le retry reste "working" indefiniment
+      return { code: 0, output: "jamais atteint" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+
+  service.retryTask({ taskId: state.tasks[0].id });
+  await settle();
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "working"); // le retry a bien relance une execution reelle
+
+  const result = service.stopAll({ requestId: "stop-after-retry" });
+  assert.equal(result.tasksInterrupted, 1);
+  await settle();
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  assert.equal(state.tasks[0].result.interrupted, true);
+  assert.equal(state.run.status, "stopped");
+});
