@@ -181,8 +181,10 @@ body {
   padding: 16px;
 }
 
-#promptInput {
+#promptInput,
+#teamGoalInput {
   width: 100%;
+  min-height: 90px;
   background: transparent;
   border: none;
   color: var(--text);
