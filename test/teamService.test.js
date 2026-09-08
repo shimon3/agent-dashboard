@@ -1241,7 +1241,16 @@ test("une tache de correction qui echoue => needs_human_review, jamais de run co
   const frontendCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("frontend.js"));
   const retryTask = snap.tasks.find((t) => t.title.startsWith("Re-verification QA"));
   assert.equal(backendCorrection.status, "failed"); // agent avec permission d'ecrire, n'a rien ecrit
-  assert.equal(frontendCorrection.status, "completed");
+  // P1.2 : l'issue partagee fait de backend l'owner (premier fichier de
+  // issue.files) et de frontend son follower — puisque l'owner echoue,
+  // frontend ne demarre JAMAIS (reste "pending"), il ne "complete" plus
+  // independamment comme avant P1.2.
+  assert.equal(frontendCorrection.status, "pending");
+  assert.deepEqual(frontendCorrection.dependencies, [backendCorrection.id]);
+  // Jamais dispatche => jamais modifie : le fichier garde exactement son
+  // contenu d'avant la tentative de correction (ecrit par la tache de
+  // creation initiale du frontend).
+  assert.equal(fs.readFileSync(path.join(projectDir, "frontend.js"), "utf8"), "// frontend v1");
   assert.equal(retryTask.status, "pending"); // ne deviendra jamais ready (dependance definitivement failed)
   assert.equal(snap.run.status, "needs_human_review");
 });
@@ -1284,12 +1293,19 @@ test("STOP ALL pendant une remediation en cours => arret propre, aucune tache re
   const service = createTeamService(baseDeps({ projectDir, runOnce, currentChild, stopRequested, busy }));
   const proposal = await service.analyze({ goal: "backend + frontend + qa" });
   service.start({ proposalId: proposal.proposalId });
-  await settle(14); // laisse la correction frontend se terminer et la correction backend demarrer/se bloquer
+  // P1.2 : backend (owner du premier fichier de l'issue) se bloque sur le
+  // deferred ; frontend (follower) ne peut PAS demarrer tant que backend
+  // n'est pas "completed" — il reste "pending", c'est justement le cas
+  // qu'on veut couvrir ici (STOP ALL alors qu'un follower n'a jamais ete
+  // dispatche).
+  await settle(14);
 
   const midState = service.getState();
   const backendCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("backend.js"));
+  const frontendCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("frontend.js"));
   assert.ok(backendCorrection, "la tache de correction backend aurait du etre creee");
   assert.equal(backendCorrection.status, "working");
+  assert.equal(frontendCorrection.status, "pending"); // follower jamais demarre, en attente de l'owner
 
   service.stopAll({ requestId: "stop-during-remediation" });
   await settle(6);
@@ -1299,6 +1315,11 @@ test("STOP ALL pendant une remediation en cours => arret propre, aucune tache re
   for (const t of finalState.tasks) {
     assert.ok(!["ready", "working", "pending"].includes(t.status), `tache "${t.title}" est restee en etat ${t.status}`);
   }
+  // Le follower, jamais dispatche, est bien force "failed"+interrupted
+  // depuis "pending" (transition explicitement autorisee, voir TRANSITIONS).
+  const finalFrontendCorrection = finalState.tasks.find((t) => t.id === frontendCorrection.id);
+  assert.equal(finalFrontendCorrection.status, "failed");
+  assert.equal(finalFrontendCorrection.result.interrupted, true);
 });
 
 test("redemarrage pendant une remediation (correction working au moment du 'crash') => reconciliee, run regle a needs_human_review", async () => {
@@ -1358,3 +1379,515 @@ test("redemarrage pendant une remediation (correction working au moment du 'cras
   assert.equal(reconciledTask.result.interrupted, true);
   assert.equal(finalState.run.status, "needs_human_review");
 });
+
+// --- P1.2 : ordonnancement owner -> follower(s) pour les corrections -------
+// multi-agents d'une meme issue (voir le plan). "Owner" = agent proprietaire
+// du PREMIER fichier liste dans issue.files : un pur mecanisme
+// d'ordonnancement deterministe, jamais une autorite architecturale.
+
+test("P1.2 : reproduction du cas reel label/description => la correction frontend depend de la correction backend (owner = premier fichier)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(12);
+
+  const snap = service.getState();
+  const backendCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("backend.js"));
+  const frontendCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("frontend.js"));
+  assert.ok(backendCorrection && frontendCorrection);
+  // FAILED_VERDICT_WITH_ISSUES liste files:["backend.js","frontend.js"] --
+  // backend.js est le PREMIER fichier => backend est l'owner.
+  assert.deepEqual(backendCorrection.dependencies, []);
+  assert.deepEqual(frontendCorrection.dependencies, [backendCorrection.id]);
+});
+
+test("P1.2 : la correction frontend ne demarre reellement qu'apres que la correction backend soit completee, et voit son resultat reel", async () => {
+  const projectDir = tempProjectDir();
+  const order = [];
+  const backendDeferred = deferred();
+  let frontendPrompt = null;
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal() };
+    if (prompt.includes("Ta tache (type: create) : Backend API")) {
+      fs.writeFileSync(path.join(projectDir, "backend.js"), "// backend v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Frontend UI")) {
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// frontend v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA integration")) {
+      return { code: 0, output: FAILED_VERDICT_WITH_ISSUES };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : backend.js")) {
+      order.push("backend-correction-start");
+      await backendDeferred.promise;
+      fs.writeFileSync(path.join(projectDir, "backend.js"), "// backend corrige", "utf8");
+      order.push("backend-correction-end");
+      return { code: 0, output: "Le backend accepte desormais le champ description au lieu de label." };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : frontend.js")) {
+      order.push("frontend-correction-start");
+      frontendPrompt = prompt;
+      fs.writeFileSync(path.join(projectDir, "frontend.js"), "// frontend corrige", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : Re-verification QA")) {
+      return { code: 0, output: PASSED_VERDICT };
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  // Laisse backend/frontend se creer, QA echouer, les 2 corrections se
+  // creer, et la correction backend (owner) demarrer et se bloquer.
+  await settle(10);
+
+  assert.deepEqual(order, ["backend-correction-start"]); // frontend n'a PAS encore demarre
+  const midCorrection = service
+    .getState()
+    .tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("frontend.js"));
+  assert.equal(midCorrection.status, "pending");
+
+  backendDeferred.resolve();
+  await settle(8);
+
+  assert.deepEqual(order, ["backend-correction-start", "backend-correction-end", "frontend-correction-start"]);
+  assert.ok(
+    frontendPrompt && frontendPrompt.includes("Le backend accepte desormais le champ description au lieu de label."),
+    "le prompt de la correction frontend devrait contenir le resultat REEL de la correction backend (depSummaries)"
+  );
+});
+
+test("P1.2 : 3 agents sur la meme issue => les 2 followers dependent SEULEMENT de l'owner et peuvent s'executer en parallele entre eux", async () => {
+  const projectDir = tempProjectDir();
+  const order = [];
+  const yDeferred = deferred();
+  const zDeferred = deferred();
+
+  const proposal3 = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" },
+      { id: "a2", role: "frontend", provider: "codex" },
+      { id: "a3", role: "devops", provider: "claude" },
+      { id: "a4", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Module X", assignedAgentId: "a1", taskType: "create", dependencies: [], files: ["x.js"] },
+      { id: "t2", title: "Module Y", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["y.js"] },
+      { id: "t3", title: "Module Z", assignedAgentId: "a3", taskType: "create", dependencies: [], files: ["z.js"] },
+      { id: "t4", title: "QA globale", assignedAgentId: "a4", taskType: "verify", dependencies: ["t1", "t2", "t3"], files: [] },
+    ],
+  });
+
+  const issueXYZ = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "Contrat partage incoherent entre X, Y et Z.",
+      checks: [],
+      issues: [
+        {
+          id: "issue-1",
+          severity: "high",
+          category: "integration",
+          description: "X, Y et Z doivent partager la meme convention",
+          files: ["x.js", "y.js", "z.js"],
+        },
+      ],
+    },
+  });
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: proposal3 };
+    if (prompt.includes("Ta tache (type: create) : Module X")) {
+      fs.writeFileSync(path.join(projectDir, "x.js"), "// x v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Module Y")) {
+      fs.writeFileSync(path.join(projectDir, "y.js"), "// y v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Module Z")) {
+      fs.writeFileSync(path.join(projectDir, "z.js"), "// z v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA globale")) {
+      return { code: 0, output: issueXYZ };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : x.js")) {
+      fs.writeFileSync(path.join(projectDir, "x.js"), "// x corrige", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : y.js")) {
+      order.push("y-start");
+      await yDeferred.promise;
+      fs.writeFileSync(path.join(projectDir, "y.js"), "// y corrige", "utf8");
+      order.push("y-end");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : z.js")) {
+      order.push("z-start");
+      await zDeferred.promise;
+      fs.writeFileSync(path.join(projectDir, "z.js"), "// z corrige", "utf8");
+      order.push("z-end");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : Re-verification QA")) {
+      return { code: 0, output: PASSED_VERDICT };
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposalRes = await service.analyze({ goal: "x + y + z + qa" });
+  service.start({ proposalId: proposalRes.proposalId });
+  // Laisse X/Y/Z se creer, QA echouer, les 3 corrections se creer, X (owner)
+  // se corriger, puis Y et Z (followers) demarrer et se bloquer chacun sur
+  // leur propre deferred.
+  await settle(20);
+
+  const midState = service.getState();
+  const xCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("x.js"));
+  const yCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("y.js"));
+  const zCorrection = midState.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("z.js"));
+  assert.deepEqual(xCorrection.dependencies, []); // owner : premier fichier de issue.files
+  assert.deepEqual(yCorrection.dependencies, [xCorrection.id]);
+  assert.deepEqual(zCorrection.dependencies, [xCorrection.id]); // PAS de dependance sur y
+  assert.deepEqual(order.slice().sort(), ["y-start", "z-start"]); // les 2 followers ont demarre sans s'attendre l'un l'autre
+
+  yDeferred.resolve();
+  zDeferred.resolve();
+  await settle(10);
+  assert.equal(service.getState().run.status, "done");
+});
+
+test("P1.2 : deux issues independantes (aucun agent commun) dans le meme cycle => ordonnees separement, parallelisme croise preserve", async () => {
+  const projectDir = tempProjectDir();
+
+  const proposal4 = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" },
+      { id: "a2", role: "frontend", provider: "codex" },
+      { id: "a3", role: "devops", provider: "codex" },
+      { id: "a4", role: "developer", provider: "claude" },
+      { id: "a5", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Module A", assignedAgentId: "a1", taskType: "create", dependencies: [], files: ["a.js"] },
+      { id: "t2", title: "Module B", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["b.js"] },
+      { id: "t3", title: "Module C", assignedAgentId: "a3", taskType: "create", dependencies: [], files: ["c.js"] },
+      { id: "t4", title: "Module D", assignedAgentId: "a4", taskType: "create", dependencies: [], files: ["d.js"] },
+      {
+        id: "t5",
+        title: "QA globale",
+        assignedAgentId: "a5",
+        taskType: "verify",
+        dependencies: ["t1", "t2", "t3", "t4"],
+        files: [],
+      },
+    ],
+  });
+
+  const issueABCD = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "Deux problemes d'integration independants.",
+      checks: [],
+      issues: [
+        { id: "issue-1", severity: "high", category: "integration", description: "A et B doivent s'accorder", files: ["a.js", "b.js"] },
+        { id: "issue-2", severity: "high", category: "integration", description: "C et D doivent s'accorder", files: ["c.js", "d.js"] },
+      ],
+    },
+  });
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: proposal4 };
+    for (const [title, file] of [
+      ["Module A", "a.js"],
+      ["Module B", "b.js"],
+      ["Module C", "c.js"],
+      ["Module D", "d.js"],
+    ]) {
+      if (prompt.includes(`Ta tache (type: create) : ${title}`)) {
+        fs.writeFileSync(path.join(projectDir, file), `// ${file} v1`, "utf8");
+        return { code: 0, output: "ok" };
+      }
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA globale")) {
+      return { code: 0, output: issueABCD };
+    }
+    for (const file of ["a.js", "b.js", "c.js", "d.js"]) {
+      if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes(`Fichiers concernes : ${file}`)) {
+        fs.writeFileSync(path.join(projectDir, file), `// ${file} corrige`, "utf8");
+        return { code: 0, output: "ok" };
+      }
+    }
+    if (prompt.includes("Ta tache (type: verify) : Re-verification QA")) {
+      return { code: 0, output: PASSED_VERDICT };
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposalRes = await service.analyze({ goal: "a + b + c + d + qa" });
+  service.start({ proposalId: proposalRes.proposalId });
+  await settle(24);
+
+  const snap = service.getState();
+  const byFile = (f) => snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes(f));
+  const aCorrection = byFile("a.js");
+  const bCorrection = byFile("b.js");
+  const cCorrection = byFile("c.js");
+  const dCorrection = byFile("d.js");
+  assert.deepEqual(aCorrection.dependencies, []); // owner de issue-1
+  assert.deepEqual(bCorrection.dependencies, [aCorrection.id]); // follower de issue-1
+  assert.deepEqual(cCorrection.dependencies, []); // owner de issue-2, aucun lien avec issue-1
+  assert.deepEqual(dCorrection.dependencies, [cCorrection.id]); // follower de issue-2
+  assert.equal(snap.run.status, "done");
+});
+
+test("P1.2 : un agent follower dans une issue et owner dans une autre => dependances chainees Y -> X -> Z", async () => {
+  const projectDir = tempProjectDir();
+
+  const proposal5 = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" }, // Y
+      { id: "a2", role: "frontend", provider: "codex" }, // X
+      { id: "a3", role: "devops", provider: "claude" }, // Z
+      { id: "a4", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Module Y", assignedAgentId: "a1", taskType: "create", dependencies: [], files: ["y.js"] },
+      { id: "t2", title: "Module X", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["x.js"] },
+      { id: "t3", title: "Module Z", assignedAgentId: "a3", taskType: "create", dependencies: [], files: ["z.js"] },
+      { id: "t4", title: "QA globale", assignedAgentId: "a4", taskType: "verify", dependencies: ["t1", "t2", "t3"], files: [] },
+    ],
+  });
+
+  const issueChain = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "Chaine de contrats partages.",
+      checks: [],
+      issues: [
+        { id: "issue-1", severity: "high", category: "integration", description: "Y et X doivent s'accorder", files: ["y.js", "x.js"] },
+        { id: "issue-2", severity: "high", category: "integration", description: "X et Z doivent s'accorder", files: ["x.js", "z.js"] },
+      ],
+    },
+  });
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: proposal5 };
+    for (const [title, file] of [
+      ["Module Y", "y.js"],
+      ["Module X", "x.js"],
+      ["Module Z", "z.js"],
+    ]) {
+      if (prompt.includes(`Ta tache (type: create) : ${title}`)) {
+        fs.writeFileSync(path.join(projectDir, file), `// ${file} v1`, "utf8");
+        return { code: 0, output: "ok" };
+      }
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA globale")) {
+      return { code: 0, output: issueChain };
+    }
+    for (const file of ["y.js", "x.js", "z.js"]) {
+      if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes(`Fichiers concernes : ${file}`)) {
+        fs.writeFileSync(path.join(projectDir, file), `// ${file} corrige`, "utf8");
+        return { code: 0, output: "ok" };
+      }
+    }
+    if (prompt.includes("Ta tache (type: verify) : Re-verification QA")) {
+      return { code: 0, output: PASSED_VERDICT };
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposalRes = await service.analyze({ goal: "chaine y-x-z + qa" });
+  service.start({ proposalId: proposalRes.proposalId });
+  await settle(24);
+
+  const snap = service.getState();
+  const byFile = (f) => snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes(f));
+  const yCorrection = byFile("y.js");
+  const xCorrection = byFile("x.js");
+  const zCorrection = byFile("z.js");
+  assert.deepEqual(yCorrection.dependencies, []); // jamais follower : owner de issue-1 uniquement
+  assert.deepEqual(xCorrection.dependencies, [yCorrection.id]); // follower de Y (issue-1), owner de Z (issue-2)
+  assert.deepEqual(zCorrection.dependencies, [xCorrection.id]); // follower de X (issue-2)
+  assert.equal(snap.run.status, "done");
+});
+
+test("P1.2 : conflit d'ordre entre deux issues (cycle) => needs_human_review, AUCUNE correction creee, fichiers inchanges", async () => {
+  const projectDir = tempProjectDir();
+
+  const proposal6 = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" }, // A
+      { id: "a2", role: "frontend", provider: "codex" }, // B
+      { id: "a3", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Module A", assignedAgentId: "a1", taskType: "create", dependencies: [], files: ["a.js"] },
+      { id: "t2", title: "Module B", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["b.js"] },
+      { id: "t3", title: "QA globale", assignedAgentId: "a3", taskType: "verify", dependencies: ["t1", "t2"], files: [] },
+    ],
+  });
+
+  const conflictingIssues = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "Deux issues qui imposent un ordre contradictoire entre A et B.",
+      checks: [],
+      issues: [
+        { id: "issue-1", severity: "high", category: "integration", description: "A doit s'accorder avec B", files: ["a.js", "b.js"] },
+        { id: "issue-2", severity: "high", category: "integration", description: "B doit s'accorder avec A (ordre inverse)", files: ["b.js", "a.js"] },
+      ],
+    },
+  });
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: proposal6 };
+    if (prompt.includes("Ta tache (type: create) : Module A")) {
+      fs.writeFileSync(path.join(projectDir, "a.js"), "// a v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: create) : Module B")) {
+      fs.writeFileSync(path.join(projectDir, "b.js"), "// b v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA globale")) {
+      return { code: 0, output: conflictingIssues };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger")) {
+      throw new Error("Aucune tache de correction ne devrait jamais etre dispatchee pour un batch en conflit d'ordre.");
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposalRes = await service.analyze({ goal: "conflit a-b + qa" });
+  service.start({ proposalId: proposalRes.proposalId });
+  await settle(16);
+
+  const snap = service.getState();
+  const backendAgent = snap.agents.find((a) => a.role === "backend");
+  const frontendAgent = snap.agents.find((a) => a.role === "frontend");
+  assert.equal(snap.run.status, "needs_human_review");
+  assert.equal(snap.run.remediationCycles, 0); // aucune tentative reelle n'a eu lieu
+  assert.equal(snap.tasks.filter((t) => t.title.startsWith("Corriger")).length, 0); // le batch ENTIER est abandonne
+  assert.equal(fs.readFileSync(path.join(projectDir, "a.js"), "utf8"), "// a v1"); // inchange
+  assert.equal(fs.readFileSync(path.join(projectDir, "b.js"), "utf8"), "// b v1"); // inchange
+
+  const event = decisions.getEvents(snap.run.id).find((e) => e.type === "remediation_order_conflict");
+  assert.ok(event, "un evenement remediation_order_conflict aurait du etre journalise");
+  assert.equal(event.payload.issueId, "issue-2"); // la 2e issue traitee est celle qui revele le conflit
+  assert.equal(event.payload.ownerAgentId, frontendAgent.id);
+  assert.equal(event.payload.followerAgentId, backendAgent.id);
+});
+
+test("P1.2 : l'owner d'une issue est blocked (permissions insuffisantes) => le follower ne demarre jamais, needs_human_review", async () => {
+  const projectDir = tempProjectDir();
+
+  const proposal8 = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "architect", provider: "claude" }, // Read seul : sera l'owner "blocked"
+      { id: "a2", role: "frontend", provider: "codex" }, // Write : sera le follower
+      { id: "a3", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      // "architect" n'a jamais les permissions d'ecrire : cette tache
+      // bloquera des la creation initiale, mais fileOwnership enregistre
+      // quand meme x.js -> architect (voir attemptRemediation : le
+      // proprietaire d'un fichier vient de la derniere tache create/modify
+      // qui le concerne, quel que soit son statut final).
+      { id: "t1", title: "Module X (architect)", assignedAgentId: "a1", taskType: "modify", dependencies: [], files: ["x.js"] },
+      { id: "t2", title: "Module Y", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["y.js"] },
+      // QA ne depend QUE de Y (qui reussit reellement) : x.js n'existe pas
+      // encore, mais QA peut quand meme signaler qu'il ne correspond pas a
+      // ce que Y attend.
+      { id: "t3", title: "QA integration", assignedAgentId: "a3", taskType: "verify", dependencies: ["t2"], files: [] },
+    ],
+  });
+
+  const issueXY = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "x.js et y.js ne sont pas coherents.",
+      checks: [],
+      issues: [
+        { id: "issue-1", severity: "high", category: "integration", description: "x.js doit correspondre a ce qu'attend y.js", files: ["x.js", "y.js"] },
+      ],
+    },
+  });
+
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: proposal8 };
+    if (prompt.includes("Ta tache (type: modify) : Module X (architect)")) {
+      return { code: 0, output: "Je n'ai pas les permissions pour ecrire x.js." }; // ne touche jamais au disque
+    }
+    if (prompt.includes("Ta tache (type: create) : Module Y")) {
+      fs.writeFileSync(path.join(projectDir, "y.js"), "// y v1", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    if (prompt.includes("Ta tache (type: verify) : QA integration")) {
+      return { code: 0, output: issueXY };
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : x.js")) {
+      return { code: 0, output: "Toujours pas les permissions pour ecrire x.js." }; // meme cause, meme resultat
+    }
+    if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : y.js")) {
+      throw new Error("Le follower (y.js) ne devrait JAMAIS etre dispatche : son owner (x.js) est blocked.");
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposalRes = await service.analyze({ goal: "x (architecte bloque) + y + qa" });
+  service.start({ proposalId: proposalRes.proposalId });
+  await settle(20);
+
+  const snap = service.getState();
+  const xCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("x.js"));
+  const yCorrection = snap.tasks.find((t) => t.title.startsWith("Corriger") && t.files.includes("y.js"));
+  assert.ok(xCorrection && yCorrection);
+  assert.equal(xCorrection.status, "blocked"); // owner : permissions insuffisantes, pas "failed"
+  assert.equal(yCorrection.status, "pending"); // follower : jamais dispatche
+  assert.equal(fs.readFileSync(path.join(projectDir, "y.js"), "utf8"), "// y v1"); // jamais touche
+  assert.equal(snap.run.status, "needs_human_review");
+});
+
+test("P1.2 regression : issue a un seul agent => aucune dependance ajoutee (comportement P1.1 inchange)", async () => {
+  const projectDir = tempProjectDir();
+  const singleAgentIssue = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      summary: "Probleme isole cote backend.",
+      checks: [],
+      issues: [{ id: "issue-1", severity: "medium", category: "bug", description: "Le backend a un bug isole", files: ["backend.js"] }],
+    },
+  });
+  const runOnce = buildRemediationRunOnce({ projectDir, initialQaOutput: singleAgentIssue });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(12);
+
+  const snap = service.getState();
+  const corrections = snap.tasks.filter((t) => t.title.startsWith("Corriger"));
+  assert.equal(corrections.length, 1); // un seul agent concerne par l'issue
+  assert.deepEqual(corrections[0].dependencies, []);
+  assert.equal(snap.run.status, "done");
+});
+

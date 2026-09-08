@@ -705,6 +705,60 @@ function createTeamService(deps) {
     return { ok: true, groups };
   }
 
+  // P1.2 — Determine, pour un lot d'issues DEJA validees (chaque fichier a
+  // un proprietaire connu, voir resolveIssueOwnership ci-dessus), quel
+  // agent doit corriger EN PREMIER quand une meme issue couvre plusieurs
+  // agents : l'"owner" est le proprietaire du PREMIER fichier liste dans
+  // issue.files — un pur mecanisme d'ordonnancement DETERMINISTE, jamais
+  // une autorite architecturale sur le contrat (voir le plan). Politique
+  // fail-closed symetrique a resolveIssueOwnership : au premier conflit
+  // d'ordre detecte (deux issues qui imposent un ordre contradictoire
+  // entre les deux memes agents, ce qui creerait un cycle), la fonction
+  // s'arrete et ne renvoie AUCUN graphe partiel — a l'appelant d'annuler
+  // tout le lot plutot que de risquer un deadlock silencieux (deux taches
+  // qui s'attendraient mutuellement, jamais "failed" donc jamais detectees
+  // par hasUnsatisfiableDependency, le run resterait "executing" pour
+  // toujours). Fonction pure : ne cree, ne mute et ne dispatch rien.
+  function computeOwnerFollowerDependencies(issues, fileOwnership) {
+    const dependsOn = new Map(); // agentId -> Set<agentId> ("depend de")
+
+    // Vrai si `target` est atteignable depuis `from` en suivant dependsOn
+    // VERS L'AVANT (from depend de X, X depend de Y, ... est-ce que target
+    // apparait ?). Ajouter l'arete follower->owner creerait un cycle SI ET
+    // SEULEMENT SI owner depend deja, directement ou transitivement, de
+    // follower — d'ou l'appel reachable(owner, follower) plus bas, jamais
+    // l'inverse (un parcours partant de follower ne detecterait rien).
+    function reachable(from, target, seen = new Set()) {
+      if (from === target) return true;
+      if (seen.has(from)) return false;
+      seen.add(from);
+      for (const next of dependsOn.get(from) || []) {
+        if (reachable(next, target, seen)) return true;
+      }
+      return false;
+    }
+
+    for (const issue of issues) {
+      const ownedAgents = [];
+      for (const file of issue.files) {
+        const agentId = fileOwnership.get(file);
+        if (!ownedAgents.includes(agentId)) ownedAgents.push(agentId);
+      }
+      if (ownedAgents.length < 2) continue; // issue a un seul agent : rien a ordonner
+
+      const owner = ownedAgents[0];
+      for (const follower of ownedAgents.slice(1)) {
+        if (reachable(owner, follower)) {
+          return { ok: false, conflict: { issueId: issue.id, ownerAgentId: owner, followerAgentId: follower } };
+        }
+        if (!dependsOn.has(follower)) dependsOn.set(follower, new Set());
+        dependsOn.get(follower).add(owner);
+      }
+    }
+
+    return { ok: true, dependsOn };
+  }
+
   // P1.1 — Appelee UNIQUEMENT quand une tache verify/command vient de
   // terminer avec verdict="failed" ET issues[] non vide (voir executeTask).
   // La tache QA elle-meme reste "failed" (deja transitionnee par
@@ -737,7 +791,26 @@ function createTeamService(deps) {
       return;
     }
 
+    // P1.2 — Valide l'ORDRE de correction AVANT de creer la moindre tache :
+    // si une meme issue multi-agent impose un ordre owner/follower qui
+    // entre en conflit avec celui d'une autre issue du meme lot (cycle),
+    // TOUT le lot est abandonne — jamais de correction partielle sur un
+    // perimetre dont l'ordre est ambigu, et le compteur de cycles n'est
+    // pas incremente (aucune tentative reelle n'a eu lieu), exactement
+    // comme pour un perimetre non resoluble ci-dessus.
+    const ordering = computeOwnerFollowerDependencies(issues, fileOwnership);
+    if (!ordering.ok) {
+      const { issueId, ownerAgentId, followerAgentId } = ordering.conflict;
+      decisions.logEvent(run.id, "remediation_order_conflict", { issueId, ownerAgentId, followerAgentId });
+      escalateToHumanReview(
+        run,
+        `Ordre de correction ambigu entre les agents ${ownerAgentId} et ${followerAgentId} : deux issues imposent un ordre contradictoire (issue concernee : ${issueId}).`
+      );
+      return;
+    }
+
     const correctionTaskIds = [];
+    const correctionTaskByAgent = new Map();
     const allFiles = [];
     for (const group of resolution.groups) {
       const correctionAgent = findAgent(group.agentId);
@@ -752,6 +825,7 @@ function createTeamService(deps) {
       });
       state.tasks.push(correctionTask);
       correctionTaskIds.push(correctionTask.id);
+      correctionTaskByAgent.set(group.agentId, correctionTask);
       allFiles.push(...group.files);
       decisions.logEvent(run.id, "remediation_task_created", {
         taskId: correctionTask.id,
@@ -759,6 +833,18 @@ function createTeamService(deps) {
         issueIds: group.issueIds,
         files: group.files,
       });
+    }
+
+    // P1.2 — Applique l'ordre owner->follower calcule ci-dessus : mutation
+    // directe de "dependencies" (simple champ de donnees, deja lu a la
+    // volee par taskManager.computeReadyTasks — pas de nouvelle primitive).
+    // Les ids des taches owner sont tous connus a ce stade puisque la
+    // boucle precedente les a TOUTES creees, quel que soit l'ordre des
+    // groupes dans resolution.groups.
+    for (const [agentId, task] of correctionTaskByAgent) {
+      const owners = ordering.dependsOn.get(agentId);
+      if (!owners || !owners.size) continue;
+      task.dependencies = [...owners].map((ownerAgentId) => correctionTaskByAgent.get(ownerAgentId).id);
     }
 
     const retryTask = taskManager.createTask({
