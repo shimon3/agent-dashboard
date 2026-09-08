@@ -1147,6 +1147,64 @@ function createTeamService(deps) {
     return { resumed: true, runId: run.id, requestId };
   }
 
+  // --- Retry manuel d'UNE tache "failed" ou "blocked" (bouton sur la carte
+  // de la tache, pas seulement le bandeau de revue humaine) : plus cible que
+  // resumeRun ci-dessus, qui reprend TOUTES les taches bloquees d'un coup.
+  // Fonctionne aussi bien pendant un run encore "executing" (une tache a
+  // echoue mais d'autres progressent encore ailleurs) qu'apres qu'il ait
+  // conclu "failed" ou "needs_human_review" — dans ces deux derniers cas, le
+  // run est ramene "executing" comme le ferait resumeRun.
+  function retryTask({ taskId, requestId }) {
+    const task = findTask(taskId);
+    if (!task) throw apiError("TASK_NOT_FOUND", "Cette tache n'existe pas (ou plus).");
+    if (!["failed", "blocked"].includes(task.status)) {
+      throw apiError(
+        "TASK_NOT_RETRYABLE",
+        `Seule une tache "failed" ou "blocked" peut etre reprise (etat actuel : ${task.status}).`
+      );
+    }
+    const run = findRun(task.runId);
+    if (!run || !["executing", "needs_human_review", "failed"].includes(run.status)) {
+      throw apiError(
+        "RUN_NOT_RETRYABLE",
+        "Le run de cette tache n'est plus dans un etat permettant une reprise (arrete manuellement ou termine)."
+      );
+    }
+
+    const agent = findAgent(task.assignedAgentId);
+    if (agent && agent.status === "stopped") {
+      agent.status = "idle";
+      agent.disabledAt = null;
+    }
+
+    taskManager.transition(task, "pending");
+    // Repart comme une tache neuve : l'ancien verdict/horodatage d'un essai
+    // precedent n'a plus de sens une fois qu'on redonne sa chance a la tache.
+    task.result = null;
+    task.startedAt = null;
+    task.completedAt = null;
+    // task.usage n'est PAS remis a zero, volontairement : les tokens des
+    // tentatives echouees ont reellement ete depenses, le retry ne les
+    // efface pas retroactivement. executeTask accumule dessus (voir plus
+    // haut), donc le total reflete le cout REEL de toutes les tentatives.
+
+    if (run.status !== "executing") {
+      run.status = "executing";
+      run.completedAt = null;
+    }
+
+    decisions.logEvent(run.id, "task_retry", { taskId: task.id, requestId });
+    decisions.logDecision(run.id, `Reprise manuelle de la tache "${task.title}".`, "task_retry");
+    broadcast({ type: "task-update", runId: run.id, task });
+    broadcast({ type: "team-status", runId: run.id, status: "executing", requestId });
+    persistNow();
+
+    scheduleReadyTasks(run.id);
+    maybeFinishRun(run.id);
+
+    return { retried: true, runId: run.id, taskId: task.id, requestId };
+  }
+
   // Force toute tache non-terminale du run vers "failed" et desactive ses
   // agents — jamais de tache laissee "working". Idempotent : appelee sur un
   // run deja arrete, elle ne trouve plus rien a faire (toutes les taches
@@ -1309,6 +1367,7 @@ function createTeamService(deps) {
     getConfig,
     stopRun,
     resumeRun,
+    retryTask,
     stopAll,
     requestAgent,
     // Expose pour l'inspection dans les tests uniquement.

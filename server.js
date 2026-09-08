@@ -1200,6 +1200,19 @@ app.post("/api/team/resume", (req, res) => {
   }
 });
 
+// Reprend UNE tache "failed"/"blocked" precise (bouton sur sa carte) — plus
+// cible que /api/team/resume qui reprend tout le run d'un coup.
+app.post("/api/team/task/retry", (req, res) => {
+  const requestId = crypto.randomUUID();
+  const { taskId } = req.body || {};
+  try {
+    const result = teamService.retryTask({ taskId: typeof taskId === "string" ? taskId : "", requestId });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
 // Un agent ne cree jamais un sous-agent lui-meme : cette route (appelee par
 // le serveur quand un agent le signale dans sa sortie, voir
 // maybeRequestSubAgent dans teamService.js) est le SEUL chemin de creation,

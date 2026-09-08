@@ -745,6 +745,7 @@ const TEAM_EVENT_LABELS = {
   task_started: "Tache demarree",
   task_completed: "Tache terminee",
   task_failed: "Tache en echec",
+  task_retry: "Tache reprise manuellement",
   run_interrupted: "Run interrompu",
   run_needs_human_review: "Revue humaine requise",
   run_resumed: "Reprise manuelle",
@@ -1097,11 +1098,41 @@ function renderTaskBoard(tasks, agents) {
         reviews.textContent = `${task.reviewCount} revue(s)`;
         card.appendChild(reviews);
       }
+      if (status === "failed" || status === "blocked") {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn-ghost btn-small task-card-retry";
+        retryBtn.textContent = "Reprendre";
+        retryBtn.addEventListener("click", () => retryTaskRequest(task.id, retryBtn));
+        card.appendChild(retryBtn);
+      }
       column.appendChild(card);
     });
 
     taskBoardColumns.appendChild(column);
   });
+}
+
+async function retryTaskRequest(taskId, btn) {
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/team/task/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ taskId }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || "Impossible de reprendre cette tache.");
+      btn.disabled = false;
+      return;
+    }
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+    btn.disabled = false;
+    return;
+  }
+  refreshTeamState();
 }
 
 function renderTeamDecisions(decisions) {

@@ -42,7 +42,11 @@ function requiresFileVerification(taskType) {
 
 // Transitions autorisees : empeche un bug ailleurs de faire sauter une tache
 // dans un etat incoherent (ex: "completed" directement depuis "pending").
-// "failed" et "completed" sont terminaux pour le P0 (pas de retry automatique).
+// "completed" est terminal sans exception. "failed" n'a QU'UNE sortie,
+// "pending" : jamais emprunte automatiquement (aucun code de production ne
+// declenche ce chemin tout seul), reserve au retry manuel explicite d'un
+// humain (voir teamService.retryTask) — meme logique que "blocked" -> "ready"/
+// "pending" ci-dessous.
 const TRANSITIONS = {
   pending: ["ready", "blocked", "failed"],
   ready: ["working", "blocked"],
@@ -52,7 +56,7 @@ const TRANSITIONS = {
   working: ["review", "completed", "failed", "blocked"],
   review: ["working", "completed", "failed"],
   blocked: ["ready", "pending", "failed"],
-  failed: [],
+  failed: ["pending"],
   completed: [],
 };
 

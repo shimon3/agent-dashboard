@@ -963,6 +963,7 @@ body {
 .task-card-title { color: var(--text); margin-bottom: 4px; }
 .task-card-meta { color: var(--muted); font-family: var(--font-mono); font-size: 0.7rem; }
 .task-card-deps, .task-card-reviews { color: var(--muted); font-family: var(--font-mono); font-size: 0.68rem; margin-top: 2px; }
+.task-card-retry { display: block; margin-top: 6px; width: 100%; }
 
 /* --- Onglet Equipe : decisions --- */
 
