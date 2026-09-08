@@ -4,6 +4,7 @@ const {
   createAgent,
   sanitizePermissions,
   resolveProviderCapabilities,
+  isProviderCompatible,
   permissionsForRole,
   addHistory,
   disableAgent,
@@ -71,6 +72,15 @@ test("addHistory borne l'historique a 20 entrees", () => {
   for (let i = 0; i < 25; i++) addHistory(agent, "event", `detail-${i}`);
   assert.equal(agent.history.length, 20);
   assert.equal(agent.history[0].detail, "detail-5");
+});
+
+test("isProviderCompatible (P1.4) : vrai pour un provider cible valide, quel que soit le role/permissions actuel", () => {
+  assert.equal(isProviderCompatible("backend", ["Read", "Write", "Edit", "Bash"], "codex"), true);
+  assert.equal(isProviderCompatible("architect", ["Read"], "claude"), true);
+});
+
+test("isProviderCompatible (P1.4) : faux pour un provider cible invalide", () => {
+  assert.equal(isProviderCompatible("backend", ["Read"], "gpt4"), false);
 });
 
 test("disableAgent marque le statut et la date de desactivation", () => {

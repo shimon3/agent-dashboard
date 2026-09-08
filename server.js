@@ -302,9 +302,13 @@ function runQuick(cmd, args, timeoutMs = 8000) {
 const authStatusCache = { claude: null, codex: null };
 const AUTH_STATUS_TTL = 3000;
 
-async function checkClaudeAuth() {
+// "force" (P1.4, failover provider) : ignore le cache pour obtenir un
+// statut a jour juste apres un incident candidat — tous les appels
+// existants (analyze(), /api/auth/status, le flux de login) n'en passent
+// jamais et gardent donc exactement leur comportement d'avant.
+async function checkClaudeAuth(force = false) {
   const cached = authStatusCache.claude;
-  if (cached && Date.now() - cached.time < AUTH_STATUS_TTL) return cached.value;
+  if (!force && cached && Date.now() - cached.time < AUTH_STATUS_TTL) return cached.value;
   const res = await runQuick("claude", ["auth", "status", "--json"]);
   let value = { connected: false };
   try {
@@ -316,9 +320,9 @@ async function checkClaudeAuth() {
   return value;
 }
 
-async function checkCodexAuth() {
+async function checkCodexAuth(force = false) {
   const cached = authStatusCache.codex;
-  if (cached && Date.now() - cached.time < AUTH_STATUS_TTL) return cached.value;
+  if (!force && cached && Date.now() - cached.time < AUTH_STATUS_TTL) return cached.value;
   const res = await runQuick("codex", ["login", "status"]);
   const connected = res.code === 0 && /logged in/i.test(res.output);
   const value = { connected: connected || hasCodexTokenFallback() };

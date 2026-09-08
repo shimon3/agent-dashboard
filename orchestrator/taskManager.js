@@ -53,7 +53,13 @@ const TRANSITIONS = {
   // "blocked" depuis "working" : verification post-execution qui trouve un
   // obstacle structurel (permissions insuffisantes...) plutot qu'un simple
   // echec de l'agent — voir teamService.executeTask.
-  working: ["review", "completed", "failed", "blocked"],
+  // "pending" depuis "working" (P1.4) : reserve EXCLUSIVEMENT au failover
+  // provider interne de teamService.attemptProviderFailover — jamais une
+  // route API, jamais une action utilisateur. Objectif : rebasculer une
+  // tache vers l'autre provider sans jamais produire de "failed"
+  // intermediaire artificiel (voir le plan P1.4) — contrairement a
+  // "failed" -> "pending" plus bas, ce chemin n'est PAS un retry humain.
+  working: ["review", "completed", "failed", "blocked", "pending"],
   review: ["working", "completed", "failed"],
   blocked: ["ready", "pending", "failed"],
   failed: ["pending"],
@@ -69,6 +75,13 @@ function createTask({ title, description, assignedAgentId, provider, dependencie
     description: description || "",
     assignedAgentId: assignedAgentId || null,
     provider: provider || null,
+    // P1.4 : copie figee du provider AU MOMENT DE LA CREATION, jamais
+    // modifiee ensuite — meme si "provider" ci-dessus change suite a un
+    // failover (il devient alors "le provider de la tentative courante").
+    // Permet de reconstruire apres coup "Claude -> incident -> Codex" sans
+    // dupliquer un historique complet (voir failoverCount + le journal
+    // decisions "provider_failover").
+    initialProvider: provider || null,
     status: "pending",
     taskType: normalizeTaskType(taskType, normalizedFiles.length > 0),
     dependencies: Array.isArray(dependencies) ? [...dependencies] : [],
@@ -78,6 +91,18 @@ function createTask({ title, description, assignedAgentId, provider, dependencie
     // encadrant l'appel runOnce de cette tache) : null tant qu'aucun appel
     // n'a ete fait, jamais invente si le tracking d'usage n'est pas injecte.
     usage: null,
+    // P1.4 : meme principe que "usage" ci-dessus, mais reparti par provider
+    // ({claude, codex}) pour attribuer correctement l'usage reel a chaque
+    // tentative meme apres un failover — voir teamService.runUsage. Ajoute
+    // en plus de "usage" (jamais a sa place) : un ancien run persiste sans
+    // ce champ continue de fonctionner via le repli legacy de runUsage().
+    usageByProvider: { claude: null, codex: null },
+    // P1.4 : nombre de bascules provider AUTOMATIQUES deja effectuees pour
+    // cette tache (jamais les retries manuels). Maximum 1 tant qu'il n'y a
+    // que deux providers (sinon on reviendrait au point de depart, une
+    // boucle) — voir teamService.attemptProviderFailover. Jamais remis a
+    // zero par retryTask()/resumeRun().
+    failoverCount: 0,
     reviewCount: 0,
     maxReviewRounds: typeof maxReviewRounds === "number" ? maxReviewRounds : 2,
     runId: runId || null,

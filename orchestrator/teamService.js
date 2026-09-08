@@ -467,6 +467,116 @@ function createTeamService(deps) {
     persistNow();
   }
 
+  // --- P1.4 : Provider Failover ------------------------------------------
+  // Classification STRUCTURELLE d'un incident provider — jamais de mot-cle
+  // fragile sur du texte libre. code===-1 vient de runOnce lui-meme (echec
+  // de spawn/lancement, jamais du texte de l'agent — voir server.js). Pour
+  // tout autre code!=0, on interroge une sonde d'auth FRAICHE (force=true,
+  // voir server.js) plutot que de deviner sur res.output : le cache normal
+  // (3s) ne garantit pas de refleter une deconnexion survenue pendant la
+  // tache. quota_exceeded n'est PAS detecte automatiquement en v1 : aucun
+  // motif verifie sur une vraie sortie CLI n'existe a ce jour (voir le
+  // plan P1.4) — inventer une regex ici serait exactement le genre de
+  // detection fragile que ce module doit eviter. Un code!=0 qui n'est ni
+  // l'un ni l'autre reste donc "unknown" : classifyProviderIncident renvoie
+  // null, et unknown ne declenche jamais de failover automatique.
+  async function classifyProviderIncident(agent, res) {
+    if (res.code === -1) return "provider_unavailable";
+    const probe = agent.provider === "claude" ? await checkClaudeAuth(true) : await checkCodexAuth(true);
+    if (!probe.connected) return "auth_error";
+    return null;
+  }
+
+  // Tente une bascule provider pour un incident STRUCTUREL (jamais un echec
+  // fonctionnel de tache — voir l'appelant, qui ne passe ici que sur
+  // res.code !== 0 et !stoppedByUser). Renvoie true si l'incident a ete
+  // entierement pris en charge ICI (bascule reussie vers "pending", tache
+  // laissee "blocked" faute d'alternative, ou etat deja change par un autre
+  // evenement) : dans tous ces cas, la classification failed/blocked
+  // normale de executeTask ne doit PAS s'executer en plus. Renvoie false
+  // si ce n'est pas un incident provider : la classification normale
+  // s'applique, totalement inchangee.
+  async function attemptProviderFailover(run, task, agent, res) {
+    const category = await classifyProviderIncident(agent, res);
+    if (!category) return false;
+
+    const fromProvider = agent.provider;
+    const targetProvider = fromProvider === "claude" ? "codex" : "claude";
+
+    // Limite stricte : au plus 1 bascule automatique par tache tant qu'il
+    // n'existe que deux providers (sinon on reviendrait vers fromProvider,
+    // une boucle A -> B -> A). retryTask()/resumeRun() ne remettent jamais
+    // failoverCount a zero (voir ces fonctions) : la limite est a vie pour
+    // la tache, pas par cycle d'execution.
+    let canFailover =
+      task.failoverCount < 1 && agentModel.isProviderCompatible(agent.role, agent.permissions, targetProvider);
+
+    if (canFailover) {
+      // Etre "busy" n'est PAS une indisponibilite : le dispatcher sait deja
+      // attendre son tour (voir dispatcher.js) — seule une sonde FRAICHE
+      // negative sur la cible empeche reellement la bascule. La "pause"
+      // (bouton UI) n'est verifiee nulle part dans le pipeline Equipe
+      // aujourd'hui (voir chat/orchestration classique uniquement) : on ne
+      // l'introduit pas ici pour rester coherent avec le reste du mode.
+      const targetProbe = targetProvider === "claude" ? await checkClaudeAuth(true) : await checkCodexAuth(true);
+      canFailover = !!targetProbe.connected;
+    }
+
+    // Re-verification OBLIGATOIRE juste avant toute mutation, apres les
+    // sondes async ci-dessus (STOP ALL ou un redemarrage a pu s'intercaler
+    // pendant l'attente) : si l'etat a deja change, on abandonne
+    // silencieusement — ni bascule, ni "blocked", ni journal, ni mutation
+    // d'aucun provider/compteur — plutot que de ressusciter en "pending"
+    // une tache que STOP ALL vient de terminer deliberement.
+    if (task.status !== "working" || !ACTIVE_RUN_STATUSES.includes(run.status)) {
+      return true;
+    }
+
+    if (canFailover) {
+      agent.provider = targetProvider;
+      task.provider = targetProvider;
+      task.failoverCount += 1;
+      // Direct working -> pending (jamais via "failed") : un failover
+      // technique ne doit jamais produire un task_failed artificiel dans le
+      // journal/l'historique — voir taskManager.TRANSITIONS.
+      taskManager.transition(task, "pending");
+      decisions.logEvent(run.id, "provider_failover", {
+        taskId: task.id,
+        agentId: agent.id,
+        fromProvider,
+        toProvider: targetProvider,
+        category,
+        attempt: task.failoverCount,
+      });
+      decisions.logDecision(
+        run.id,
+        `Bascule provider : agent "${agent.role}" de ${fromProvider} vers ${targetProvider} (${category}).`,
+        "provider_failover"
+      );
+      agent.status = "idle";
+      return true;
+    }
+
+    // Aucune bascule possible (limite atteinte, provider incompatible, ou
+    // cible elle-meme indisponible) : "blocked", jamais "failed" — meme
+    // semantique que le reste du code pour une cause externe/recuperable
+    // (voir taskManager.js), et corrige au passage l'incoherence
+    // preexistante entre taches verify (blocked sur auth) et mutatives
+    // (toujours failed) face au meme type d'incident.
+    taskManager.transition(task, "blocked", {
+      result: {
+        exitCode: res.code,
+        checks: [],
+        agentNotes: `Incident provider (${category}) sur ${fromProvider}, aucune bascule possible.`,
+        passed: false,
+        interrupted: false,
+      },
+    });
+    agent.status = "error";
+    decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: `incident_provider:${category}` });
+    return true;
+  }
+
   async function executeTask(run, task, agent) {
     taskManager.transition(task, "working");
     agent.status = "working";
@@ -570,6 +680,14 @@ function createTeamService(deps) {
           if (usageBefore && usageAfter) {
             if (!task.usage) task.usage = emptyUsage(agent.provider);
             accumulateUsageDelta(task.usage, usageBefore, usageAfter);
+            // P1.4 : meme delta, range EN PLUS (task.usage ci-dessus reste
+            // inchange) dans le bucket du provider REELLEMENT utilise pour
+            // cette tentative precise — voir runUsage(). Defensif sur
+            // task.usageByProvider absent : un vieux run persiste avant
+            // P1.4 n'a pas ce champ, il est alors simplement recree ici.
+            if (!task.usageByProvider) task.usageByProvider = { claude: null, codex: null };
+            if (!task.usageByProvider[agent.provider]) task.usageByProvider[agent.provider] = emptyUsage(agent.provider);
+            accumulateUsageDelta(task.usageByProvider[agent.provider], usageBefore, usageAfter);
           }
         } catch (err) {
           logDebug("info", `[Equipe] Lecture usage (apres) impossible pour la tache ${task.id} : ${err.message}`);
@@ -591,11 +709,29 @@ function createTeamService(deps) {
     }
 
     agent.currentTaskId = null;
+
+    // P1.4 — tente une bascule provider AVANT toute classification
+    // failed/blocked normale, mais seulement pour un vrai echec technique du
+    // CLI (jamais un verdict de contenu : celui-ci n'est determine que plus
+    // bas, apres ce bloc). providerIncidentHandled===true signifie que
+    // attemptProviderFailover a deja tout fait (bascule vers "pending", ou
+    // "blocked" faute d'alternative, ou rien du tout si un autre evenement a
+    // deja traite la tache) : la classification normale ci-dessous doit
+    // alors etre entierement sautee pour ne jamais la re-appliquer par-dessus.
+    let providerIncidentHandled = false;
+    if (!res.stoppedByUser && res.code !== 0) {
+      providerIncidentHandled = await attemptProviderFailover(run, task, agent, res);
+    }
+
     const canWrite = agent.permissions.includes("Write") || agent.permissions.includes("Edit");
     const taskResultValidation =
-      isVerificationTask && !res.stoppedByUser ? planValidator.validateTaskResult(res.output) : null;
+      !providerIncidentHandled && isVerificationTask && !res.stoppedByUser
+        ? planValidator.validateTaskResult(res.output)
+        : null;
 
-    if (res.stoppedByUser) {
+    if (providerIncidentHandled) {
+      // deja entierement traite par attemptProviderFailover ci-dessus.
+    } else if (res.stoppedByUser) {
       taskManager.forceFail(task, { interrupted: true, agentNotes: "Arrete par l'utilisateur." });
       agent.status = "stopped";
       decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: "arrete par l'utilisateur" });
@@ -1078,6 +1214,23 @@ function createTeamService(deps) {
   function runUsage(tasks) {
     const usage = { claude: emptyUsage("claude"), codex: emptyUsage("codex") };
     for (const task of tasks) {
+      // P1.4 : task.usageByProvider (additif, voir taskManager.createTask et
+      // executeTask) attribue correctement l'usage meme si un failover a
+      // change task.provider en cours de route — prefere des qu'il existe.
+      // task.usage (forme historique, une seule tranche) n'est PLUS lu ici
+      // que pour un run persiste AVANT P1.4, qui n'a jamais ce champ : aucune
+      // migration de donnees, le repli reproduit exactement le comportement
+      // d'avant P1.4 pour ces vieux runs.
+      if (task.usageByProvider) {
+        for (const provider of ["claude", "codex"]) {
+          const bucket = task.usageByProvider[provider];
+          if (!bucket) continue;
+          for (const key of Object.keys(usage[provider])) {
+            usage[provider][key] += bucket[key] || 0;
+          }
+        }
+        continue;
+      }
       if (!task.usage || (task.provider !== "claude" && task.provider !== "codex")) continue;
       for (const key of Object.keys(usage[task.provider])) {
         usage[task.provider][key] += task.usage[key] || 0;
@@ -1293,6 +1446,10 @@ function createTeamService(deps) {
     // tentatives echouees ont reellement ete depenses, le retry ne les
     // efface pas retroactivement. executeTask accumule dessus (voir plus
     // haut), donc le total reflete le cout REEL de toutes les tentatives.
+    // P1.4 : task.failoverCount n'est PAS remis a zero non plus, meme
+    // principe — la limite d'une bascule automatique est a vie pour la
+    // tache, pas par cycle de retry manuel (sinon un humain pourrait la
+    // contourner en cliquant "Reprendre" plusieurs fois).
 
     if (run.status !== "executing") {
       run.status = "executing";

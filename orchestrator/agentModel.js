@@ -98,6 +98,17 @@ function resolveProviderCapabilities(provider, permissions) {
   return { effective: permissions, sandboxNote: null };
 }
 
+// P1.4 (failover) : les permissions viennent du ROLE, jamais du provider
+// (voir ROLE_PERMISSIONS ci-dessus) — aujourd'hui aucune combinaison
+// role/permissions n'est donc reellement incompatible avec un provider
+// donne, juste une nuance de bac a sable (resolveProviderCapabilities,
+// deja geree ailleurs, jamais bloquante). Cette fonction existe comme point
+// d'extension nomme pour un futur role qui exigerait une capacite propre a
+// un seul provider — pas parce qu'un tel cas existe deja.
+function isProviderCompatible(role, permissions, targetProvider) {
+  return isValidProvider(targetProvider);
+}
+
 function createAgent({ name, role, provider, objective, permissions, projectId, runId, parentAgentId = null }) {
   if (!isValidProvider(provider)) {
     throw new Error(`Provider invalide: ${provider}`);
@@ -155,6 +166,7 @@ module.exports = {
   permissionsForRole,
   sanitizePermissions,
   resolveProviderCapabilities,
+  isProviderCompatible,
   createAgent,
   addHistory,
   disableAgent,

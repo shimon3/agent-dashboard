@@ -3086,3 +3086,317 @@ test("getHistory/getRunDetail : aucune mutation du run — relire l'historique p
   const after = JSON.stringify(service.getRunDetail(runId));
   assert.equal(before, after); // strictement identique : ni statut, ni resultat, ni decisions n'ont bouge
 });
+
+// --- P1.4 : Provider Failover ------------------------------------------
+// Aucun mot-cle fragile ici : les incidents sont simules via res.code===-1
+// (echec structurel, cote runOnce) ou via checkClaudeAuth/checkCodexAuth
+// (sondes reelles mockees), jamais via une recherche de texte.
+
+test("P1.4 : un incident structurel (code -1) declenche une bascule vers l'autre provider, jamais un task_failed artificiel", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // tentative sur claude : incident structurel
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "ok", "utf8");
+      return { code: 0, output: "fait" };
+    }, // tentative sur codex, apres bascule
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "un objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle(12);
+
+  const state = service.getState();
+  assert.equal(state.run.status, "done");
+  const task = state.tasks[0];
+  assert.equal(task.status, "completed");
+  assert.equal(task.initialProvider, "claude"); // jamais modifie
+  assert.equal(task.provider, "codex"); // provider courant = celui de la tentative reussie
+  assert.equal(task.failoverCount, 1);
+  const agent = state.agents[0];
+  assert.equal(agent.provider, "codex");
+
+  const failoverEvent = state.decisions.find((e) => e.type === "provider_failover");
+  assert.ok(failoverEvent, "un evenement provider_failover doit etre journalise");
+  assert.equal(failoverEvent.payload.taskId, task.id);
+  assert.equal(failoverEvent.payload.agentId, agent.id);
+  assert.equal(failoverEvent.payload.fromProvider, "claude");
+  assert.equal(failoverEvent.payload.toProvider, "codex");
+  assert.equal(failoverEvent.payload.category, "provider_unavailable");
+  assert.equal(failoverEvent.payload.attempt, 1);
+
+  const readableDecision = state.decisions.find((e) => e.type === "decision" && e.payload.category === "provider_failover");
+  assert.ok(readableDecision, "une decision lisible provider_failover doit accompagner l'evenement");
+
+  // Un failover reussi ne doit JAMAIS produire de task_failed artificiel.
+  assert.equal(state.decisions.filter((e) => e.type === "task_failed").length, 0);
+});
+
+test("P1.4 : un verdict structure 'failed' (echec de contenu) ne declenche jamais de bascule", async () => {
+  const task = await runVerifyTask('{"taskResult":{"verdict":"failed","summary":"Verdict QA : echec en l\'etat.","checks":[]}}');
+  assert.equal(task.status, "failed");
+  assert.equal(task.failoverCount, 0);
+  assert.equal(task.provider, task.initialProvider);
+});
+
+test("P1.4 : un code non-zero sans incident structurel ni auth confirmee (unknown) ne declenche jamais de bascule", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: 1, output: "Erreur inattendue, sans rapport avec l'authentification." }),
+  ]);
+  // Sondes par defaut (baseDeps) : connected:true des deux cotes => "unknown", jamais un incident provider.
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "verifier quelque chose" });
+  service.start({ proposalId: p.proposalId });
+  await settle(8);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed"); // comportement P0/P1.1 inchange
+  assert.equal(task.result.exitCode, 1);
+  assert.equal(task.failoverCount, 0);
+  assert.equal(task.provider, "claude");
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 0);
+});
+
+test("P1.4 : une erreur de permissions (!canWrite, code 0, aucun changement reel) ne declenche jamais de bascule", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "architect", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: 0, output: "je m'en occupe" }), // tentative 1 : role Read seul, rien ecrit
+    async () => ({ code: 0, output: "toujours rien" }), // tentative 2 (MAX_TASK_ATTEMPTS)
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "ecrire un fichier avec un agent en lecture seule" });
+  service.start({ proposalId: p.proposalId });
+  await settle(10);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  assert.equal(task.status, "blocked"); // comportement P0 inchange (erreur d'affectation, pas d'incident provider)
+  assert.equal(task.failoverCount, 0);
+  assert.equal(task.provider, "claude");
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 0);
+});
+
+test("P1.4 : un deuxieme incident apres une bascule deja consommee reste blocked, jamais une deuxieme bascule (pas de boucle A->B->A)", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // claude : incident
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // codex (apres bascule) : incident aussi
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "un objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle(12);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  assert.equal(task.status, "blocked");
+  assert.equal(task.failoverCount, 1); // une seule bascule consommee, jamais une deuxieme
+  assert.equal(task.provider, "codex"); // reste sur la cible de l'unique bascule, ne revient jamais vers claude
+  assert.equal(task.initialProvider, "claude");
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 1);
+  assert.equal(state.run.status, "needs_human_review"); // seule tache du run, bloquee sans alternative
+});
+
+test("P1.4 : provider cible indisponible (sonde fraiche negative) => pas de bascule, blocked directement", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze (provider par defaut "claude", non affecte)
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // claude : incident
+  ]);
+  const service = createTeamService(
+    baseDeps({ projectDir, runOnce, checkCodexAuth: async () => ({ connected: false }) })
+  );
+  const p = await service.analyze({ goal: "un objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle(10);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  assert.equal(task.status, "blocked");
+  assert.equal(task.failoverCount, 0);
+  assert.equal(task.provider, "claude");
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 0);
+});
+
+test("P1.4 : usage reparti correctement par provider (usageByProvider) apres une bascule, task.usage legacy inchange dans sa forme", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const { scanUsage, getUsageSnapshot } = makeFakeUsageTracker([
+    { claude: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 } }, // tentative claude (echoue structurellement)
+    { codex: { input: 70, output: 15, cached: 3, reasoning: 0 } }, // tentative codex (reussit, apres bascule)
+  ]);
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // claude : incident
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "ok", "utf8");
+      return { code: 0, output: "fait" };
+    }, // codex, apres bascule
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, scanUsage, getUsageSnapshot }));
+  const p = await service.analyze({ goal: "un objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle(12);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  assert.equal(task.status, "completed");
+  assert.deepEqual(task.usageByProvider.claude, { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(task.usageByProvider.codex, { input: 70, output: 15, cached: 3, reasoning: 0 });
+  // runUsage() (getState().usage) attribue correctement chaque tentative a SON provider reel,
+  // meme si task.provider (courant) vaut "codex" a la fin.
+  assert.deepEqual(state.usage, {
+    claude: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 },
+    codex: { input: 70, output: 15, cached: 3, reasoning: 0 },
+  });
+  // task.usage (forme legacy, jamais changee de forme) reste un objet a une seule tranche :
+  // input/output se cumulent par coincidence de cles communes, cacheRead/cacheWrite se figent -
+  // documente comme une limite acceptee du champ historique, jamais utilise pour l'agregat reel.
+  assert.equal(task.usage.input, 120);
+  assert.equal(task.usage.output, 20);
+});
+
+test("P1.4 : un ancien task persiste sans usageByProvider/initialProvider/failoverCount reste compatible (repli legacy de runUsage)", async () => {
+  const projectDir = tempProjectDir();
+  const stateFile = tempStateFile();
+  const projectId = projectIdFor(projectDir);
+  const persistence = require("../orchestrator/persistence");
+  const oldState = persistence.defaultState();
+  oldState.runs.push({
+    id: "run-legacy-p14",
+    projectId,
+    goal: "vieux run d'avant P1.4",
+    status: "done",
+    createdAt: "2025-06-01T00:00:00.000Z",
+    startedAt: "2025-06-01T00:00:00.000Z",
+    completedAt: "2025-06-01T00:05:00.000Z",
+    remediationCycles: 0,
+  });
+  oldState.agents.push({
+    id: "agent-legacy",
+    runId: "run-legacy-p14",
+    projectId,
+    role: "backend",
+    provider: "claude",
+    permissions: ["Read", "Write", "Edit", "Bash"],
+    status: "idle",
+    currentTaskId: null,
+    history: [],
+    createdAt: "2025-06-01T00:00:00.000Z",
+    disabledAt: null,
+  });
+  oldState.tasks.push({
+    id: "task-legacy",
+    runId: "run-legacy-p14",
+    title: "Vieille tache",
+    description: "",
+    assignedAgentId: "agent-legacy",
+    provider: "claude", // pas de initialProvider, pas de failoverCount, pas de usageByProvider (format d'avant P1.4)
+    status: "completed",
+    taskType: "create",
+    dependencies: [],
+    files: ["out.txt"],
+    result: { exitCode: 0, checks: [], agentNotes: "ok", passed: true, interrupted: false },
+    usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 },
+    reviewCount: 0,
+    maxReviewRounds: 2,
+    createdAt: "2025-06-01T00:00:00.000Z",
+    startedAt: "2025-06-01T00:00:00.000Z",
+    completedAt: "2025-06-01T00:05:00.000Z",
+  });
+  persistence.saveState(oldState, stateFile);
+
+  const service = createTeamService(baseDeps({ projectDir, stateFile, runOnce: makeQueuedRunOnce([]) }));
+  service.init();
+
+  const detail = service.getRunDetail("run-legacy-p14");
+  assert.deepEqual(detail.usage, {
+    claude: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 },
+    codex: { input: 0, output: 0, cached: 0, reasoning: 0 },
+  });
+  const legacyTask = detail.tasks[0];
+  assert.equal(legacyTask.initialProvider, undefined); // jamais invente/retro-rempli a la lecture
+  assert.equal(legacyTask.failoverCount, undefined);
+  assert.equal(legacyTask.usageByProvider, undefined);
+
+  const history = service.getHistory();
+  assert.deepEqual(history[0].usage, {
+    claude: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 },
+    codex: { input: 0, output: 0, cached: 0, reasoning: 0 },
+  });
+});
+
+test("P1.4 : un STOP ALL survenant PENDANT la sonde async du provider cible abandonne le failover sans rien muter", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // claude : incident structurel
+  ]);
+  let service;
+  const checkCodexAuth = async () => {
+    // Simule un STOP ALL qui arrive PENDANT l'attente de la sonde cible :
+    // il doit s'appliquer AVANT que le code de failover ne reprenne la main.
+    service.stopAll({ requestId: "race-stop-all" });
+    return { connected: true };
+  };
+  service = createTeamService(baseDeps({ projectDir, runOnce, checkCodexAuth }));
+  const p = await service.analyze({ goal: "un objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle(12);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  // STOP ALL a deja force-fail la tache pendant l'attente : le failover doit
+  // avoir abandonne silencieusement, jamais ressusciter la tache en pending.
+  assert.equal(task.status, "failed");
+  assert.equal(task.result.interrupted, true);
+  assert.equal(task.failoverCount, 0); // jamais incremente
+  assert.equal(task.provider, "claude"); // jamais mute
+  assert.equal(state.agents[0].provider, "claude");
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 0);
+});
+
+test("P1.4 : retryTask() ne remet jamais failoverCount a zero", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // claude : incident
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // codex (apres bascule) : incident aussi => blocked
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "ok", "utf8");
+      return { code: 0, output: "fait" };
+    }, // apres retryTask manuel : reussit enfin (toujours sur codex, pas de nouvelle bascule)
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "un objectif" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle(12);
+
+  let state = service.getState();
+  let task = state.tasks[0];
+  assert.equal(task.status, "blocked");
+  assert.equal(task.failoverCount, 1);
+
+  service.retryTask({ taskId: task.id });
+  await settle(10);
+
+  state = service.getState();
+  task = state.tasks[0];
+  assert.equal(task.status, "completed");
+  assert.equal(task.failoverCount, 1); // jamais remis a zero par retryTask()
+  assert.equal(task.provider, "codex"); // pas de nouvelle bascule, la limite reste consommee
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 1);
+});

@@ -29,6 +29,30 @@ test("createTask stocke un taskType explicite valide tel quel", () => {
   assert.equal(task.taskType, "verify"); // pas ecrase par le fallback base sur files.length
 });
 
+test("createTask (P1.4) pose les champs de failover a leurs valeurs par defaut", () => {
+  const task = createTask({ title: "Tache", provider: "claude" });
+  assert.equal(task.initialProvider, "claude");
+  assert.equal(task.provider, "claude");
+  assert.equal(task.failoverCount, 0);
+  assert.deepEqual(task.usageByProvider, { claude: null, codex: null });
+});
+
+test("createTask (P1.4) : initialProvider est null si aucun provider fourni, comme provider", () => {
+  const task = createTask({ title: "Tache sans provider" });
+  assert.equal(task.provider, null);
+  assert.equal(task.initialProvider, null);
+});
+
+test("working -> pending est une transition legale (P1.4, reservee au failover interne)", () => {
+  const task = createTask({ title: "Tache", provider: "claude" });
+  transition(task, "ready");
+  transition(task, "working");
+  assert.equal(canTransition("working", "pending"), true);
+  transition(task, "pending");
+  assert.equal(task.status, "pending");
+  assert.equal(task.completedAt, null); // jamais marque termine par ce chemin
+});
+
 test("normalizeTaskType garde un type reconnu tel quel", () => {
   assert.equal(normalizeTaskType("create", true), "create");
   assert.equal(normalizeTaskType("verify", false), "verify");
