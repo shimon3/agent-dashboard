@@ -791,6 +791,21 @@ body {
 .team-run-status.status-executing, .team-run-status.status-planning { color: var(--success); border-color: var(--success); }
 .team-run-status.status-failed { color: var(--danger); border-color: var(--danger); }
 .team-run-status.status-stopped { color: var(--muted); }
+.team-run-status.status-needs_human_review { color: #E8A83C; border-color: #E8A83C; }
+
+.team-review-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  background: rgba(232, 168, 60, 0.12);
+  border: 1px solid #E8A83C;
+  border-radius: var(--radius);
+}
+.team-review-banner-text strong { color: #E8A83C; font-size: 0.85rem; }
+.team-review-banner-text p { margin: 4px 0 0; color: var(--text); font-size: 0.82rem; }
 
 .team-agents-grid {
   display: grid;

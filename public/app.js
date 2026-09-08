@@ -708,6 +708,9 @@ const taskBoardColumns = document.getElementById("taskBoardColumns");
 const teamDecisionsSection = document.getElementById("teamDecisionsSection");
 const teamDecisionsFeed = document.getElementById("teamDecisionsFeed");
 const teamStopBtn = document.getElementById("teamStopBtn");
+const teamReviewBanner = document.getElementById("teamReviewBanner");
+const teamReviewBannerReason = document.getElementById("teamReviewBannerReason");
+const teamResumeBtn = document.getElementById("teamResumeBtn");
 const teamUsageSummary = document.getElementById("teamUsageSummary");
 
 const TASK_BOARD_COLUMNS = ["pending", "ready", "working", "review", "blocked", "completed", "failed"];
@@ -729,6 +732,8 @@ const TEAM_EVENT_LABELS = {
   task_completed: "Tache terminee",
   task_failed: "Tache en echec",
   run_interrupted: "Run interrompu",
+  run_needs_human_review: "Revue humaine requise",
+  run_resumed: "Reprise manuelle",
   stop_requested: "Arret demande",
   plan_rejected: "Plan rejete",
   state_corrupted: "Etat corrompu recupere",
@@ -814,6 +819,20 @@ teamStopBtn.addEventListener("click", async () => {
   refreshTeamState();
 });
 
+teamResumeBtn.addEventListener("click", async () => {
+  teamResumeBtn.disabled = true;
+  try {
+    const res = await fetch("/api/team/resume", { method: "POST" });
+    const data = await res.json();
+    if (!data.ok || data.resumed === false) showError(data.reason || "Rien a reprendre.");
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  } finally {
+    teamResumeBtn.disabled = false;
+  }
+  refreshTeamState();
+});
+
 document.getElementById("stopAllBtn").addEventListener("click", async () => {
   try {
     await fetch("/api/stop-all", { method: "POST" });
@@ -845,6 +864,17 @@ function renderTeamState(state) {
     teamRunStatus.textContent = run.status;
     teamRunStatus.className = `team-run-status status-${run.status}`;
     teamStopBtn.disabled = !["planning", "executing"].includes(run.status);
+  }
+
+  const needsReview = hasRun && run.status === "needs_human_review";
+  teamReviewBanner.hidden = !needsReview;
+  if (needsReview) {
+    const lastReviewDecision = [...decisions]
+      .reverse()
+      .find((entry) => entry.type === "decision" && entry.payload.category === "run_needs_human_review");
+    teamReviewBannerReason.textContent = lastReviewDecision
+      ? lastReviewDecision.payload.message.replace(/^Revue humaine requise\s*:\s*/, "")
+      : "Aucun agent ne peut plus faire progresser ce run automatiquement.";
   }
 
   renderTeamUsageSummary(state.usage);

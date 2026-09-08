@@ -1033,6 +1033,44 @@ function createTeamService(deps) {
     return { stopped: true, runId: run.id, tasksInterrupted: touched, requestId };
   }
 
+  // --- Reprise manuelle depuis "needs_human_review" (bouton "Reprendre") ---
+  // Seule action qui fait sortir une tache "blocked" de cet etat (voir
+  // taskManager.computeReadyTasks : c'est volontairement une action
+  // EXPLICITE, jamais automatique). Ne pretend pas resoudre le probleme de
+  // fond : elle redonne juste sa chance a l'execution, et si rien ne peut
+  // reellement progresser (ex: dependance definitivement en echec),
+  // maybeFinishRun ci-dessous re-escalade aussitot avec la meme raison.
+  function resumeRun({ requestId } = {}) {
+    const dir = getProjectDir();
+    const projectId = dir ? projectIdFor(dir) : null;
+    const run = projectId
+      ? state.runs.find((r) => r.projectId === projectId && r.status === "needs_human_review")
+      : null;
+    if (!run) return { resumed: false, reason: "aucun run en attente de revue humaine pour ce projet", requestId };
+
+    for (const task of tasksForRun(run.id)) {
+      if (task.status === "blocked") taskManager.transition(task, "pending");
+    }
+    for (const agent of agentsForRun(run.id)) {
+      if (agent.status === "stopped") {
+        agent.status = "idle";
+        agent.disabledAt = null;
+      }
+    }
+    run.status = "executing";
+    run.completedAt = null;
+
+    decisions.logEvent(run.id, "run_resumed", { requestId });
+    decisions.logDecision(run.id, "Reprise manuelle apres revue humaine.", "run_resumed");
+    broadcast({ type: "team-status", runId: run.id, status: "executing", requestId });
+    persistNow();
+
+    scheduleReadyTasks(run.id);
+    maybeFinishRun(run.id);
+
+    return { resumed: true, runId: run.id, requestId };
+  }
+
   // Force toute tache non-terminale du run vers "failed" et desactive ses
   // agents — jamais de tache laissee "working". Idempotent : appelee sur un
   // run deja arrete, elle ne trouve plus rien a faire (toutes les taches
@@ -1184,6 +1222,7 @@ function createTeamService(deps) {
     start,
     getState,
     stopRun,
+    resumeRun,
     stopAll,
     requestAgent,
     // Expose pour l'inspection dans les tests uniquement.

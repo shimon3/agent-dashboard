@@ -1159,6 +1159,17 @@ app.post("/api/team/stop", (req, res) => {
   }
 });
 
+// Reprend un run en "needs_human_review" (bouton "Reprendre" du bandeau) —
+// idempotent : sans run en attente de revue, renvoie resumed=false.
+app.post("/api/team/resume", (req, res) => {
+  const requestId = crypto.randomUUID();
+  try {
+    res.json({ ok: true, ...teamService.resumeRun({ requestId }) });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
 // Un agent ne cree jamais un sous-agent lui-meme : cette route (appelee par
 // le serveur quand un agent le signale dans sa sortie, voir
 // maybeRequestSubAgent dans teamService.js) est le SEUL chemin de creation,
