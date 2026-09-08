@@ -101,9 +101,10 @@ const COMPLEX_PROPOSAL = JSON.stringify({
   ],
 });
 
-function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"], taskType } = {}) {
+function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"], taskType, acceptanceCriteria } = {}) {
   const task = { id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files };
   if (taskType !== undefined) task.taskType = taskType; // omis => teste le repli sans taskType (retro-compat)
+  if (acceptanceCriteria !== undefined) task.acceptanceCriteria = acceptanceCriteria; // omis => [] (QA Guard 2 inactif, retro-compat)
   return JSON.stringify({
     complexity: "simple",
     agents: [{ id: "a1", role, provider }],
@@ -672,16 +673,20 @@ test("verdict structure exitCode 0 + verdict=blocked => blocked", async () => {
 // through application server" jamais vraiment verifie/servi). Purement
 // structurel des le depart : aucune analyse de texte libre, aucun mot-cle.
 
-async function runVerifyTaskFullState(output, { code = 0 } = {}) {
+async function runVerifyTaskFullState(output, { code = 0, acceptanceCriteria, extraRunOnce = [] } = {}) {
   const projectDir = tempProjectDir();
   const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] }) }),
+    async () => ({
+      code: 0,
+      output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [], acceptanceCriteria }),
+    }),
     async () => ({ code, output }),
+    ...extraRunOnce,
   ]);
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const proposal = await service.analyze({ goal: "verifie quelque chose" });
   service.start({ proposalId: proposal.proposalId });
-  await settle(6);
+  await settle(10);
   return service.getState();
 }
 
@@ -764,6 +769,253 @@ test("QA Guard 1 : evenement d'audit qa_verdict_rejected distinct de task_failed
   );
   assert.equal(genuineFailedState.decisions.filter((e) => e.type === "qa_verdict_rejected").length, 0);
   assert.ok(genuineFailedState.decisions.some((e) => e.type === "task_failed"));
+});
+
+// --- QA Guard 2 : couverture des acceptance criteria -----------------------
+// Bug reel vise : le planner exige AC-1..AC-6 sur la tache QA finale, l'agent
+// QA ne verifie (honnetement) que AC-1..AC-4 et renvoie quand meme
+// verdict:"passed" — comparaison PAR IDENTIFIANTS uniquement, jamais de
+// texte libre/mot-cle.
+
+const AC_TASKMANAGER_CRITERIA = [
+  { id: "ac-1", description: "Backend REST /api/tasks works" },
+  { id: "ac-2", description: "Task creation works" },
+  { id: "ac-5", description: "Frontend is accessible through the application server" },
+  { id: "ac-6", description: "Frontend actually communicates with the backend" },
+];
+
+function passedWith(criterionResults) {
+  return JSON.stringify({
+    taskResult: { verdict: "passed", summary: "Tout marche.", checks: [], criterionResults },
+  });
+}
+
+test("QA Guard 2 : tous les criteres obligatoires passed => completed", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith(AC_TASKMANAGER_CRITERIA.map((c) => ({ criterionId: c.id, status: "passed" }))),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  assert.equal(state.tasks[0].status, "completed");
+});
+
+test("QA Guard 2 : cas reel — AC-1/AC-2 couverts mais AC-5/AC-6 jamais mentionnes => passed rejete", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith([
+      { criterionId: "ac-1", status: "passed" },
+      { criterionId: "ac-2", status: "passed" },
+    ]),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  const event = state.decisions.find((e) => e.type === "qa_coverage_rejected");
+  assert.ok(event, "qa_coverage_rejected doit etre journalise");
+  assert.deepEqual(event.payload.missingCriteria.sort(), ["ac-5", "ac-6"]);
+  assert.deepEqual(event.payload.failedCriteria, []);
+  assert.deepEqual(event.payload.blockedCriteria, []);
+});
+
+test("QA Guard 2 : un critere status=failed => passed rejete", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith(AC_TASKMANAGER_CRITERIA.map((c) => ({ criterionId: c.id, status: c.id === "ac-5" ? "failed" : "passed" }))),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  const event = state.decisions.find((e) => e.type === "qa_coverage_rejected");
+  assert.deepEqual(event.payload.failedCriteria, ["ac-5"]);
+  assert.deepEqual(event.payload.missingCriteria, []);
+});
+
+test("QA Guard 2 : un critere status=blocked => passed rejete", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith(AC_TASKMANAGER_CRITERIA.map((c) => ({ criterionId: c.id, status: c.id === "ac-6" ? "blocked" : "passed" }))),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  const event = state.decisions.find((e) => e.type === "qa_coverage_rejected");
+  assert.deepEqual(event.payload.blockedCriteria, ["ac-6"]);
+});
+
+test("QA Guard 2 : un criterionId invente/inconnu ne comble jamais un critere obligatoire manquant", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith([
+      { criterionId: "ac-1", status: "passed" },
+      { criterionId: "ac-2", status: "passed" },
+      { criterionId: "ac-invente-par-le-qa", status: "passed" }, // n'existe pas dans acceptanceCriteria
+    ]),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  const event = state.decisions.find((e) => e.type === "qa_coverage_rejected");
+  assert.deepEqual(event.payload.missingCriteria.sort(), ["ac-5", "ac-6"]); // toujours manquants malgre l'id invente
+  assert.deepEqual(event.payload.unknownCriteria, ["ac-invente-par-le-qa"]);
+});
+
+test("QA Guard 2 : TOUS les criteres obligatoires couverts MAIS un id inconnu en plus (ac-999) => passed quand meme rejete", async () => {
+  const criteria = [
+    { id: "ac-1", description: "Premier critere" },
+    { id: "ac-2", description: "Deuxieme critere" },
+  ];
+  const state = await runVerifyTaskFullState(
+    passedWith([
+      { criterionId: "ac-1", status: "passed" },
+      { criterionId: "ac-2", status: "passed" },
+      { criterionId: "ac-999", status: "passed" }, // id inconnu, aucun rapport avec acceptanceCriteria
+    ]),
+    { acceptanceCriteria: criteria }
+  );
+  const task = state.tasks[0];
+  // Couverture des criteres REQUIS complete (ac-1/ac-2 tous deux passed),
+  // mais le resultat est quand meme rejete : un id inconnu rend le
+  // criterionResults structurellement invalide, jamais silencieusement
+  // tolere meme quand il ne "manque" par ailleurs rien.
+  assert.equal(task.status, "failed");
+  assert.notEqual(task.status, "completed");
+  const event = state.decisions.find((e) => e.type === "qa_coverage_rejected");
+  assert.ok(event, "qa_coverage_rejected doit etre journalise meme avec une couverture requise complete");
+  assert.deepEqual(event.payload.missingCriteria, []);
+  assert.deepEqual(event.payload.failedCriteria, []);
+  assert.deepEqual(event.payload.blockedCriteria, []);
+  assert.deepEqual(event.payload.unknownCriteria, ["ac-999"]);
+});
+
+test("QA Guard 2 : tache SANS acceptanceCriteria => comportement inchange (non-regression explicite)", async () => {
+  const state = await runVerifyTaskFullState(
+    '{"taskResult":{"verdict":"passed","summary":"Rien a signaler.","checks":[]}}'
+    // acceptanceCriteria omis => runVerifyTaskFullState -> buildSingleTaskProposal ne pose aucun critere ([])
+  );
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.decisions.filter((e) => e.type === "qa_coverage_rejected").length, 0);
+});
+
+test("QA Guard 2 : quand QA Guard 1 ET QA Guard 2 seraient tous deux violes, seul qa_verdict_rejected est journalise (pas de double rejet)", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith([{ criterionId: "ac-1", status: "passed" }]) // AC-2/5/6 manquants EN PLUS d'un check en echec
+      .replace('"checks":[]', '"checks":[{"label":"un check echoue","passed":false}]'),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  assert.equal(state.decisions.filter((e) => e.type === "qa_verdict_rejected").length, 1);
+  assert.equal(state.decisions.filter((e) => e.type === "qa_coverage_rejected").length, 0); // pas de double rejet pour la meme tache
+});
+
+test("QA Guard 2 : le rejet de couverture ne declenche aucun failover ni remediation artificiels", async () => {
+  const state = await runVerifyTaskFullState(
+    passedWith([{ criterionId: "ac-1", status: "passed" }]),
+    { acceptanceCriteria: AC_TASKMANAGER_CRITERIA }
+  );
+  assert.equal(state.tasks[0].status, "failed");
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 0);
+  assert.equal(state.decisions.filter((e) => e.type === "remediation_cycle_started").length, 0);
+});
+
+test("QA Guard 2 : retryTask() manuel preserve acceptanceCriteria et la couverture reste exigee", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({
+      code: 0,
+      output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [], acceptanceCriteria: AC_TASKMANAGER_CRITERIA }),
+    }),
+    async () => ({ code: 0, output: passedWith([{ criterionId: "ac-1", status: "passed" }]) }), // AC-2/5/6 manquants
+    async () => ({ code: 0, output: passedWith(AC_TASKMANAGER_CRITERIA.map((c) => ({ criterionId: c.id, status: "passed" }))) }), // retry : couverture complete
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  let state = service.getState();
+  const taskId = state.tasks[0].id;
+  assert.equal(state.tasks[0].status, "failed");
+  assert.deepEqual(
+    state.tasks[0].acceptanceCriteria.map((c) => c.id),
+    ["ac-1", "ac-2", "ac-5", "ac-6"]
+  );
+
+  service.retryTask({ taskId });
+  await settle(8);
+
+  state = service.getState();
+  const task = state.tasks.find((t) => t.id === taskId);
+  assert.equal(task.status, "completed"); // couverture complete cette fois
+  assert.deepEqual(
+    task.acceptanceCriteria.map((c) => c.id),
+    ["ac-1", "ac-2", "ac-5", "ac-6"]
+  ); // jamais efface par retryTask()
+});
+
+// --- QA Guard 2 x P1.1 : propagation aux taches de re-verification ---------
+
+test("QA Guard 2 : la tache de re-verification creee par P1.1 herite des acceptanceCriteria d'origine, une couverture encore incomplete reste rejetee", async () => {
+  const projectDir = tempProjectDir();
+  const retryOutputMissingAc2 = passedWith([
+    { criterionId: "ac-1", status: "passed" },
+    { criterionId: "ac-5", status: "passed" },
+    { criterionId: "ac-6", status: "passed" },
+    // ac-2 volontairement absent
+  ]);
+  const criteria = [
+    { id: "ac-1", description: "Backend REST works" },
+    { id: "ac-2", description: "Task creation works" },
+    { id: "ac-5", description: "Frontend accessible" },
+    { id: "ac-6", description: "Frontend talks to backend" },
+  ];
+  const runOnce = buildRemediationRunOnce({
+    projectDir,
+    qaAcceptanceCriteria: criteria,
+    retryVerdictOutput: retryOutputMissingAc2,
+  });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + integration" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(14);
+
+  const state = service.getState();
+  // La tache de re-verification (pas la tache QA d'origine) est celle qui
+  // porte le rejet de couverture : elle doit avoir herite des 4 criteres.
+  const reverifTask = state.tasks.find((t) => t.title.startsWith("Re-verification QA"));
+  assert.ok(reverifTask, "la tache de re-verification doit exister");
+  assert.deepEqual(
+    reverifTask.acceptanceCriteria.map((c) => c.id).sort(),
+    ["ac-1", "ac-2", "ac-5", "ac-6"]
+  );
+  assert.equal(reverifTask.status, "failed");
+  const event = state.decisions.find((e) => e.type === "qa_coverage_rejected" && e.payload.taskId === reverifTask.id);
+  assert.ok(event, "qa_coverage_rejected doit viser la tache de re-verification");
+  assert.deepEqual(event.payload.missingCriteria, ["ac-2"]);
+  // Le run entier ne peut pas etre "done" tant que la couverture manque,
+  // meme apres un cycle de correction technique reussi.
+  assert.equal(state.run.status, "failed");
+});
+
+test("QA Guard 2 : la tache de re-verification P1.1 peut completer normalement si la couverture devient complete", async () => {
+  const projectDir = tempProjectDir();
+  const criteria = [
+    { id: "ac-1", description: "Backend REST works" },
+    { id: "ac-2", description: "Task creation works" },
+  ];
+  const retryOutputFullCoverage = passedWith([
+    { criterionId: "ac-1", status: "passed" },
+    { criterionId: "ac-2", status: "passed" },
+  ]);
+  const runOnce = buildRemediationRunOnce({
+    projectDir,
+    qaAcceptanceCriteria: criteria,
+    retryVerdictOutput: retryOutputFullCoverage,
+  });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "backend + frontend + integration" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(14);
+
+  const state = service.getState();
+  assert.equal(state.run.status, "done");
+  const reverifTask = state.tasks.find((t) => t.title.startsWith("Re-verification QA"));
+  assert.equal(reverifTask.status, "completed");
 });
 
 test("exitCode non-zero sur une tache de verification => failed (jamais completed)", async () => {
@@ -1123,7 +1375,9 @@ test("init() recupere un fichier d'etat corrompu sans planter et journalise l'in
 // agent QA (Claude) detecte un probleme d'integration entre les deux
 // fichiers produits et le rapporte via issues[] structurees.
 
-function buildRemediationProposal() {
+function buildRemediationProposal({ qaAcceptanceCriteria } = {}) {
+  const qaTask = { id: "t3", title: "QA integration", assignedAgentId: "a3", taskType: "verify", dependencies: ["t1", "t2"], files: [] };
+  if (qaAcceptanceCriteria !== undefined) qaTask.acceptanceCriteria = qaAcceptanceCriteria; // QA Guard 2, omis => []
   return JSON.stringify({
     complexity: "complex",
     reason: "Backend + frontend + verification d'integration.",
@@ -1135,7 +1389,7 @@ function buildRemediationProposal() {
     tasks: [
       { id: "t1", title: "Backend API", assignedAgentId: "a1", taskType: "create", dependencies: [], files: ["backend.js"] },
       { id: "t2", title: "Frontend UI", assignedAgentId: "a2", taskType: "create", dependencies: [], files: ["frontend.js"] },
-      { id: "t3", title: "QA integration", assignedAgentId: "a3", taskType: "verify", dependencies: ["t1", "t2"], files: [] },
+      qaTask,
     ],
   });
 }
@@ -1197,9 +1451,10 @@ function buildRemediationRunOnce({
   initialQaOutput = FAILED_VERDICT_WITH_ISSUES,
   retryVerdictOutput = PASSED_VERDICT,
   breakBackendCorrection = false,
+  qaAcceptanceCriteria,
 }) {
   return async (provider, prompt) => {
-    if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal() };
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal({ qaAcceptanceCriteria }) };
     // Ancre precise sur "Ta tache (type: ...) : <titre>." -- jamais une simple
     // recherche du titre, qui apparaitrait AUSSI dans le resume des
     // dependances d une tache avale (ex: le prompt de QA mentionne "Backend

@@ -98,6 +98,43 @@ function accumulateUsageDelta(target, before, after) {
   }
 }
 
+// QA Guard 2 — compare des IDENTIFIANTS uniquement, jamais de texte libre.
+// requiredCriteria vient de task.acceptanceCriteria (pose par le PLANNER,
+// voir planValidator.validateAcceptanceCriteria) ; criterionResults vient du
+// QA (planValidator.validateCriterionResults, deja valide en forme). Un
+// criterionId present dans criterionResults mais ABSENT de requiredCriteria
+// ne compte JAMAIS comme couverture d'un critere qui n'existe pas (voir le
+// diagnostic — "critere invente") : il est exclu du calcul de missing/
+// failed/blocked. Mais sa seule PRESENCE invalide quand meme le resultat —
+// meme si, par ailleurs, tous les criteres reellement requis sont "passed" —
+// car un id qui ne correspond a rien de connu signale un resultat qui ne
+// correspond pas fidelement a ce qui etait demande (voir "unknown" dans le
+// retour). Renvoie null seulement si tous les criteres obligatoires ont un
+// resultat "passed" ET qu'aucun id etranger n'a ete rapporte ; sinon le
+// detail (manquants/failed/blocked/inconnus) pour un message d'audit
+// exploitable.
+function evaluateCriterionCoverage(requiredCriteria, criterionResults) {
+  const requiredIds = new Set(requiredCriteria.map((c) => c.id));
+  const resultsById = new Map();
+  const unknown = [];
+  for (const r of Array.isArray(criterionResults) ? criterionResults : []) {
+    if (!r || typeof r.criterionId !== "string") continue;
+    resultsById.set(r.criterionId, r);
+    if (!requiredIds.has(r.criterionId)) unknown.push(r.criterionId);
+  }
+  const missing = [];
+  const failed = [];
+  const blocked = [];
+  for (const criterion of requiredCriteria) {
+    const result = resultsById.get(criterion.id);
+    if (!result) missing.push(criterion.id);
+    else if (result.status === "failed") failed.push(criterion.id);
+    else if (result.status === "blocked") blocked.push(criterion.id);
+  }
+  if (!missing.length && !failed.length && !blocked.length && !unknown.length) return null;
+  return { missing, failed, blocked, unknown };
+}
+
 // Erreur "metier" (validation, regle refusee...) distincte d'un bug : server.js
 // s'en sert pour distinguer un code d'erreur exploitable par l'UI d'une
 // exception inattendue dont le detail ne doit JAMAIS atteindre le navigateur.
@@ -423,6 +460,7 @@ function createTeamService(deps) {
         provider: findAgent(assignedAgentId).provider,
         taskType: proposed.taskType, // null (plan sans type) -> repli deterministe applique par createTask
         files: proposed.files,
+        acceptanceCriteria: proposed.acceptanceCriteria, // QA Guard 2 : [] si absent du plan
         runId,
       });
     });
@@ -763,7 +801,7 @@ function createTeamService(deps) {
       } else if (taskResultValidation && taskResultValidation.ok) {
         // Verdict STRUCTURE trouve et valide : c'est LUI qui decide, jamais
         // exitCode seul ni un mot-cle repere dans le texte libre.
-        const { verdict, summary, checks, issues } = taskResultValidation.value;
+        const { verdict, summary, checks, issues, criterionResults } = taskResultValidation.value;
         const agentNotes = summary || (res.output || "").trim().slice(-2000);
         // QA Guard 1 : un verdict "passed" declare par l'agent n'est accepte
         // que si AUCUN check structure ne le contredit explicitement. Purement
@@ -777,6 +815,18 @@ function createTeamService(deps) {
         const inconsistentCheck = Array.isArray(checks)
           ? checks.find((c) => c && typeof c === "object" && c.passed === false)
           : null;
+        // QA Guard 2 : couverture des acceptance criteria poses par le
+        // PLANNER (task.acceptanceCriteria, jamais choisis par le QA
+        // lui-meme). Ne s'evalue que si la tache en porte au moins un
+        // (retro-compatibilite explicite : une tache sans acceptanceCriteria
+        // n'est jamais soumise a cette regle) ET que QA Guard 1 n'a pas deja
+        // rejete la tache (evite un double rejet/double evenement pour la
+        // meme cause racine). Comparaison PAR IDENTIFIANTS uniquement — voir
+        // evaluateCriterionCoverage.
+        const coverageGap =
+          verdict === "passed" && !inconsistentCheck && task.acceptanceCriteria.length > 0
+            ? evaluateCriterionCoverage(task.acceptanceCriteria, criterionResults)
+            : null;
         if (verdict === "passed" && inconsistentCheck) {
           const checkLabel =
             typeof inconsistentCheck.label === "string" && inconsistentCheck.label.trim()
@@ -791,6 +841,29 @@ function createTeamService(deps) {
           // a dit echec" mais "la QA a dit succes, le serveur ne l'a pas
           // cru" — les deux doivent rester differenciables dans le journal.
           decisions.logEvent(run.id, "qa_verdict_rejected", { taskId: task.id, reason, checkLabel });
+        } else if (verdict === "passed" && coverageGap) {
+          const { missing, failed, blocked, unknown } = coverageGap;
+          const parts = [];
+          if (missing.length) parts.push(`manquant(s) : ${missing.join(", ")}`);
+          if (failed.length) parts.push(`en echec : ${failed.join(", ")}`);
+          if (blocked.length) parts.push(`bloque(s) : ${blocked.join(", ")}`);
+          if (unknown.length) parts.push(`id(s) inconnu(s) rapporte(s) : ${unknown.join(", ")}`);
+          const reason = `Agent Dashboard a rejete un verdict "passed" : acceptance criteria non couverts (${parts.join(" ; ")}).`;
+          taskManager.transition(task, "failed", {
+            result: { exitCode: 0, checks, agentNotes: reason, passed: false, interrupted: false },
+          });
+          agent.status = "error";
+          // Encore un type distinct : ni "la QA a dit echec" (qa_verdict_rejected
+          // non plus, qui parle d'incoherence checks/verdict) mais "la QA a dit
+          // succes sans avoir prouve couvrir tout ce que le planner exigeait".
+          decisions.logEvent(run.id, "qa_coverage_rejected", {
+            taskId: task.id,
+            reason,
+            missingCriteria: missing,
+            failedCriteria: failed,
+            blockedCriteria: blocked,
+            unknownCriteria: unknown,
+          });
         } else if (verdict === "passed") {
           taskManager.transition(task, "completed", {
             result: { exitCode: 0, checks, agentNotes, passed: true, interrupted: false },
@@ -1169,6 +1242,13 @@ function createTeamService(deps) {
       files: [...new Set(allFiles)],
       dependencies: correctionTaskIds,
       runId: run.id,
+      // QA Guard 2 : la re-verification doit reprouver EXACTEMENT les memes
+      // criteres que la tache QA d'origine (jamais un sous-ensemble limite
+      // aux issues corrigees) — sans ce transfert explicite, une tache creee
+      // via taskManager.createTask() repartirait avec acceptanceCriteria:[]
+      // et perdrait silencieusement toute exigence de couverture au premier
+      // cycle de remediation. Voir le diagnostic ("survie aux QA retries").
+      acceptanceCriteria: qaTask.acceptanceCriteria,
     });
     state.tasks.push(retryTask);
 
@@ -1677,8 +1757,17 @@ function buildAnalyzePrompt(goal, maxAgents) {
     'Decoupe le travail en taches precises, chacune assignee a un seul agent, avec les fichiers concernes dans "files" (ceux que la tache va lire, creer ou modifier — voir taskType ci-dessous pour savoir lesquels sont OBLIGATOIRES). Utilise "dependencies" (liste d\'ids de taches) pour les taches qui doivent attendre qu\'une autre soit terminee — les taches sans dependance commune peuvent etre executees en parallele.',
     'Pour CHAQUE tache, precise aussi "taskType", une des 4 valeurs suivantes : "create" (cree un ou plusieurs NOUVEAUX fichiers — un changement reel sur le disque est OBLIGATOIRE pour reussir), "modify" (modifie un fichier EXISTANT — un changement reel est aussi OBLIGATOIRE), "verify" (verifie quelque chose de deja fait — tests, build, relecture de code, coherence entre les fichiers d\'autres agents — AUCUN changement de fichier n\'est requis pour reussir ; elle peut neanmoins corriger un probleme trouve si elle en a les permissions, mais ce n\'est jamais obligatoire) ou "command" (execute une verification et juge son succes sur son resultat reel, comme "verify"). Choisis "create"/"modify" UNIQUEMENT quand un changement de fichier reel doit exister a la fin pour que la tache soit consideree reussie — une derniere tache de verification globale doit etre "verify", jamais "modify".',
     'IMPORTANT : deux taches assignees a des agents DIFFERENTS ne doivent JAMAIS partager le meme fichier dans "files".',
+    // QA Guard 2 : les criteres d'acceptation sont un choix du PLANNER, pas
+    // du QA lui-meme (voir le diagnostic) — le format "acceptanceCriteria"
+    // est OPTIONNEL et n'a de sens que sur une tache "verify"/"command" :
+    // rien n'empeche un plan de ne pas en fournir (comportement retro-
+    // compatible inchange), mais toute tache de verification qui conclut
+    // l'objectif (ou une partie testable de celui-ci) DEVRAIT en porter,
+    // sans quoi rien n'empeche le QA de ne verifier qu'une partie facile de
+    // l'objectif tout en repondant "passed".
+    'Pour toute tache "verify"/"command" (surtout une verification finale/d\'integration), ajoute "acceptanceCriteria" : une liste des exigences PRECISES et VERIFIABLES que cette tache doit reellement couvrir, chacune avec un id STABLE et court (ex: "ac-1") et une description en une phrase. Ne saute AUCUNE exigence testable de l\'objectif original (ex: si l\'objectif demande un frontend ET un backend integres, un critere doit explicitement couvrir l\'accessibilite reelle du frontend ET la communication reelle frontend/backend, pas seulement l\'API backend). "acceptanceCriteria" est optionnel et absent par defaut pour les taches "create"/"modify" (qui n\'ont pas de verdict structure).',
     "Reponds UNIQUEMENT avec un objet JSON, sans texte avant ni apres, de la forme :",
-    '{"complexity": "simple"|"complex", "reason": "...", "agents": [{"id": "a1", "role": "...", "provider": "claude"|"codex", "objective": "..."}], "tasks": [{"id": "t1", "title": "...", "assignedAgentId": "a1", "taskType": "create"|"modify"|"verify"|"command", "dependencies": [], "files": ["..."]}]}',
+    '{"complexity": "simple"|"complex", "reason": "...", "agents": [{"id": "a1", "role": "...", "provider": "claude"|"codex", "objective": "..."}], "tasks": [{"id": "t1", "title": "...", "assignedAgentId": "a1", "taskType": "create"|"modify"|"verify"|"command", "dependencies": [], "files": ["..."], "acceptanceCriteria": [{"id": "ac-1", "description": "..."}]}]}',
   ].join(" ");
 }
 
@@ -1721,6 +1810,17 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
           // incoherent avec ses propres checks sera de toute facon rejete,
           // autant que l'agent le sache et reste honnete des le depart.
           'A global verdict of "passed" is only valid when none of the reported checks has passed:false — if even one check failed, the verdict must be "failed" (or "blocked" if you cannot conclude), never "passed".',
+          // QA Guard 2 : n'apparait que si le planner a effectivement pose des
+          // criteres sur CETTE tache (task.acceptanceCriteria) — une tache
+          // sans critere ne recoit aucune consigne supplementaire ici, prompt
+          // strictement inchange pour elle. La liste vient du plan, jamais du
+          // QA lui-meme (voir le diagnostic : "eviter qu'un QA puisse choisir
+          // lui-meme les criteres qu'il va verifier").
+          task.acceptanceCriteria.length > 0
+            ? `You must ALSO verify each of the following acceptance criteria and report a structured result for EVERY one of them in "criterionResults" — add this field to the SAME final taskResult JSON block: "criterionResults":[{"criterionId":"...","status":"passed"|"failed"|"blocked","details":"..."}]. Required criteria: ${task.acceptanceCriteria
+                .map((c) => `[${c.id}] ${c.description}`)
+                .join(" ; ")}. A criterion with no matching criterionId in your response, or with status "failed"/"blocked", makes a global verdict of "passed" invalid — it will be rejected even if every check passed. Use the EXACT criterionId given above (never invent your own).`
+            : "",
         ].join(" ")
       : "Ceci est une tache qui doit produire un changement REEL et VERIFIABLE sur le disque (creation ou modification d'un fichier) — ne termine pas en pretendant avoir reussi si le changement n'existe pas vraiment.",
     "Traite cette tache maintenant et reponds en consequence.",

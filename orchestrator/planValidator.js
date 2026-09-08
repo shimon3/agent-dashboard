@@ -13,6 +13,7 @@ const { PROVIDERS, sanitizePermissions, resolveRoleAlias } = require("./agentMod
 const { detectCycle, TASK_TYPES } = require("./taskManager");
 
 const MAX_AGENTS_DEFAULT = 5;
+const MAX_CRITERIA_PER_TASK = 15;
 
 function isNonEmptyString(v) {
   return typeof v === "string" && v.trim().length > 0;
@@ -71,6 +72,35 @@ function looksLikeSafeRelativePath(f) {
   if (path.isAbsolute(f)) return false;
   if (f.split(/[\\/]/).includes("..")) return false;
   return true;
+}
+
+// QA Guard 2 — acceptance criteria d'une tache verify/command, poses par le
+// PLANNER (jamais par le QA lui-meme, voir le diagnostic) : chaque critere a
+// un id stable et une description libre, jamais interpretee. Absent ou vide
+// : valide, liste vide — c'est le seul levier de compatibilite retro (une
+// tache sans acceptanceCriteria n'est jamais soumise a la couverture QA
+// Guard 2, voir teamService.executeTask). Meme politique stricte que le
+// reste du fichier : un id duplique ou une entree malformee rejette TOUTE la
+// proposition plutot que de laisser passer une liste a moitie exploitable.
+function validateAcceptanceCriteria(rawCriteria, { maxCriteria = MAX_CRITERIA_PER_TASK } = {}) {
+  if (!Array.isArray(rawCriteria) || !rawCriteria.length) return { ok: true, value: [] };
+  if (rawCriteria.length > maxCriteria) {
+    return { ok: false, error: `Trop d'acceptance criteria proposes (${rawCriteria.length} > ${maxCriteria}).` };
+  }
+  const seenIds = new Set();
+  const criteria = [];
+  for (const raw of rawCriteria) {
+    if (!isPlainObject(raw)) return { ok: false, error: "Un acceptance criterion doit etre un objet." };
+    const id = isNonEmptyString(raw.id) ? raw.id.trim() : null;
+    if (!id || seenIds.has(id)) {
+      return { ok: false, error: `Id d'acceptance criterion invalide ou duplique: ${JSON.stringify(raw.id)}` };
+    }
+    const description = isNonEmptyString(raw.description) ? raw.description.trim() : null;
+    if (!description) return { ok: false, error: `description manquante pour l'acceptance criterion ${id}` };
+    seenIds.add(id);
+    criteria.push({ id, description });
+  }
+  return { ok: true, value: criteria };
 }
 
 function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) {
@@ -155,6 +185,11 @@ function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) 
     if (taskType !== null && !TASK_TYPES.includes(taskType)) {
       return { ok: false, error: `taskType invalide pour la tache ${id}: ${JSON.stringify(raw?.taskType)}` };
     }
+    // QA Guard 2 : acceptanceCriteria ABSENT (plan plus ancien, ou tache qui
+    // n'en a simplement pas besoin) reste [] — aucune couverture exigee pour
+    // cette tache, comportement identique a avant l'introduction du champ.
+    const criteriaResult = validateAcceptanceCriteria(raw?.acceptanceCriteria);
+    if (!criteriaResult.ok) return { ok: false, error: `Tache ${id} : ${criteriaResult.error}` };
     taskIds.add(id);
     tasks.push({
       id,
@@ -164,6 +199,7 @@ function validateTeamProposal(rawText, { maxAgents = MAX_AGENTS_DEFAULT } = {}) 
       taskType,
       dependencies,
       files: rawFiles,
+      acceptanceCriteria: criteriaResult.value,
     });
   }
 
@@ -303,6 +339,39 @@ function validateIssues(rawIssues) {
   return { ok: true, value: issues };
 }
 
+// QA Guard 2 — resultats structures du QA pour chaque acceptance criterion
+// pose par le planner (voir validateAcceptanceCriteria). Validation PUREMENT
+// structurelle ici : forme de chaque entree, id unique, statut dans l'enum —
+// jamais la comparaison avec les criteres REELLEMENT attendus par la tache
+// (ca, c'est une decision de couverture, propre a teamService.executeTask,
+// pas a ce validateur generique). Absent ou vide : valide, liste vide (une
+// tache sans acceptanceCriteria n'en a simplement pas besoin). Un
+// criterionId duplique ou une entree malformee rejette tout le taskResult —
+// meme politique stricte que pour "issues" ci-dessus.
+function validateCriterionResults(rawResults) {
+  if (!Array.isArray(rawResults) || !rawResults.length) return { ok: true, value: [] };
+  const seenIds = new Set();
+  const results = [];
+  for (const raw of rawResults) {
+    if (!isPlainObject(raw)) return { ok: false, error: "Un criterionResult doit etre un objet." };
+    const criterionId = isNonEmptyString(raw.criterionId) ? raw.criterionId.trim() : null;
+    if (!criterionId || seenIds.has(criterionId)) {
+      return { ok: false, error: `criterionId invalide ou duplique dans criterionResults: ${JSON.stringify(raw.criterionId)}` };
+    }
+    const status = TASK_RESULT_VERDICTS.includes(raw.status) ? raw.status : null;
+    if (!status) {
+      return { ok: false, error: `status invalide ou manquant pour le criterionResult ${criterionId}: ${JSON.stringify(raw.status)}` };
+    }
+    seenIds.add(criterionId);
+    results.push({
+      criterionId,
+      status,
+      details: isNonEmptyString(raw.details) ? raw.details.trim() : "",
+    });
+  }
+  return { ok: true, value: results };
+}
+
 // Verdict FONCTIONNEL d'une tache verify/command — distinct du succes
 // TECHNIQUE du processus CLI (exitCode). Un exitCode 0 dit seulement "le CLI
 // n'a pas plante", pas "la verification a reussi" : un agent QA peut tres
@@ -323,6 +392,8 @@ function validateTaskResult(rawText) {
   }
   const issuesResult = validateIssues(taskResult.issues);
   if (!issuesResult.ok) return issuesResult;
+  const criterionResultsResult = validateCriterionResults(taskResult.criterionResults);
+  if (!criterionResultsResult.ok) return criterionResultsResult;
   return {
     ok: true,
     value: {
@@ -330,12 +401,14 @@ function validateTaskResult(rawText) {
       summary: isNonEmptyString(taskResult.summary) ? taskResult.summary.trim() : "",
       checks: Array.isArray(taskResult.checks) ? taskResult.checks : [],
       issues: issuesResult.value,
+      criterionResults: criterionResultsResult.value,
     },
   };
 }
 
 module.exports = {
   MAX_AGENTS_DEFAULT,
+  MAX_CRITERIA_PER_TASK,
   TASK_RESULT_VERDICTS,
   ISSUE_SEVERITIES,
   extractJsonObject,
@@ -343,4 +416,6 @@ module.exports = {
   validateTeamProposal,
   validateReviewVerdict,
   validateTaskResult,
+  validateAcceptanceCriteria,
+  validateCriterionResults,
 };

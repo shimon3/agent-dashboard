@@ -66,7 +66,18 @@ const TRANSITIONS = {
   completed: [],
 };
 
-function createTask({ title, description, assignedAgentId, provider, dependencies, files, taskType, maxReviewRounds, runId }) {
+function createTask({
+  title,
+  description,
+  assignedAgentId,
+  provider,
+  dependencies,
+  files,
+  taskType,
+  maxReviewRounds,
+  runId,
+  acceptanceCriteria,
+}) {
   if (!title) throw new Error("Le titre de la tache est requis.");
   const normalizedFiles = Array.isArray(files) ? [...files] : [];
   return {
@@ -86,6 +97,13 @@ function createTask({ title, description, assignedAgentId, provider, dependencie
     taskType: normalizeTaskType(taskType, normalizedFiles.length > 0),
     dependencies: Array.isArray(dependencies) ? [...dependencies] : [],
     files: normalizedFiles,
+    // QA Guard 2 : criteres obligatoires (poses par le PLANNER, jamais par le
+    // QA lui-meme) que la tache doit couvrir pour qu'un verdict "passed" soit
+    // accepte — voir teamService.executeTask/evaluateCriterionCoverage.
+    // Vide/absent (par defaut, et pour toute tache create/modify) : aucune
+    // couverture exigee, comportement identique a avant l'introduction du
+    // champ — c'est le seul levier de compatibilite retro necessaire ici.
+    acceptanceCriteria: Array.isArray(acceptanceCriteria) ? [...acceptanceCriteria] : [],
     result: null,
     // Rempli par teamService.executeTask (delta de usage-tracker.state
     // encadrant l'appel runOnce de cette tache) : null tant qu'aucun appel

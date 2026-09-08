@@ -291,6 +291,119 @@ test("validateTaskResult retombe sur severity=medium et category=general si abse
   assert.equal(result.value.issues[0].category, "general");
 });
 
+// --- QA Guard 2 : acceptanceCriteria (plan) / criterionResults (taskResult) ---
+
+test("validateTeamProposal accepte et preserve acceptanceCriteria[] valide sur une tache", () => {
+  const proposal = {
+    ...VALID_PROPOSAL,
+    tasks: [
+      ...VALID_PROPOSAL.tasks,
+      {
+        id: "t3",
+        title: "QA finale",
+        assignedAgentId: "a1",
+        dependencies: ["t2"],
+        files: [],
+        taskType: "verify",
+        acceptanceCriteria: [
+          { id: "ac-1", description: "Backend REST /api/tasks works" },
+          { id: "ac-5", description: "Frontend accessible through application server" },
+        ],
+      },
+    ],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  const qaTask = result.value.tasks.find((t) => t.id === "t3");
+  assert.equal(qaTask.acceptanceCriteria.length, 2);
+  assert.equal(qaTask.acceptanceCriteria[0].id, "ac-1");
+  assert.equal(qaTask.acceptanceCriteria[1].description, "Frontend accessible through application server");
+});
+
+test("validateTeamProposal reste retro-compatible : acceptanceCriteria absent => liste vide, pas d'erreur", () => {
+  const result = validateTeamProposal(JSON.stringify(VALID_PROPOSAL));
+  assert.equal(result.ok, true);
+  for (const t of result.value.tasks) assert.deepEqual(t.acceptanceCriteria, []);
+});
+
+test("validateTeamProposal rejette un id d'acceptance criterion duplique", () => {
+  const proposal = {
+    ...VALID_PROPOSAL,
+    tasks: [
+      {
+        ...VALID_PROPOSAL.tasks[0],
+        acceptanceCriteria: [
+          { id: "ac-1", description: "premier" },
+          { id: "ac-1", description: "duplique" },
+        ],
+      },
+      VALID_PROPOSAL.tasks[1],
+    ],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /duplique/);
+});
+
+test("validateTeamProposal rejette un acceptance criterion sans description", () => {
+  const proposal = {
+    ...VALID_PROPOSAL,
+    tasks: [
+      { ...VALID_PROPOSAL.tasks[0], acceptanceCriteria: [{ id: "ac-1" }] },
+      VALID_PROPOSAL.tasks[1],
+    ],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /description manquante/);
+});
+
+test("validateTaskResult accepte et preserve criterionResults[] valide", () => {
+  const raw = JSON.stringify({
+    taskResult: {
+      verdict: "failed",
+      criterionResults: [
+        { criterionId: "ac-1", status: "passed", details: "GET /api/tasks returned 200" },
+        { criterionId: "ac-5", status: "failed", details: "GET / returned 404" },
+      ],
+    },
+  });
+  const result = validateTaskResult(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.criterionResults.length, 2);
+  assert.equal(result.value.criterionResults[1].status, "failed");
+});
+
+test("validateTaskResult reste retro-compatible : criterionResults absent => liste vide, pas d'erreur", () => {
+  const result = validateTaskResult('{"taskResult":{"verdict":"passed","summary":"ok."}}');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.criterionResults, []);
+});
+
+test("validateTaskResult rejette TOUT le bloc si un criterionResult a un criterionId duplique", () => {
+  const raw = JSON.stringify({
+    taskResult: {
+      verdict: "passed",
+      criterionResults: [
+        { criterionId: "ac-1", status: "passed" },
+        { criterionId: "ac-1", status: "failed" },
+      ],
+    },
+  });
+  const result = validateTaskResult(raw);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /duplique/);
+});
+
+test("validateTaskResult rejette TOUT le bloc si un criterionResult a un status hors enum", () => {
+  const raw = JSON.stringify({
+    taskResult: { verdict: "passed", criterionResults: [{ criterionId: "ac-1", status: "maybe" }] },
+  });
+  const result = validateTaskResult(raw);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /status invalide/);
+});
+
 test("validateReviewVerdict accepte approved/changes_requested et rejette le reste", () => {
   assert.equal(validateReviewVerdict('{"verdict":"approved","comments":"ok"}').ok, true);
   assert.equal(validateReviewVerdict('{"verdict":"changes_requested"}').ok, true);
