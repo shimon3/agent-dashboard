@@ -666,6 +666,106 @@ test("verdict structure exitCode 0 + verdict=blocked => blocked", async () => {
   assert.equal(task.status, "blocked");
 });
 
+// --- QA Guard 1 : coherence verdict/checks --------------------------------
+// Bug reel observe : un agent QA renvoie verdict:"passed" alors qu'un de ses
+// propres checks structures dit passed:false (ex: "Frontend accessible
+// through application server" jamais vraiment verifie/servi). Purement
+// structurel des le depart : aucune analyse de texte libre, aucun mot-cle.
+
+async function runVerifyTaskFullState(output, { code = 0 } = {}) {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] }) }),
+    async () => ({ code, output }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const proposal = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  return service.getState();
+}
+
+test("QA Guard 1 : passed + un check passed:false => failed, jamais completed", async () => {
+  const state = await runVerifyTaskFullState(
+    '{"taskResult":{"verdict":"passed","summary":"Tout marche.","checks":[{"label":"API /api/tasks","passed":true},{"label":"Frontend accessible through application server","passed":false}]}}'
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  assert.equal(task.result.passed, false);
+  assert.match(task.result.agentNotes, /rejete/);
+  assert.match(task.result.agentNotes, /Frontend accessible through application server/);
+});
+
+test("QA Guard 1 : passed + tous les checks a true => completed (non-regression)", async () => {
+  const state = await runVerifyTaskFullState(
+    '{"taskResult":{"verdict":"passed","summary":"Tout marche.","checks":[{"label":"API /api/tasks","passed":true},{"label":"Frontend accessible","passed":true}]}}'
+  );
+  const task = state.tasks[0];
+  assert.equal(task.status, "completed");
+  assert.equal(task.result.passed, true);
+});
+
+test("QA Guard 1 : passed + checks:[] => completed (non-regression, compat explicite)", async () => {
+  const state = await runVerifyTaskFullState('{"taskResult":{"verdict":"passed","summary":"Rien a signaler.","checks":[]}}');
+  const task = state.tasks[0];
+  assert.equal(task.status, "completed");
+  assert.equal(task.result.passed, true);
+});
+
+test("QA Guard 1 : checks malformes + un vrai passed:false => failed sans exception", async () => {
+  const output = JSON.stringify({
+    taskResult: {
+      verdict: "passed",
+      summary: "Tout marche.",
+      checks: [
+        { label: "sans champ passed" },
+        "pas-un-objet",
+        null,
+        { label: "passed en chaine, pas booleen", passed: "false" },
+        { label: "Frontend accessible", passed: false },
+      ],
+    },
+  });
+  const state = await runVerifyTaskFullState(output);
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed");
+  assert.match(task.result.agentNotes, /Frontend accessible/);
+});
+
+test("QA Guard 1 : le rejet ne declenche aucun failover ni remediation artificiels", async () => {
+  const state = await runVerifyTaskFullState(
+    '{"taskResult":{"verdict":"passed","summary":"Tout marche.","checks":[{"label":"Frontend accessible","passed":false}]}}'
+  );
+  assert.equal(state.tasks[0].status, "failed");
+  assert.equal(state.agents[0].provider, "codex"); // jamais mute par ce chemin
+  assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 0);
+  assert.equal(state.decisions.filter((e) => e.type === "remediation_cycle_started").length, 0);
+  assert.equal(state.decisions.filter((e) => e.type === "remediation_task_created").length, 0);
+});
+
+test("QA Guard 1 : evenement d'audit qa_verdict_rejected distinct de task_failed", async () => {
+  const rejectedState = await runVerifyTaskFullState(
+    '{"taskResult":{"verdict":"passed","summary":"Tout marche.","checks":[{"label":"Frontend accessible","passed":false}]}}'
+  );
+  const rejectedEvent = rejectedState.decisions.find((e) => e.type === "qa_verdict_rejected");
+  assert.ok(rejectedEvent, "l'evenement qa_verdict_rejected doit etre journalise");
+  assert.equal(rejectedEvent.payload.taskId, rejectedState.tasks[0].id);
+  assert.equal(rejectedEvent.payload.checkLabel, "Frontend accessible");
+  // Un rejet serveur (passed incoherent) ne doit PAS aussi apparaitre comme
+  // un task_failed "normal" (l'agent n'a jamais dit failed) : un seul
+  // evenement de classification pour cette tache, et c'est le bon type.
+  assert.equal(rejectedState.decisions.filter((e) => e.type === "task_failed" && e.payload.taskId === rejectedState.tasks[0].id).length, 0);
+
+  // A l'inverse, un vrai verdict "failed" de l'agent reste "task_failed",
+  // jamais requalifie en qa_verdict_rejected (les deux causes doivent rester
+  // distinguables dans le journal).
+  const genuineFailedState = await runVerifyTaskFullState(
+    '{"taskResult":{"verdict":"failed","summary":"Echec reel.","checks":[{"label":"Frontend accessible","passed":false}]}}'
+  );
+  assert.equal(genuineFailedState.decisions.filter((e) => e.type === "qa_verdict_rejected").length, 0);
+  assert.ok(genuineFailedState.decisions.some((e) => e.type === "task_failed"));
+});
+
 test("exitCode non-zero sur une tache de verification => failed (jamais completed)", async () => {
   const task = await runVerifyTask("Le processus a plante.", { code: 1 });
   assert.equal(task.status, "failed");

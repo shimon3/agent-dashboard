@@ -765,7 +765,33 @@ function createTeamService(deps) {
         // exitCode seul ni un mot-cle repere dans le texte libre.
         const { verdict, summary, checks, issues } = taskResultValidation.value;
         const agentNotes = summary || (res.output || "").trim().slice(-2000);
-        if (verdict === "passed") {
+        // QA Guard 1 : un verdict "passed" declare par l'agent n'est accepte
+        // que si AUCUN check structure ne le contredit explicitement. Purement
+        // structurel — jamais d'analyse du texte libre ni de mot-cle (404,
+        // error...) : seul checks[].passed === false (deja demande tel quel
+        // dans buildTaskPrompt) compte. Une entree non-objet ou sans "passed"
+        // booleen est simplement ignoree (jamais une exception). Ne fabrique
+        // JAMAIS d'issue a partir du check en echec : la tache finit "failed"
+        // SANS issues[], donc P1.1 (attemptRemediation, qui exige issues[]
+        // non vide) ne se declenche pas depuis ce chemin — voir le diagnostic.
+        const inconsistentCheck = Array.isArray(checks)
+          ? checks.find((c) => c && typeof c === "object" && c.passed === false)
+          : null;
+        if (verdict === "passed" && inconsistentCheck) {
+          const checkLabel =
+            typeof inconsistentCheck.label === "string" && inconsistentCheck.label.trim()
+              ? inconsistentCheck.label.trim()
+              : "(sans nom)";
+          const reason = `Agent Dashboard a rejete un verdict "passed" incoherent avec ses propres checks : "${checkLabel}" est marque en echec (passed:false).`;
+          taskManager.transition(task, "failed", {
+            result: { exitCode: 0, checks, agentNotes: reason, passed: false, interrupted: false },
+          });
+          agent.status = "error";
+          // Type d'evenement DISTINCT de "task_failed" : ceci n'est pas "la QA
+          // a dit echec" mais "la QA a dit succes, le serveur ne l'a pas
+          // cru" — les deux doivent rester differenciables dans le journal.
+          decisions.logEvent(run.id, "qa_verdict_rejected", { taskId: task.id, reason, checkLabel });
+        } else if (verdict === "passed") {
           taskManager.transition(task, "completed", {
             result: { exitCode: 0, checks, agentNotes, passed: true, interrupted: false },
           });
@@ -1690,6 +1716,11 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
           // JAMAIS deduit du texte libre ni du seul fait que tu repondes sans
           // planter — seul ce bloc JSON final compte.
           'IMPORTANT : termine IMPERATIVEMENT ta reponse par UN SEUL bloc JSON de cette forme exacte, sans rien d\'autre sur cette ligne : {"taskResult":{"verdict":"passed"|"failed"|"blocked","summary":"resume honnete en une phrase","checks":[{"label":"...","passed":true|false}],"issues":[{"id":"issue-1","severity":"low"|"medium"|"high"|"critical","category":"...","description":"probleme precis et actionnable","files":["chemin/concerne.ext"]}]}}. Le champ "verdict" doit refleter ton evaluation REELLE, jamais "passed" par defaut : utilise "failed" si la verification echoue reellement, "blocked" si tu ne peux pas conclure (permissions insuffisantes, dependance manquante, information indisponible...). Sans ce bloc JSON exploitable, ta tache sera consideree en echec meme si le reste de ta reponse semble positif. Le champ "issues" est OPTIONNEL et n\'a de sens que si "verdict":"failed" : liste chaque probleme CONCRET que tu as identifie, avec "files" listant UNIQUEMENT les fichiers reellement concernes par CE probleme precis (jamais tous les fichiers du projet par defaut) — une correction cible sera tentee automatiquement a partir de ces fichiers, donc precision et honnetete comptent plus qu\'exhaustivite. Omets "issues" (ou laisse-le vide) si tu ne peux pas identifier de fichiers precis a corriger.',
+          // QA Guard 1 : rend explicite au modele une regle desormais
+          // appliquee cote serveur (voir executeTask) — un "passed" global
+          // incoherent avec ses propres checks sera de toute facon rejete,
+          // autant que l'agent le sache et reste honnete des le depart.
+          'A global verdict of "passed" is only valid when none of the reported checks has passed:false — if even one check failed, the verdict must be "failed" (or "blocked" if you cannot conclude), never "passed".',
         ].join(" ")
       : "Ceci est une tache qui doit produire un changement REEL et VERIFIABLE sur le disque (creation ou modification d'un fichier) — ne termine pas en pretendant avoir reussi si le changement n'existe pas vraiment.",
     "Traite cette tache maintenant et reponds en consequence.",
