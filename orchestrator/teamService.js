@@ -75,6 +75,24 @@ function detectUntouchedFiles(dir, snapshots) {
     .map(({ file }) => file);
 }
 
+// Meme forme que usage-tracker.state.<provider> : deux providers, deux
+// jeux de compteurs (Codex n'a pas de notion "cache write" distincte).
+function emptyUsage(provider) {
+  return provider === "codex"
+    ? { input: 0, output: 0, cached: 0, reasoning: 0 }
+    : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+}
+
+// Additionne dans "target" la difference (after - before) pour chaque champ
+// connu du provider — jamais negative (un scan qui arrive entre-temps ne
+// doit jamais faire reculer un total).
+function accumulateUsageDelta(target, before, after) {
+  if (!before || !after) return;
+  for (const key of Object.keys(target)) {
+    target[key] += Math.max(0, (after[key] || 0) - (before[key] || 0));
+  }
+}
+
 // Erreur "metier" (validation, regle refusee...) distincte d'un bug : server.js
 // s'en sert pour distinguer un code d'erreur exploitable par l'UI d'une
 // exception inattendue dont le detail ne doit JAMAIS atteindre le navigateur.
@@ -104,6 +122,11 @@ function createTeamService(deps) {
     stopRequested,
     broadcast = () => {},
     logDebug = () => {},
+    // Cout/tokens par tache/run : optionnels (defaut = pas de tracking) pour
+    // ne casser aucun test existant qui n'injecte pas ces deps — task.usage
+    // reste alors simplement null, jamais une valeur inventee.
+    scanUsage = () => {},
+    getUsageSnapshot = () => null,
     stateFile,
     maxAgents = DEFAULT_MAX_AGENTS,
     maxAgentDepth = DEFAULT_MAX_AGENT_DEPTH,
@@ -424,7 +447,43 @@ function createTeamService(deps) {
         // chaque appel) n'a PAS encore ete mesure. Ne pas presenter ce choix
         // comme une economie acquise avant d'avoir compare les deux
         // approches sur un cas reel.
+        //
+        // Cout/tokens ("attribue", pas "exact") : busy.<provider> (voir
+        // server.js, injecte partout ailleurs aussi) empeche toute AUTRE
+        // activite DE CETTE APP (chat, orchestration classique, une autre
+        // tache Equipe du meme provider) d'ecrire entre ces deux snapshots —
+        // runOnce() ne rejette jamais et n'a pas de timeout, donc ce bloc
+        // s'execute toujours, et aucun autre appel interne ne peut se glisser
+        // entre le "busy=false" du child et la lecture "after" (tout ce
+        // chemin est synchrone, sans await, donc aucune autre macrotache —
+        // ex: une requete /api/chat/send qui arriverait pile a cet instant —
+        // ne peut s'executer avant que "after" soit capture). CE QUE CA NE
+        // COUVRE PAS : usage-tracker.state.* agrege TOUS les projets lus sous
+        // ~/.claude/projects et ~/.codex/sessions, et busy.<provider> n'a
+        // aucune prise sur un Claude/Codex lance EN DEHORS de cette app (un
+        // autre terminal, une autre instance du dashboard...) — si un tel
+        // processus ecrit pendant cette fenetre, ses tokens sont comptes ici
+        // par erreur. D'ou "tokens ATTRIBUES au run" cote UI, jamais "tokens
+        // exacts". Best-effort explicite : une erreur de tracking (ex: fichier
+        // de log supprime entre deux lectures) ne doit JAMAIS faire echouer
+        // la tache elle-meme, seulement priver ce passage de son usage.
+        let usageBefore = null;
+        try {
+          usageBefore = getUsageSnapshot(agent.provider);
+        } catch (err) {
+          logDebug("info", `[Equipe] Lecture usage (avant) impossible pour la tache ${task.id} : ${err.message}`);
+        }
         res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false);
+        try {
+          scanUsage();
+          const usageAfter = getUsageSnapshot(agent.provider);
+          if (usageBefore && usageAfter) {
+            if (!task.usage) task.usage = emptyUsage(agent.provider);
+            accumulateUsageDelta(task.usage, usageBefore, usageAfter);
+          }
+        } catch (err) {
+          logDebug("info", `[Equipe] Lecture usage (apres) impossible pour la tache ${task.id} : ${err.message}`);
+        }
 
         if (isVerificationTask || res.stoppedByUser || res.code !== 0 || !needsFileVerification) {
           untouchedFiles = [];
@@ -923,6 +982,20 @@ function createTeamService(deps) {
   }
 
   // --- Lecture seule --------------------------------------------------------
+  // Agrege le usage par tache (voir executeTask) par provider, pour tout le
+  // run d'un coup — une tache sans usage encore mesure (jamais executee, ou
+  // deps de tracking non injectees) contribue simplement 0, jamais invente.
+  function runUsage(tasks) {
+    const usage = { claude: emptyUsage("claude"), codex: emptyUsage("codex") };
+    for (const task of tasks) {
+      if (!task.usage || (task.provider !== "claude" && task.provider !== "codex")) continue;
+      for (const key of Object.keys(usage[task.provider])) {
+        usage[task.provider][key] += task.usage[key] || 0;
+      }
+    }
+    return usage;
+  }
+
   function getState() {
     const dir = getProjectDir();
     let projectId = null;
@@ -942,6 +1015,7 @@ function createTeamService(deps) {
       agents,
       tasks,
       decisions: decisions.getEvents(run ? run.id : undefined).slice(-100),
+      usage: run ? runUsage(tasks) : null,
     };
   }
 

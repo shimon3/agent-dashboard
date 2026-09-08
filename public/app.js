@@ -708,6 +708,7 @@ const taskBoardColumns = document.getElementById("taskBoardColumns");
 const teamDecisionsSection = document.getElementById("teamDecisionsSection");
 const teamDecisionsFeed = document.getElementById("teamDecisionsFeed");
 const teamStopBtn = document.getElementById("teamStopBtn");
+const teamUsageSummary = document.getElementById("teamUsageSummary");
 
 const TASK_BOARD_COLUMNS = ["pending", "ready", "working", "review", "blocked", "completed", "failed"];
 const TASK_STATUS_LABELS = {
@@ -846,9 +847,54 @@ function renderTeamState(state) {
     teamStopBtn.disabled = !["planning", "executing"].includes(run.status);
   }
 
+  renderTeamUsageSummary(state.usage);
   renderTeamAgents(agents, tasks);
   renderTaskBoard(tasks, agents);
   renderTeamDecisions(decisions);
+}
+
+// "Attribues", pas "exacts" : mesures entre le debut et la fin de chaque
+// appel CLI de ce run (voir teamService.executeTask), mais si un Claude ou
+// Codex lance EN DEHORS de cette app (autre terminal, autre instance...)
+// ecrit dans ses journaux locaux pendant ce court intervalle, ces tokens-la
+// sont comptes ici par erreur — busy.<provider> ne protege que cette app.
+const TEAM_USAGE_CAVEAT =
+  "Mesure entre le debut et la fin de chaque appel CLI de ce run. Peut inclure des tokens d'un Claude/Codex lance ailleurs sur la machine pendant cet intervalle : a lire comme une attribution, pas un total exact.";
+
+function renderTeamUsageSummary(usage) {
+  if (!usage) {
+    teamUsageSummary.hidden = true;
+    return;
+  }
+  const c = usage.claude || {};
+  const x = usage.codex || {};
+  const claudeTotal = (c.input || 0) + (c.output || 0) + (c.cacheRead || 0) + (c.cacheWrite || 0);
+  const codexTotal = (x.input || 0) + (x.output || 0) + (x.cached || 0) + (x.reasoning || 0);
+  if (!claudeTotal && !codexTotal) {
+    teamUsageSummary.hidden = true;
+    return;
+  }
+  teamUsageSummary.innerHTML = "";
+  teamUsageSummary.title = TEAM_USAGE_CAVEAT;
+
+  const label = document.createElement("span");
+  label.className = "team-usage-label";
+  label.textContent = "Tokens attribues au run :";
+  teamUsageSummary.appendChild(label);
+
+  if (claudeTotal) {
+    const span = document.createElement("span");
+    span.className = "team-usage-item team-usage-claude";
+    span.textContent = `Claude : ${fmt(claudeTotal)} tokens (${fmt(c.input)} entree, ${fmt(c.output)} sortie, ${fmt((c.cacheRead || 0) + (c.cacheWrite || 0))} cache)`;
+    teamUsageSummary.appendChild(span);
+  }
+  if (codexTotal) {
+    const span = document.createElement("span");
+    span.className = "team-usage-item team-usage-codex";
+    span.textContent = `Codex : ${fmt(codexTotal)} tokens (${fmt(x.input)} entree, ${fmt(x.output)} sortie, ${fmt(x.cached)} cache)`;
+    teamUsageSummary.appendChild(span);
+  }
+  teamUsageSummary.hidden = false;
 }
 
 function renderTeamAgents(agents, tasks) {
@@ -882,6 +928,18 @@ function renderTeamAgents(agents, tasks) {
     status.textContent = agent.status;
 
     card.append(head, role, taskLine, status);
+
+    const agentTokens = tasks
+      .filter((t) => t.assignedAgentId === agent.id && t.usage)
+      .reduce((sum, t) => sum + Object.values(t.usage).reduce((a, b) => a + b, 0), 0);
+    if (agentTokens) {
+      const tokens = document.createElement("div");
+      tokens.className = "team-agent-tokens";
+      tokens.textContent = `${fmt(agentTokens)} tokens attribues`;
+      tokens.title = TEAM_USAGE_CAVEAT;
+      card.appendChild(tokens);
+    }
+
     teamAgentsGrid.appendChild(card);
   });
 }

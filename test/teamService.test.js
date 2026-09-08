@@ -59,6 +59,28 @@ function makeQueuedRunOnce(handlers) {
   return fn;
 }
 
+// Fake usage-tracker minimal pour tester le tracking cout/tokens de
+// teamService.executeTask SANS toucher au vrai disque (~/.claude,
+// ~/.codex) : chaque appel a scanUsage() applique le prochain delta de la
+// liste au compteur cumule interne, comme le ferait un vrai scan de logs.
+function makeFakeUsageTracker(deltasPerCall) {
+  const fakeState = {
+    claude: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    codex: { input: 0, output: 0, cached: 0, reasoning: 0 },
+  };
+  let call = 0;
+  return {
+    scanUsage: () => {
+      const d = deltasPerCall[call++] || {};
+      for (const provider of ["claude", "codex"]) {
+        if (!d[provider]) continue;
+        for (const k of Object.keys(fakeState[provider])) fakeState[provider][k] += d[provider][k] || 0;
+      }
+    },
+    getUsageSnapshot: (provider) => ({ ...fakeState[provider] }),
+  };
+}
+
 const SIMPLE_PROPOSAL = JSON.stringify({
   complexity: "simple",
   reason: "Une seule tache suffit pour cet objectif.",
@@ -1891,3 +1913,112 @@ test("P1.2 regression : issue a un seul agent => aucune dependance ajoutee (comp
   assert.equal(snap.run.status, "done");
 });
 
+// --- Cout/tokens par tache/run (voir teamService.executeTask/getState) -----
+// scanUsage/getUsageSnapshot sont des deps optionnelles (voir baseDeps, qui
+// ne les fournit pas par defaut) : chaque test ci-dessous les injecte
+// explicitement via un fake usage-tracker (makeFakeUsageTracker), jamais le
+// vrai disque.
+
+test("usage : deux providers, une tache chacun => task.usage et getState().usage agreges correctement", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" },
+      { id: "a2", role: "backend", provider: "codex" },
+    ],
+    tasks: [
+      { id: "t1", title: "Claude task", assignedAgentId: "a1", dependencies: [], files: ["a.txt"], taskType: "create" },
+      { id: "t2", title: "Codex task", assignedAgentId: "a2", dependencies: [], files: ["b.txt"], taskType: "create" },
+    ],
+  });
+  const { scanUsage, getUsageSnapshot } = makeFakeUsageTracker([
+    { claude: { input: 150, output: 30, cacheRead: 5, cacheWrite: 0 } }, // t1
+    { codex: { input: 80, output: 20, cached: 10, reasoning: 0 } }, // t2
+  ]);
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "a.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "b.txt"), "y", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, scanUsage, getUsageSnapshot }));
+  const p = await service.analyze({ goal: "deux taches" });
+  service.start({ proposalId: p.proposalId });
+  await settle(8);
+
+  const state = service.getState();
+  assert.equal(state.run.status, "done");
+  const t1 = state.tasks.find((t) => t.title === "Claude task");
+  const t2 = state.tasks.find((t) => t.title === "Codex task");
+  assert.deepEqual(t1.usage, { input: 150, output: 30, cacheRead: 5, cacheWrite: 0 });
+  assert.deepEqual(t2.usage, { input: 80, output: 20, cached: 10, reasoning: 0 });
+  assert.deepEqual(state.usage, {
+    claude: { input: 150, output: 30, cacheRead: 5, cacheWrite: 0 },
+    codex: { input: 80, output: 20, cached: 10, reasoning: 0 },
+  });
+});
+
+test("usage : plusieurs tentatives internes de la MEME tache => les deltas sont SOMMES, pas seulement le dernier", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "claude" }],
+    tasks: [{ id: "t1", title: "Deux tentatives", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const { scanUsage, getUsageSnapshot } = makeFakeUsageTracker([
+    { claude: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 } }, // attempt 1 (echoue, pas de fichier)
+    { claude: { input: 120, output: 15, cacheRead: 0, cacheWrite: 0 } }, // attempt 2 (reussit)
+  ]);
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }), // analyze
+    async () => ({ code: 0, output: "je promets" }), // attempt 1 : pas de vrai fichier
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    }, // attempt 2 (MAX_TASK_ATTEMPTS)
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, scanUsage, getUsageSnapshot }));
+  const p = await service.analyze({ goal: "une tache avec retry interne" });
+  service.start({ proposalId: p.proposalId });
+  await settle(8);
+
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.deepEqual(state.tasks[0].usage, { input: 220, output: 25, cacheRead: 0, cacheWrite: 0 });
+});
+
+test("usage : sans scanUsage/getUsageSnapshot injectes => task.usage et getState().usage restent a zero, jamais invente", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "claude" }],
+    tasks: [{ id: "t1", title: "Sans tracking", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  // baseDeps() ne fournit NI scanUsage NI getUsageSnapshot : doit degrader
+  // proprement (defauts de createTeamService), pas planter.
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "sans tracking" });
+  service.start({ proposalId: p.proposalId });
+  await settle(8);
+
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.tasks[0].usage, null);
+  assert.deepEqual(state.usage, {
+    claude: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    codex: { input: 0, output: 0, cached: 0, reasoning: 0 },
+  });
+});

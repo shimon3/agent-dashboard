@@ -851,6 +851,40 @@ body {
 .team-agent-status.status-working { color: var(--success); border-color: var(--success); }
 .team-agent-status.status-error { color: var(--danger); border-color: var(--danger); }
 
+.team-agent-tokens {
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+
+/* --- Onglet Equipe : cout/tokens du run --- */
+
+.team-usage-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  cursor: help;
+}
+
+.team-usage-label {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.team-usage-item {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-raised);
+}
+.team-usage-claude { color: var(--claude); border-color: var(--claude); }
+.team-usage-codex { color: var(--codex); border-color: var(--codex); }
+
 /* --- Onglet Equipe : tableau des taches --- */
 
 .task-board-columns {

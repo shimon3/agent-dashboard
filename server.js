@@ -813,6 +813,20 @@ const teamService = createTeamService({
   stopRequested,
   broadcast,
   logDebug,
+  // Cout/tokens par tache (voir teamService.executeTask) : un scan force
+  // juste avant/apres l'appel runOnce, encadre par le MEME verrou busy.* que
+  // ci-dessus, empeche toute AUTRE activite de CETTE APP (chat, orchestration
+  // classique, une autre tache Equipe) de se glisser entre les deux lectures.
+  // Ca ne protege PAS contre un Claude/Codex lance en dehors de cette app
+  // (autre terminal, autre instance) : usageTracker.state.* agrege TOUS les
+  // projets lus sous ~/.claude/projects et ~/.codex/sessions, sans aucune
+  // notion de "ce projet" ni de busy externe. D'ou "tokens attribues au run"
+  // cote UI (voir app.js), jamais presente comme une mesure exacte.
+  scanUsage: () => {
+    usageTracker.scanClaude();
+    usageTracker.scanCodex();
+  },
+  getUsageSnapshot: (provider) => ({ ...usageTracker.state[provider] }),
 });
 // Recharge l'etat persiste et reconcilie toute tache restee "working" d'un
 // serveur precedent (aucun processus CLI n'est plus reellement en vie).

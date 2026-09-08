@@ -70,6 +70,10 @@ function createTask({ title, description, assignedAgentId, provider, dependencie
     dependencies: Array.isArray(dependencies) ? [...dependencies] : [],
     files: normalizedFiles,
     result: null,
+    // Rempli par teamService.executeTask (delta de usage-tracker.state
+    // encadrant l'appel runOnce de cette tache) : null tant qu'aucun appel
+    // n'a ete fait, jamais invente si le tracking d'usage n'est pas injecte.
+    usage: null,
     reviewCount: 0,
     maxReviewRounds: typeof maxReviewRounds === "number" ? maxReviewRounds : 2,
     runId: runId || null,
