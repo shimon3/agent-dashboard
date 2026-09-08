@@ -2397,3 +2397,306 @@ test("retryTask puis STOP ALL : la tache reprise et en cours est bien forcee fai
   assert.equal(state.tasks[0].result.interrupted, true);
   assert.equal(state.run.status, "stopped");
 });
+
+// --- Reprise manuelle d'un run (resumeRun) ----------------------------------
+
+test("resumeRun : reprend un run needs_human_review — la tache blocked repart, cumule son usage, et l'evenement de reprise est journalise", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" });
+  const { scanUsage, getUsageSnapshot } = makeFakeUsageTracker([
+    { claude: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 } }, // 1ere tentative : blocked
+    { claude: { input: 80, output: 12, cacheRead: 0, cacheWrite: 0 } }, // reprise : reussit
+  ]);
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"Manque une info.","checks":[]}}' }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"Tout est clair maintenant.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, scanUsage, getUsageSnapshot }));
+  const { proposalId } = await service.analyze({ goal: "verifie quelque chose" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.equal(state.run.status, "needs_human_review");
+  assert.deepEqual(state.tasks[0].usage, { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 });
+  const tasksBefore = state.tasks.length;
+  const agentsBefore = state.agents.length;
+
+  const result = service.resumeRun({ requestId: "resume-1" });
+  assert.equal(result.resumed, true);
+  assert.equal(result.runId, state.run.id);
+
+  state = service.getState();
+  // L'evenement brut ET la decision lisible sont journalises (voir teamService.resumeRun).
+  assert.ok(state.decisions.some((d) => d.type === "run_resumed"));
+  assert.ok(state.decisions.some((d) => d.type === "decision" && d.payload.category === "run_resumed"));
+
+  await settle();
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.run.status, "done");
+  assert.equal(state.tasks.length, tasksBefore);
+  assert.equal(state.agents.length, agentsBefore);
+  // Cumule avec l'usage de la 1ere tentative, ne l'efface jamais (meme logique que retryTask).
+  assert.deepEqual(state.tasks[0].usage, { input: 130, output: 17, cacheRead: 0, cacheWrite: 0 });
+});
+
+test("resumeRun : refuse s'il n'existe aucun run pour ce projet", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  const result = service.resumeRun({});
+  assert.equal(result.resumed, false);
+  assert.match(result.reason, /aucun run en attente/i);
+});
+
+test("resumeRun : refuse si le run est actif (executing) — jamais confondu avec needs_human_review", async () => {
+  const gate = deferred();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => {
+      await gate.promise; // reste "working" indefiniment
+      return { code: 0, output: "jamais atteint" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const { proposalId } = await service.analyze({ goal: "cree out.txt" });
+  service.start({ proposalId });
+  await settle();
+  assert.equal(service.getState().run.status, "executing");
+
+  const result = service.resumeRun({});
+  assert.equal(result.resumed, false);
+  assert.equal(service.getState().run.status, "executing"); // inchange
+});
+
+test("resumeRun : un second appel apres une reprise deja aboutie ne trouve plus rien a reprendre", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"x.","checks":[]}}' }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "verifie" });
+  service.start({ proposalId });
+  await settle();
+  assert.equal(service.getState().run.status, "needs_human_review");
+
+  const first = service.resumeRun({});
+  assert.equal(first.resumed, true);
+  await settle();
+  assert.equal(service.getState().run.status, "done");
+
+  const second = service.resumeRun({});
+  assert.equal(second.resumed, false);
+});
+
+test("resumeRun : conserve les taches et l'historique des decisions anterieures, et ne touche jamais remediationCycles", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, retryVerdictOutput: FAILED_VERDICT_WITH_ISSUES });
+  const service = createTeamService(baseDeps({ projectDir, runOnce, maxRemediationCycles: 1 }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(16);
+
+  let state = service.getState();
+  assert.equal(state.run.status, "needs_human_review");
+  assert.equal(state.run.remediationCycles, 1);
+  const tasksBefore = state.tasks.map((t) => t.id).sort();
+  const decisionsBefore = state.decisions.length;
+  assert.ok(decisionsBefore > 0);
+  // Plafond de remediation atteint : tout est deja terminal, rien n'est "blocked" ici.
+  assert.ok(state.tasks.every((t) => ["completed", "failed"].includes(t.status)));
+
+  const result = service.resumeRun({ requestId: "resume-exhausted" });
+  assert.equal(result.resumed, true); // le run EST bien en needs_human_review : la reprise est tentee
+
+  state = service.getState();
+  // Rien n'etait "blocked" : la liste des taches ne change pas (aucune recreee/supprimee).
+  assert.deepEqual(state.tasks.map((t) => t.id).sort(), tasksBefore);
+  // remediationCycles n'est JAMAIS touche par resumeRun (seule attemptRemediation l'incremente).
+  assert.equal(state.run.remediationCycles, 1);
+  // L'historique des decisions anterieures (plafond atteint) reste present, jamais efface.
+  assert.ok(state.decisions.length > decisionsBefore);
+  const capReachedStillThere = state.decisions.some(
+    (d) => d.type === "run_needs_human_review" && /plafond/i.test(d.payload.reason || "")
+  );
+  assert.ok(capReachedStillThere);
+  // Rien ne pouvait reellement redemarrer (aucune tache blocked) : le filet
+  // de securite existant conclut correctement le run au lieu de le laisser
+  // en boucle ou de pretendre a tort qu'il est repare.
+  assert.equal(state.run.status, "failed");
+});
+
+test("resumeRun : ne touche jamais une tache deja failed (seules les taches blocked repartent)", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Echoue pour de vrai", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" },
+      { id: "t2", title: "Verification bloquee", assignedAgentId: "a2", dependencies: [], files: [], taskType: "verify" },
+    ],
+  });
+  // t1 (codex) et t2 (claude) tournent sur des providers DIFFERENTS, donc en
+  // parallele : une file sequentielle unique ne garantirait pas que les
+  // appels de t1 se terminent avant ceux de t2. On repond donc selon le
+  // CONTENU du prompt (comme buildRemediationRunOnce), robuste a l'ordre
+  // reel de dispatch — jamais d'hypothese sur l'entrelacement.
+  let t2Calls = 0;
+  const runOnce = async (provider, prompt) => {
+    if (prompt.includes("Analyse la complexite")) return { code: 0, output: proposal };
+    if (prompt.includes("Ta tache (type: create) : Echoue pour de vrai")) {
+      return { code: 0, output: "rien" }; // jamais de vrai fichier ecrit : echoue apres MAX_TASK_ATTEMPTS
+    }
+    if (prompt.includes("Ta tache (type: verify) : Verification bloquee")) {
+      t2Calls++;
+      return t2Calls === 1
+        ? { code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"x.","checks":[]}}' } // 1er appel : blocked
+        : { code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }; // reprise : reussit
+    }
+    throw new Error(`prompt inattendu : ${prompt.slice(0, 200)}`);
+  };
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "une echoue, une bloquee" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  const t1 = state.tasks.find((t) => t.title === "Echoue pour de vrai");
+  const t2 = state.tasks.find((t) => t.title === "Verification bloquee");
+  assert.equal(t1.status, "failed");
+  assert.equal(t2.status, "blocked");
+  assert.equal(state.run.status, "needs_human_review");
+  const t1ResultBefore = t1.result;
+
+  service.resumeRun({});
+  state = service.getState();
+  const t1After = state.tasks.find((t) => t.id === t1.id);
+  const t2After = state.tasks.find((t) => t.id === t2.id);
+  assert.equal(t1After.status, "failed"); // jamais touchee
+  assert.deepEqual(t1After.result, t1ResultBefore); // meme contenu, jamais reinitialise
+  assert.notEqual(t2After.status, "blocked"); // celle-la est bien repartie
+
+  await settle();
+  state = service.getState();
+  assert.equal(state.tasks.find((t) => t.id === t1.id).status, "failed"); // toujours intacte
+  assert.equal(state.tasks.find((t) => t.id === t2.id).status, "completed"); // celle-la a bien ete reparee
+  // t1 reste failed => le run conclut "failed" globalement, jamais "done" a tort.
+  assert.equal(state.run.status, "failed");
+});
+
+test("resumeRun : respecte les dependances — debloquer une tache ne fait jamais demarrer prematurement celle qui en depend", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "qa", provider: "claude" },
+      { id: "a2", role: "backend", provider: "codex" },
+    ],
+    tasks: [
+      { id: "t1", title: "A (verification)", assignedAgentId: "a1", dependencies: [], files: [], taskType: "verify" },
+      { id: "t2", title: "B (depend de A)", assignedAgentId: "a2", dependencies: ["t1"], files: ["b.js"], taskType: "create" },
+    ],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"x.","checks":[]}}' }), // A : blocked
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }), // A, via resume : reussit
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "b.js"), "reel", "utf8");
+      return { code: 0, output: "fait" };
+    }, // B, dispatchee normalement une fois A completed
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "A puis B" });
+  service.start({ proposalId });
+  await settle();
+
+  let state = service.getState();
+  const a = state.tasks.find((t) => t.title === "A (verification)");
+  const b = state.tasks.find((t) => t.title.startsWith("B "));
+  assert.equal(a.status, "blocked");
+  assert.equal(b.status, "pending"); // attend A, jamais dispatchee
+  assert.equal(state.run.status, "needs_human_review");
+
+  service.resumeRun({});
+  state = service.getState();
+  const bJustAfter = state.tasks.find((t) => t.id === b.id);
+  // A vient tout juste de repartir (pending/ready), pas encore "completed" :
+  // B doit rester "pending", jamais "ready" par anticipation.
+  assert.equal(bJustAfter.status, "pending");
+  assert.notEqual(bJustAfter.status, "ready");
+
+  await settle(); // A termine (completed) => B devient a son tour eligible et s'execute
+  state = service.getState();
+  assert.equal(state.tasks.find((t) => t.id === a.id).status, "completed");
+  assert.equal(state.tasks.find((t) => t.id === b.id).status, "completed");
+  assert.equal(state.run.status, "done");
+});
+
+test("resumeRun + STOP ALL : STOP ALL est un no-op sur un run deja needs_human_review, la reprise reste ensuite possible", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"x.","checks":[]}}' }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "verifie" });
+  service.start({ proposalId });
+  await settle();
+  assert.equal(service.getState().run.status, "needs_human_review");
+
+  const stopResult = service.stopAll({ requestId: "stop-while-nhr" });
+  // "needs_human_review" n'est pas dans ACTIVE_RUN_STATUSES (["planning","executing"]) :
+  // STOP ALL ne considere pas ce run comme actif, donc ne le touche pas.
+  assert.equal(stopResult.runsInterrupted, 0);
+  assert.equal(stopResult.tasksInterrupted, 0);
+  assert.equal(service.getState().run.status, "needs_human_review"); // inchange
+  assert.equal(service.getState().tasks[0].status, "blocked"); // inchangee
+
+  const result = service.resumeRun({});
+  assert.equal(result.resumed, true);
+  await settle();
+  assert.equal(service.getState().tasks[0].status, "completed");
+  assert.equal(service.getState().run.status, "done");
+});
+
+test("resumeRun puis STOP ALL : la tache reprise et en cours est bien forcee failed+interrupted, jamais laissee working", async () => {
+  const projectDir = tempProjectDir();
+  const gate = deferred();
+  const proposal = buildSingleTaskProposal({ role: "qa", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"blocked","summary":"x.","checks":[]}}' }),
+    async () => {
+      await gate.promise; // la reprise reste "working" indefiniment
+      return { code: 0, output: "jamais atteint" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const { proposalId } = await service.analyze({ goal: "verifie" });
+  service.start({ proposalId });
+  await settle();
+  assert.equal(service.getState().tasks[0].status, "blocked");
+
+  service.resumeRun({});
+  await settle();
+  assert.equal(service.getState().tasks[0].status, "working"); // la reprise a bien relance une execution reelle
+
+  const result = service.stopAll({ requestId: "stop-after-resume" });
+  assert.equal(result.tasksInterrupted, 1);
+  await settle();
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  assert.equal(state.tasks[0].result.interrupted, true);
+  assert.equal(state.run.status, "stopped");
+});
