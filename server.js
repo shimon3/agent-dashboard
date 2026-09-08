@@ -1178,6 +1178,27 @@ app.get("/api/team/state", (_req, res) => {
   }
 });
 
+// P1.3 — historique read-only : runs deja termines/interrompus du projet
+// courant uniquement, du plus recent au plus ancien. Ne mute rien, jamais
+// de rerun/reprise depuis ces routes.
+app.get("/api/team/history", (_req, res) => {
+  try {
+    res.json({ ok: true, history: teamService.getHistory() });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Un run d'un autre projet (ou inconnu) renvoie RUN_NOT_FOUND (404, deja
+// defini dans TEAM_ERROR_STATUS) — jamais de fuite cross-projet.
+app.get("/api/team/history/:runId", (req, res) => {
+  try {
+    res.json({ ok: true, ...teamService.getRunDetail(req.params.runId) });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
 // Arrete uniquement le run Equipe courant (pas le chat, pas l'orchestration
 // classique) — idempotent : sans run actif, renvoie alreadyStopped=true.
 app.post("/api/team/stop", (req, res) => {

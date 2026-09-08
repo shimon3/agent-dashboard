@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 
-const { createTeamService } = require("../orchestrator/teamService");
+const { createTeamService, projectIdFor } = require("../orchestrator/teamService");
 const decisions = require("../orchestrator/decisions");
 const fileLocks = require("../orchestrator/fileLocks");
 
@@ -2777,4 +2777,242 @@ test("buildTaskPrompt : la consigne process s'applique a TOUTE tache avec Bash, 
   const taskPrompt = runOnce.calls[1].prompt;
   assert.match(taskPrompt, /taskkill/i);
   assert.match(taskPrompt, /pid exact|pid precis/i);
+});
+
+// --- P1.3 : historique read-only des runs (getHistory/getRunDetail) --------
+// Toutes ces fonctions sont des lectures pures sur state.* deja existant :
+// aucun test ici ne doit avoir besoin de scheduleReadyTasks/maybeFinishRun
+// au-dela de ce que le run normal declenche deja.
+
+test("getHistory : conserve plusieurs runs termines et les trie du plus recent au plus ancien", async () => {
+  const projectDir = tempProjectDir();
+  const stateFile = tempStateFile();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["a.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "a.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["b.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "b.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["c.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "c.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, stateFile, runOnce }));
+
+  const p1 = await service.analyze({ goal: "run A" });
+  const r1 = service.start({ proposalId: p1.proposalId });
+  await settle();
+  await new Promise((r) => setTimeout(r, 15)); // garantit des completedAt strictement croissants
+
+  const p2 = await service.analyze({ goal: "run B" });
+  const r2 = service.start({ proposalId: p2.proposalId });
+  await settle();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const p3 = await service.analyze({ goal: "run C" });
+  const r3 = service.start({ proposalId: p3.proposalId });
+  await settle();
+
+  const history = service.getHistory();
+  assert.equal(history.length, 3);
+  // Plus recent au plus ancien : C, B, A.
+  assert.deepEqual(history.map((h) => h.runId), [r3.runId, r2.runId, r1.runId]);
+  assert.deepEqual(history.map((h) => h.goal), ["run C", "run B", "run A"]);
+  for (const h of history) assert.equal(h.status, "done");
+});
+
+test("getHistory : un run non terminal (planning/executing) n'apparait jamais dans l'historique", async () => {
+  const projectDir = tempProjectDir();
+  const gate = deferred();
+  const proposal = buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => {
+      await gate.promise; // reste "working"/"executing" indefiniment
+      return { code: 0, output: "jamais atteint" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "run jamais termine" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(service.getState().run.status, "executing");
+  assert.deepEqual(service.getHistory(), []);
+});
+
+test("getHistory/getRunDetail : isolation stricte par projet — un run d'un autre projet est invisible et RUN_NOT_FOUND", async () => {
+  const projectDirA = tempProjectDir();
+  const projectDirB = tempProjectDir();
+  let currentDir = projectDirA;
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["a.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDirA, "a.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+  ]);
+  const service = createTeamService(baseDeps({ getProjectDir: () => currentDir, runOnce }));
+
+  const p = await service.analyze({ goal: "run dans A" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+  assert.equal(service.getHistory().length, 1);
+
+  // Bascule vers le projet B (comme /api/config changerait le dossier courant) :
+  currentDir = projectDirB;
+  assert.deepEqual(service.getHistory(), []); // le run de A n'apparait pas pour B
+  throwsWithCode(() => service.getRunDetail(runId), "RUN_NOT_FOUND"); // jamais de fuite cross-projet
+
+  currentDir = projectDirA;
+  assert.equal(service.getHistory().length, 1); // toujours la pour A
+  const detail = service.getRunDetail(runId);
+  assert.equal(detail.run.id, runId);
+});
+
+test("getHistory/getRunDetail : survivent a un redemarrage (runs/tasks/agents ET decisions/events)", async () => {
+  const projectDir = tempProjectDir();
+  const stateFile = tempStateFile();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+  ]);
+  const serviceBefore = createTeamService(baseDeps({ projectDir, stateFile, runOnce }));
+  const p = await serviceBefore.analyze({ goal: "run avant redemarrage" });
+  const { runId } = serviceBefore.start({ proposalId: p.proposalId });
+  await settle();
+  assert.equal(serviceBefore.getState().run.status, "done");
+
+  // "Redemarrage" : nouvelle instance de service, MEME stateFile, init() reel.
+  const serviceAfter = createTeamService(baseDeps({ projectDir, stateFile, runOnce: makeQueuedRunOnce([]) }));
+  serviceAfter.init();
+
+  const history = serviceAfter.getHistory();
+  assert.equal(history.length, 1);
+  assert.equal(history[0].runId, runId);
+  assert.equal(history[0].status, "done");
+
+  const detail = serviceAfter.getRunDetail(runId);
+  assert.equal(detail.run.id, runId);
+  assert.equal(detail.tasks.length, 1);
+  assert.equal(detail.agents.length, 1);
+  // Le coeur du correctif P1.3 : les decisions journalisees AVANT le
+  // redemarrage (team_start, task_completed, ...) doivent etre relisibles
+  // APRES, alors qu'avant ce correctif state.decisions restait fige a [].
+  assert.ok(detail.decisions.length > 0, "les decisions doivent survivre au redemarrage");
+  assert.ok(detail.decisions.some((d) => d.type === "decision" && d.payload.category === "team_start"));
+});
+
+test("getRunDetail : retourne la forme complete attendue (agents, taches avec dependances, resultats QA, usage, remediationCycles)", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" },
+      { id: "a2", role: "qa", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "A", assignedAgentId: "a1", dependencies: [], files: ["a.txt"], taskType: "create" },
+      { id: "t2", title: "B verify", assignedAgentId: "a2", dependencies: ["t1"], files: [], taskType: "verify" },
+    ],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => { fs.writeFileSync(path.join(projectDir, "a.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "detail complet" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  const detail = service.getRunDetail(runId);
+  assert.equal(detail.run.status, "done");
+  assert.equal(detail.agents.length, 2);
+  assert.ok(detail.agents.every((a) => a.role && a.provider));
+  const b = detail.tasks.find((t) => t.title === "B verify");
+  assert.deepEqual(b.dependencies, [detail.tasks.find((t) => t.title === "A").id]);
+  assert.equal(b.result.passed, true);
+  assert.deepEqual(Object.keys(detail.usage).sort(), ["claude", "codex"]);
+  assert.equal(detail.remediationCycles, 0);
+});
+
+test("getRunDetail : refuse un runId inconnu (RUN_NOT_FOUND)", async () => {
+  const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
+  throwsWithCode(() => service.getRunDetail("id-qui-n-existe-pas"), "RUN_NOT_FOUND");
+});
+
+test("getHistory/getRunDetail : sans tracking usage injecte, les tokens restent a zero, jamais invente", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce })); // pas de scanUsage/getUsageSnapshot
+  const p = await service.analyze({ goal: "sans tracking" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  const zeroUsage = { claude: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, codex: { input: 0, output: 0, cached: 0, reasoning: 0 } };
+  assert.deepEqual(service.getHistory()[0].usage, zeroUsage);
+  assert.deepEqual(service.getRunDetail(runId).usage, zeroUsage);
+});
+
+test("getHistory : duration null quand startedAt/completedAt sont absents (vieux run), jamais une valeur calculee a tort", async () => {
+  const projectDir = tempProjectDir();
+  const stateFile = tempStateFile();
+  const projectId = projectIdFor(projectDir);
+  const persistence = require("../orchestrator/persistence");
+  const oldState = persistence.defaultState();
+  oldState.runs.push({
+    id: "run-legacy",
+    projectId,
+    goal: "vieux run sans timestamps",
+    status: "done",
+    createdAt: "2020-01-01T00:00:00.000Z",
+    startedAt: null,
+    completedAt: null,
+    // remediationCycles absent volontairement : format d'avant P1.2.
+  });
+  persistence.saveState(oldState, stateFile);
+
+  const service = createTeamService(baseDeps({ projectDir, stateFile, runOnce: makeQueuedRunOnce([]) }));
+  service.init();
+
+  const history = service.getHistory();
+  assert.equal(history.length, 1);
+  assert.equal(history[0].duration, null);
+  assert.equal(history[0].remediationCycles, null); // absent => null, jamais 0 invente
+
+  const detail = service.getRunDetail("run-legacy");
+  assert.equal(detail.remediationCycles, null);
+});
+
+test("getHistory : remediationCycles reel est conserve tel quel (run reellement passe par une remediation)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = buildRemediationRunOnce({ projectDir, retryVerdictOutput: PASSED_VERDICT });
+  const service = createTeamService(baseDeps({ projectDir, runOnce, maxRemediationCycles: 2 }));
+  const proposal = await service.analyze({ goal: "backend + frontend + qa" });
+  const { runId } = service.start({ proposalId: proposal.proposalId });
+  await settle(20);
+
+  assert.equal(service.getState().run.status, "done");
+  const history = service.getHistory();
+  assert.equal(history[0].runId, runId);
+  assert.equal(history[0].remediationCycles, 1);
+  assert.equal(service.getRunDetail(runId).remediationCycles, 1);
+});
+
+test("getHistory/getRunDetail : aucune mutation du run — relire l'historique plusieurs fois laisse tout inchange", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: buildSingleTaskProposal({ role: "backend", provider: "claude", files: ["out.txt"], taskType: "create" }) }),
+    async () => { fs.writeFileSync(path.join(projectDir, "out.txt"), "x", "utf8"); return { code: 0, output: "ok" }; },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "immuable" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  const before = JSON.stringify(service.getRunDetail(runId));
+  service.getHistory();
+  service.getRunDetail(runId);
+  service.getHistory();
+  const after = JSON.stringify(service.getRunDetail(runId));
+  assert.equal(before, after); // strictement identique : ni statut, ni resultat, ni decisions n'ont bouge
 });

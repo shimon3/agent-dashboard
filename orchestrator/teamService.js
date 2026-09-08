@@ -22,6 +22,11 @@ const { createDispatcher } = require("./dispatcher");
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
 const ACTIVE_RUN_STATUSES = ["planning", "executing"];
+// P1.3 — un run n'apparait dans l'historique (getHistory/getRunDetail) que
+// s'il a reellement conclu : jamais un run "planning"/"executing" (encore
+// modifiable par le reste de l'app), pour qu'un vieux run affiche dans
+// l'historique ne puisse jamais etre confondu avec le run actif courant.
+const TERMINAL_RUN_STATUSES = ["done", "failed", "stopped", "needs_human_review"];
 const UNFINISHED_TASK_STATUSES = ["pending", "ready", "working", "review", "blocked"];
 // Une tentative, un rappel explicite si rien de reel ne s'est produit, puis
 // on arrete d'insister — jamais de boucle infinie sur un agent qui pretend
@@ -149,6 +154,15 @@ function createTeamService(deps) {
 
   function persistNow() {
     try {
+      // P1.3 — decisions.js garde son propre journal en memoire (jamais la
+      // meme reference que state.decisions, seulement copie une fois par
+      // decisions.loadEvents() a init()) : sans cette synchronisation, TOUT
+      // evenement/decision journalise depuis le demarrage etait perdu au
+      // redemarrage suivant (state.decisions restait fige a son contenu
+      // d'avant ce demarrage). Le plafond global MAX_EVENTS de decisions.js
+      // s'applique deja en amont, inchange (voir decisions.js) — jamais
+      // duplique ici.
+      state.decisions = decisions.getEvents();
       persistence.saveState(state, stateFile);
     } catch (err) {
       logDebug("error", `Persistance Equipe : echec d'ecriture (${err.message}).`);
@@ -1095,6 +1109,92 @@ function createTeamService(deps) {
     };
   }
 
+  // --- P1.3 : historique read-only des runs termines/interrompus -----------
+  // Jamais de mutation ici : ces deux fonctions ne font que lire state.* et
+  // agreger via les memes helpers purs que getState() (runUsage,
+  // tasksForRun, agentsForRun) — aucun appel a scheduleReadyTasks,
+  // maybeFinishRun ou une quelconque transition. Un run deja termine relu
+  // via l'historique reste strictement inchange.
+  function currentProjectId() {
+    const dir = getProjectDir();
+    try {
+      return dir ? projectIdFor(dir) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Une valeur absente (vieux run cree avant l'ajout d'un champ, ex.
+  // remediationCycles avant P1.2) reste null : jamais une valeur inventee
+  // (0, "", etc.) a sa place.
+  function runDuration(run) {
+    if (!run.startedAt || !run.completedAt) return null;
+    const start = Date.parse(run.startedAt);
+    const end = Date.parse(run.completedAt);
+    if (Number.isNaN(start) || Number.isNaN(end)) return null;
+    return end - start; // millisecondes ; le formatage est un choix d'UI, pas de cette couche
+  }
+
+  function normalizedRemediationCycles(run) {
+    return typeof run.remediationCycles === "number" ? run.remediationCycles : null;
+  }
+
+  function runSummary(run) {
+    const agents = agentsForRun(run.id);
+    const tasks = tasksForRun(run.id);
+    const taskCounts = { completed: 0, failed: 0, blocked: 0 };
+    for (const t of tasks) {
+      if (t.status === "completed") taskCounts.completed++;
+      else if (t.status === "failed") taskCounts.failed++;
+      else if (t.status === "blocked") taskCounts.blocked++;
+    }
+    return {
+      runId: run.id,
+      goal: run.goal,
+      status: run.status,
+      startedAt: run.startedAt,
+      completedAt: run.completedAt,
+      duration: runDuration(run),
+      agentCount: agents.length,
+      providers: [...new Set(agents.map((a) => a.provider))],
+      taskCounts,
+      usage: runUsage(tasks),
+      remediationCycles: normalizedRemediationCycles(run),
+    };
+  }
+
+  // Tri du plus recent au plus ancien : completedAt est toujours pose des
+  // qu'un run atteint un des TERMINAL_RUN_STATUSES (escalateToHumanReview,
+  // interruptRun, conclusion done/failed le posent tous) — jamais besoin de
+  // repli sur createdAt pour un run deja filtre comme terminal ci-dessous.
+  function getHistory() {
+    const projectId = currentProjectId();
+    if (!projectId) return [];
+    return state.runs
+      .filter((r) => r.projectId === projectId && TERMINAL_RUN_STATUSES.includes(r.status))
+      .sort((a, b) => (a.completedAt < b.completedAt ? 1 : -1))
+      .map(runSummary);
+  }
+
+  // Un run d'un AUTRE projet est traite EXACTEMENT comme un run inconnu
+  // (meme code RUN_NOT_FOUND) : jamais de fuite cross-projet, meme pour
+  // confirmer qu'un runId existe ailleurs.
+  function getRunDetail(runId) {
+    const run = findRun(runId);
+    if (!run || run.projectId !== currentProjectId()) {
+      throw apiError("RUN_NOT_FOUND", "Ce run n'existe pas (ou plus) pour ce projet.");
+    }
+    const tasks = tasksForRun(runId);
+    return {
+      run,
+      agents: agentsForRun(runId),
+      tasks,
+      decisions: decisions.getEvents(runId),
+      usage: runUsage(tasks),
+      remediationCycles: normalizedRemediationCycles(run),
+    };
+  }
+
   // --- Arret du run Equipe courant (pas le chat, pas l'orchestration classique)
   function stopRun({ requestId }) {
     const dir = getProjectDir();
@@ -1364,6 +1464,8 @@ function createTeamService(deps) {
     editProposal,
     start,
     getState,
+    getHistory,
+    getRunDetail,
     getConfig,
     stopRun,
     resumeRun,

@@ -985,3 +985,61 @@ body {
 .team-decision-time { color: var(--muted); flex-shrink: 0; }
 .team-decision-text { color: var(--text); word-break: break-word; }
 .debug-item.debug-error .debug-msg { color: var(--danger); }
+
+/* --- Onglet Equipe : historique des runs (P1.3, read-only) --- */
+
+.team-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.team-history-row {
+  display: grid;
+  grid-template-columns: 1.2fr 2fr 1fr 0.8fr 1fr 1fr 0.8fr;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  background: var(--panel-raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.team-history-row:hover { border-color: var(--claude); }
+
+.team-history-cell { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-history-date { color: var(--muted); font-family: var(--font-mono); font-size: 0.72rem; }
+.team-history-goal { color: var(--text); }
+
+.team-history-status {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  text-transform: lowercase;
+}
+.team-history-status.status-done { color: var(--success); }
+.team-history-status.status-failed { color: var(--danger); }
+.team-history-status.status-needs_human_review { color: #E8A83C; }
+.team-history-status.status-stopped { color: var(--muted); }
+
+.team-history-detail {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--panel-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.team-history-detail h4 { margin: 0 0 6px; font-size: 0.9rem; color: var(--text); }
+.team-history-detail-meta { color: var(--muted); font-size: 0.75rem; margin: 0 0 10px; }
+.team-history-detail-agents, .team-history-detail-tasks, .team-history-detail-decisions {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  font-size: 0.78rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.team-history-detail-task-result { color: var(--muted); font-size: 0.72rem; margin-top: 2px; }

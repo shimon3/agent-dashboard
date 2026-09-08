@@ -721,6 +721,9 @@ const taskBoardSection = document.getElementById("taskBoardSection");
 const taskBoardColumns = document.getElementById("taskBoardColumns");
 const teamDecisionsSection = document.getElementById("teamDecisionsSection");
 const teamDecisionsFeed = document.getElementById("teamDecisionsFeed");
+const teamHistorySection = document.getElementById("teamHistorySection");
+const teamHistoryList = document.getElementById("teamHistoryList");
+const teamHistoryDetail = document.getElementById("teamHistoryDetail");
 const teamStopBtn = document.getElementById("teamStopBtn");
 const teamReviewBanner = document.getElementById("teamReviewBanner");
 const teamReviewBannerReason = document.getElementById("teamReviewBannerReason");
@@ -931,6 +934,142 @@ async function refreshTeamState() {
     // Un rafraichissement manque une fois n'est pas grave : le prochain
     // evenement WS ou changement d'onglet en redeclenchera un.
   }
+  refreshTeamHistory();
+}
+
+// --- P1.3 : historique read-only des runs termines/interrompus -------------
+// Jamais de rerun/reprise/suppression ici : uniquement de l'affichage.
+
+async function refreshTeamHistory() {
+  try {
+    const res = await fetch("/api/team/history");
+    const data = await res.json();
+    if (data.ok) renderTeamHistory(data.history);
+  } catch (err) {
+    // Comme refreshTeamState : pas grave, le prochain rafraichissement reessaiera.
+  }
+}
+
+function renderTeamHistory(history) {
+  teamHistorySection.hidden = !history.length;
+  teamHistoryList.innerHTML = "";
+  for (const run of history) {
+    const row = document.createElement("div");
+    row.className = "team-history-row";
+
+    const date = document.createElement("span");
+    date.className = "team-history-cell team-history-date";
+    date.textContent = run.completedAt ? new Date(run.completedAt).toLocaleString() : "—";
+
+    const goal = document.createElement("span");
+    goal.className = "team-history-cell team-history-goal";
+    goal.textContent = run.goal || "—";
+    goal.title = run.goal || "";
+
+    const status = document.createElement("span");
+    status.className = `team-history-cell team-history-status status-${run.status}`;
+    status.textContent = run.status;
+
+    const agentsCell = document.createElement("span");
+    agentsCell.className = "team-history-cell";
+    agentsCell.textContent = `${run.agentCount} agent(s)`;
+
+    const providersCell = document.createElement("span");
+    providersCell.className = "team-history-cell";
+    providersCell.textContent = run.providers.join(", ") || "—";
+
+    const tokensCell = document.createElement("span");
+    tokensCell.className = "team-history-cell";
+    const totalTokens =
+      (run.usage.claude.input || 0) +
+      (run.usage.claude.output || 0) +
+      (run.usage.claude.cacheRead || 0) +
+      (run.usage.claude.cacheWrite || 0) +
+      (run.usage.codex.input || 0) +
+      (run.usage.codex.output || 0) +
+      (run.usage.codex.cached || 0) +
+      (run.usage.codex.reasoning || 0);
+    tokensCell.textContent = totalTokens ? `${fmt(totalTokens)} tokens` : "—";
+
+    const durationCell = document.createElement("span");
+    durationCell.className = "team-history-cell";
+    durationCell.textContent = run.duration !== null ? formatDuration(run.duration) : "—";
+
+    row.append(date, goal, status, agentsCell, providersCell, tokensCell, durationCell);
+    row.addEventListener("click", () => showTeamHistoryDetail(run.runId));
+    teamHistoryList.appendChild(row);
+  }
+}
+
+function formatDuration(ms) {
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes ? `${minutes} min ${seconds}s` : `${seconds}s`;
+}
+
+async function showTeamHistoryDetail(runId) {
+  try {
+    const res = await fetch(`/api/team/history/${runId}`);
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || "Impossible de charger le detail de ce run.");
+      return;
+    }
+    renderTeamHistoryDetail(data);
+  } catch (err) {
+    showError("Erreur de connexion au serveur.");
+  }
+}
+
+function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remediationCycles }) {
+  teamHistoryDetail.innerHTML = "";
+
+  const header = document.createElement("h4");
+  header.textContent = `${run.goal || "(sans objectif)"} — ${run.status}`;
+  teamHistoryDetail.appendChild(header);
+
+  const meta = document.createElement("p");
+  meta.className = "team-history-detail-meta";
+  meta.textContent = `remediationCycles : ${remediationCycles === null ? "—" : remediationCycles} · demarre : ${run.startedAt ? new Date(run.startedAt).toLocaleString() : "—"} · termine : ${run.completedAt ? new Date(run.completedAt).toLocaleString() : "—"}`;
+  teamHistoryDetail.appendChild(meta);
+
+  const agentsList = document.createElement("ul");
+  agentsList.className = "team-history-detail-agents";
+  for (const agent of agents) {
+    const li = document.createElement("li");
+    li.textContent = `${agent.name} — ${agent.role} (${agent.provider})`;
+    agentsList.appendChild(li);
+  }
+  teamHistoryDetail.appendChild(agentsList);
+
+  const tasksList = document.createElement("ul");
+  tasksList.className = "team-history-detail-tasks";
+  for (const task of tasks) {
+    const li = document.createElement("li");
+    const depsText = task.dependencies.length ? ` (depend de ${task.dependencies.length} tache(s))` : "";
+    li.textContent = `${task.title} — ${task.status}${depsText}`;
+    if (task.result) {
+      const resultLine = document.createElement("div");
+      resultLine.className = "team-history-detail-task-result";
+      resultLine.textContent = task.result.agentNotes || "";
+      li.appendChild(resultLine);
+    }
+    tasksList.appendChild(li);
+  }
+  teamHistoryDetail.appendChild(tasksList);
+
+  const decisionsList = document.createElement("ul");
+  decisionsList.className = "team-history-detail-decisions";
+  for (const entry of decisions) {
+    const li = document.createElement("li");
+    const text = entry.type === "decision" ? entry.payload.message : TEAM_EVENT_LABELS[entry.type] || entry.type;
+    li.textContent = `${new Date(entry.time).toLocaleTimeString()} — ${text}`;
+    decisionsList.appendChild(li);
+  }
+  teamHistoryDetail.appendChild(decisionsList);
+
+  teamHistoryDetail.hidden = false;
 }
 
 function renderTeamState(state) {
