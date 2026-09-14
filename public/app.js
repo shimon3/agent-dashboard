@@ -40,6 +40,91 @@ modeTabs.team.addEventListener("click", () => {
   refreshTeamState();
 });
 
+// --- Icones locales (public/icons.js, charge avant ce script) --------------
+applyStaticIcons();
+
+// --- Navigation sidebar (etape 3) -------------------------------------------
+// N'ecrase pas l'ancien mecanisme ci-dessus (setMode/modeViews/modeTabs,
+// toujours utilise pour Team/Runs(classique)/Chat) : setView() l'appelle
+// directement pour ces trois-la, et gere en plus les pages qui n'avaient
+// pas d'equivalent "mode" avant (Activity/History/Providers/Settings) en
+// jouant sur hidden. Overview reste desactive (etape 6, pas encore migree).
+const LEGACY_MODE_BY_VIEW = { team: "team", runs: "orch", chat: "chat" };
+const sidebarViewPages = {
+  overview: document.getElementById("view-overview"),
+  activity: document.getElementById("view-activity"),
+  history: document.getElementById("view-history"),
+  providers: document.getElementById("view-providers"),
+  settings: document.getElementById("view-settings"),
+};
+
+const appShell = document.getElementById("appShell");
+const runPanel = document.getElementById("runPanel");
+let currentView = "team"; // doit matcher le nav-item "active" par defaut dans index.html
+
+function setView(view) {
+  currentView = view;
+  document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === view);
+  });
+
+  const legacyKey = LEGACY_MODE_BY_VIEW[view];
+  if (legacyKey) {
+    setMode(legacyKey);
+    Object.values(sidebarViewPages).forEach((el) => { if (el) el.hidden = true; });
+  } else {
+    modeViews.chat.hidden = true;
+    modeViews.orch.hidden = true;
+    modeViews.team.hidden = true;
+    Object.entries(sidebarViewPages).forEach(([key, el]) => { if (el) el.hidden = key !== view; });
+  }
+  updateRunPanelVisibility();
+  if (view === "overview") renderOverview();
+}
+
+document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (btn.disabled) return;
+    const view = btn.dataset.view;
+    setView(view);
+    if (view === "team") refreshTeamState();
+    if (view === "history") refreshTeamHistory();
+    closeSidebar();
+  });
+});
+
+// --- Sidebar mobile en tiroir (etape 8) -------------------------------------
+const appSidebar = document.getElementById("appSidebar");
+const mobileMenuBtn = document.getElementById("mobileMenuBtn");
+const sidebarCloseBtn = document.getElementById("sidebarCloseBtn");
+const sidebarBackdrop = document.getElementById("sidebarBackdrop");
+
+function openSidebar() {
+  appSidebar.classList.add("is-open");
+  sidebarBackdrop.hidden = false;
+  mobileMenuBtn.setAttribute("aria-expanded", "true");
+}
+function closeSidebar() {
+  appSidebar.classList.remove("is-open");
+  sidebarBackdrop.hidden = true;
+  mobileMenuBtn.setAttribute("aria-expanded", "false");
+}
+mobileMenuBtn.addEventListener("click", openSidebar);
+sidebarCloseBtn.addEventListener("click", closeSidebar);
+sidebarBackdrop.addEventListener("click", closeSidebar);
+
+// --- Run Panel (etape 5) : visible uniquement sur la page Team ET quand un
+// run existe reellement. latestTeamState est mis a jour par refreshTeamState
+// ci-dessous (seule source : jamais de donnee reconstruite ici).
+let latestTeamState = null;
+
+function updateRunPanelVisibility() {
+  const hasRun = !!(latestTeamState && latestTeamState.run);
+  const show = currentView === "team" && hasRun;
+  runPanel.hidden = !show;
+  appShell.classList.toggle("has-run-panel", show);
+}
+
 const consoles = {
   claude: document.getElementById("console-claude"),
   codex: document.getElementById("console-codex"),
@@ -275,6 +360,8 @@ function connect() {
         break;
       case "config":
         document.getElementById("dirStatus").textContent = `Dossier actif : ${msg.projectDir}`;
+        currentProjectDir = msg.projectDir || "";
+        if (currentView === "overview") renderOverview();
         break;
       case "usage":
         renderUsage({ claude: msg.claude, codex: msg.codex });
@@ -284,7 +371,10 @@ function connect() {
         break;
       case "chat-status":
         chatThinking[msg.agent] = msg.status === "thinking";
-        if (msg.agent === chatAgent) chatStatus.textContent = chatThinking[msg.agent] ? "en train d'ecrire..." : "";
+        if (msg.agent === chatAgent) {
+          chatStatus.textContent = chatThinking[msg.agent] ? "en train d'ecrire..." : "";
+          chatStatus.classList.toggle("is-thinking", chatThinking[msg.agent]);
+        }
         break;
       case "auth-log":
         authLog.hidden = false;
@@ -344,6 +434,18 @@ function setAuthStatus(agent, status, error, email) {
   } else {
     el.textContent = "non verifie";
   }
+
+  // Miroir dans le pied de sidebar (etape 3) : meme information, forme
+  // courte. Purement additif — n'affecte pas la logique ci-dessus.
+  const sidebarStatusEl = document.getElementById(`sidebarStatus-${agent}`);
+  const sidebarDotEl = document.getElementById(`sidebarDot-${agent}`);
+  if (sidebarStatusEl) {
+    sidebarStatusEl.textContent =
+      status === "connected" ? "connecte" :
+      status === "connecting" ? "connexion..." :
+      status === "error" ? "erreur" : "non verifie";
+  }
+  if (sidebarDotEl) sidebarDotEl.classList.toggle("is-online", status === "connected");
 }
 
 ["claude", "codex"].forEach((agent) => {
@@ -514,12 +616,28 @@ function renderChatThread() {
   }
   chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   chatStatus.textContent = chatThinking[chatAgent] ? "en train d'ecrire..." : "";
+  chatStatus.classList.toggle("is-thinking", chatThinking[chatAgent]);
 }
 
+// Rendu des blocs de code (```...```) en <pre> monospace : le texte de
+// chaque segment reste pose via textContent (jamais d'interpretation HTML
+// du contenu de l'agent), seule la STRUCTURE (decoupage sur les fences) est
+// ajoutee cote client pour l'affichage.
 function buildBubble(turn) {
   const div = document.createElement("div");
   div.className = `msg ${turn.role === "user" ? "msg-user" : "msg-agent"}`;
-  div.textContent = turn.text;
+  const parts = String(turn.text).split(/```/);
+  parts.forEach((part, i) => {
+    if (!part) return;
+    if (i % 2 === 1) {
+      const pre = document.createElement("pre");
+      pre.className = "msg-code";
+      pre.textContent = part.replace(/^[a-zA-Z0-9_-]*\n/, "");
+      div.appendChild(pre);
+    } else {
+      div.appendChild(document.createTextNode(part));
+    }
+  });
   return div;
 }
 
@@ -657,11 +775,15 @@ document.getElementById("sendTask").addEventListener("click", async () => {
 });
 
 // --- Config du dossier -------------------------------------------------------
+let currentProjectDir = "";
+
 async function loadConfig() {
   const res = await fetch("/api/config");
   const data = await res.json();
   document.getElementById("dirInput").value = data.projectDir;
   document.getElementById("dirStatus").textContent = `Dossier actif : ${data.projectDir}`;
+  currentProjectDir = data.projectDir || "";
+  if (currentView === "overview") renderOverview();
 }
 loadConfig();
 
@@ -677,6 +799,10 @@ document.getElementById("dirSave").addEventListener("click", async () => {
   document.getElementById("dirStatus").textContent = data.ok
     ? `Dossier actif : ${data.projectDir}`
     : `Erreur : ${data.error}`;
+  if (data.ok) {
+    currentProjectDir = data.projectDir || "";
+    if (currentView === "overview") renderOverview();
+  }
 });
 
 // --- Onglet Equipe (mode multi-agents dynamique) ----------------------------
@@ -729,6 +855,43 @@ const teamReviewBanner = document.getElementById("teamReviewBanner");
 const teamReviewBannerReason = document.getElementById("teamReviewBannerReason");
 const teamResumeBtn = document.getElementById("teamResumeBtn");
 const teamUsageSummary = document.getElementById("teamUsageSummary");
+const teamStatGrid = document.getElementById("teamStatGrid");
+const teamStatAgentsValue = document.getElementById("teamStatAgentsValue");
+const teamStatAgentsSub = document.getElementById("teamStatAgentsSub");
+const teamStatTasksValue = document.getElementById("teamStatTasksValue");
+const teamStatTasksSub = document.getElementById("teamStatTasksSub");
+const teamStatRunValue = document.getElementById("teamStatRunValue");
+const teamStatRunSub = document.getElementById("teamStatRunSub");
+const teamStatTokensValue = document.getElementById("teamStatTokensValue");
+
+// --- Run Panel (etape 5) -----------------------------------------------------
+const runPanelStatus = document.getElementById("runPanelStatus");
+const runPanelGoal = document.getElementById("runPanelGoal");
+const runPanelProgressFill = document.getElementById("runPanelProgressFill");
+const runPanelProgressLabel = document.getElementById("runPanelProgressLabel");
+const runPanelMeta = document.getElementById("runPanelMeta");
+const runPanelAcceptance = document.getElementById("runPanelAcceptance");
+const runPanelAcceptanceCount = document.getElementById("runPanelAcceptanceCount");
+const runPanelAcceptanceList = document.getElementById("runPanelAcceptanceList");
+const runPanelActivityList = document.getElementById("runPanelActivityList");
+const activityTeamTimeline = document.getElementById("activityTeamTimeline");
+
+// --- Overview (etape 6) -------------------------------------------------------
+const overviewProjectDirEl = document.getElementById("overviewProjectDir");
+const overviewStatAgents = document.getElementById("overviewStatAgents");
+const overviewStatTasks = document.getElementById("overviewStatTasks");
+const overviewStatRun = document.getElementById("overviewStatRun");
+const overviewStatTokens = document.getElementById("overviewStatTokens");
+const overviewCurrentRun = document.getElementById("overviewCurrentRun");
+const overviewRunStatus = document.getElementById("overviewRunStatus");
+const overviewRunGoal = document.getElementById("overviewRunGoal");
+const overviewRunProgress = document.getElementById("overviewRunProgress");
+const overviewTeamSection = document.getElementById("overviewTeamSection");
+const overviewTeamList = document.getElementById("overviewTeamList");
+const overviewAttentionSection = document.getElementById("overviewAttentionSection");
+const overviewAttentionList = document.getElementById("overviewAttentionList");
+const overviewHistorySection = document.getElementById("overviewHistorySection");
+const overviewHistoryList = document.getElementById("overviewHistoryList");
 
 const TASK_BOARD_COLUMNS = ["pending", "ready", "working", "review", "blocked", "completed", "failed"];
 const TASK_STATUS_LABELS = {
@@ -739,6 +902,15 @@ const TASK_STATUS_LABELS = {
   blocked: "Bloque",
   completed: "Termine",
   failed: "Echec",
+};
+const TASK_STATUS_ICONS = {
+  pending: "clock",
+  ready: "play-circle",
+  working: "activity",
+  review: "alert-triangle",
+  blocked: "pause-circle",
+  completed: "check-circle",
+  failed: "x-circle",
 };
 const TEAM_EVENT_LABELS = {
   agent_created: "Agent cree",
@@ -756,6 +928,94 @@ const TEAM_EVENT_LABELS = {
   plan_rejected: "Plan rejete",
   state_corrupted: "Etat corrompu recupere",
 };
+// Icone par type d'evenement pour la timeline compacte du Run Panel (etape 5)
+// et d'Overview (etape 6) — purement decoratif, ne change aucun libelle.
+const ACTIVITY_ICONS = {
+  agent_created: "users",
+  agent_request_approved: "check-circle",
+  agent_request_denied: "x-circle",
+  task_queued: "clock",
+  task_started: "activity",
+  task_completed: "check-circle",
+  task_failed: "x-circle",
+  task_retry: "refresh-cw",
+  run_interrupted: "pause-circle",
+  run_needs_human_review: "alert-triangle",
+  run_resumed: "play-circle",
+  stop_requested: "stop-circle",
+  plan_rejected: "x-circle",
+  state_corrupted: "alert-triangle",
+};
+
+// Categorie visuelle (etape 7, timeline Activity) pour un evenement reel de
+// `decisions` — construite a partir des VRAIES valeurs de type/category
+// utilisees par le backend (voir TEAM_EVENT_LABELS ci-dessus et les appels
+// decisions.logDecision(...) dans orchestrator/teamService.js) : jamais une
+// categorie inventee. Neutre ("info") par defaut pour tout type/categorie
+// non explicitement reconnu, plutot que de deviner.
+// Libelle humain pour chaque categorie reelle de decision (voir les appels
+// decisions.logDecision(..., "categorie") dans orchestrator/teamService.js —
+// meme principe que TEAM_EVENT_LABELS, pour l'autre champ reel (category,
+// pas type).
+const DECISION_CATEGORY_LABELS = {
+  team_analysis: "Analyse de l'objectif",
+  team_proposal_edit: "Proposition modifiee",
+  team_start: "Equipe lancee",
+  provider_failover: "Bascule provider",
+  run_failed: "Run en echec",
+  run_done: "Run termine",
+  run_needs_human_review: "Revue humaine requise",
+  remediation_cycle_started: "Cycle de remediation",
+  run_resumed: "Reprise manuelle",
+  task_retry: "Tache reprise",
+  agent_request_denied: "Sous-agent refuse",
+  agent_request_approved: "Sous-agent approuve",
+};
+const DECISION_CATEGORY_SEVERITY = {
+  team_analysis: "info",
+  team_proposal_edit: "info",
+  team_start: "info",
+  provider_failover: "failover",
+  run_failed: "failure",
+  run_done: "success",
+  run_needs_human_review: "human-review",
+  remediation_cycle_started: "remediation",
+  run_resumed: "success",
+  task_retry: "warning",
+  agent_request_denied: "warning",
+  agent_request_approved: "success",
+};
+const EVENT_TYPE_SEVERITY = {
+  agent_created: "info",
+  agent_request_approved: "success",
+  agent_request_denied: "warning",
+  task_queued: "info",
+  task_started: "info",
+  task_completed: "success",
+  task_failed: "failure",
+  task_retry: "warning",
+  run_interrupted: "warning",
+  run_needs_human_review: "human-review",
+  run_resumed: "success",
+  stop_requested: "warning",
+  plan_rejected: "failure",
+  state_corrupted: "failure",
+};
+function severityForEntry(entry) {
+  if (entry.type === "decision") return DECISION_CATEGORY_SEVERITY[entry.payload.category] || "info";
+  return EVENT_TYPE_SEVERITY[entry.type] || "info";
+}
+
+// Ton visuel generique (badge) pour un statut reel connu — utilise par
+// Overview (agents/runs). Neutre par defaut : jamais de couleur inventee
+// pour un statut non reconnu.
+function badgeToneForStatus(status) {
+  if (["done", "completed", "passed"].includes(status)) return "is-success";
+  if (["failed", "error"].includes(status)) return "is-danger";
+  if (["needs_human_review", "blocked", "waiting", "paused", "review"].includes(status)) return "is-warning";
+  if (["working", "executing", "planning", "ready"].includes(status)) return "is-accent";
+  return "";
+}
 
 document.getElementById("teamAnalyzeBtn").addEventListener("click", async () => {
   const goal = document.getElementById("teamGoalInput").value.trim();
@@ -929,7 +1189,10 @@ async function refreshTeamState() {
   try {
     const res = await fetch("/api/team/state");
     const data = await res.json();
-    if (data.ok) renderTeamState(data);
+    if (data.ok) {
+      latestTeamState = data;
+      renderTeamState(data);
+    }
   } catch (err) {
     // Un rafraichissement manque une fois n'est pas grave : le prochain
     // evenement WS ou changement d'onglet en redeclenchera un.
@@ -940,16 +1203,26 @@ async function refreshTeamState() {
 // --- P1.3 : historique read-only des runs termines/interrompus -------------
 // Jamais de rerun/reprise/suppression ici : uniquement de l'affichage.
 
+let latestHistory = [];
+
 async function refreshTeamHistory() {
   try {
     const res = await fetch("/api/team/history");
     const data = await res.json();
-    if (data.ok) renderTeamHistory(data.history);
+    if (data.ok) {
+      latestHistory = data.history;
+      renderTeamHistory(data.history);
+    }
   } catch (err) {
     // Comme refreshTeamState : pas grave, le prochain rafraichissement reessaiera.
   }
+  if (currentView === "overview") renderOverview();
 }
 
+// Carte par run (etape 7) : status/objectif/date en tete, une ligne de
+// meta (agents, providers, tokens, duree) en dessous — memes champs reels
+// qu'avant, juste reorganises pour rester lisibles sur petit ecran (voir
+// .team-history-row dans style.css, grid-template-areas).
 function renderTeamHistory(history) {
   teamHistorySection.hidden = !history.length;
   teamHistoryList.innerHTML = "";
@@ -957,29 +1230,19 @@ function renderTeamHistory(history) {
     const row = document.createElement("div");
     row.className = "team-history-row";
 
-    const date = document.createElement("span");
-    date.className = "team-history-cell team-history-date";
-    date.textContent = run.completedAt ? new Date(run.completedAt).toLocaleString() : "—";
-
-    const goal = document.createElement("span");
-    goal.className = "team-history-cell team-history-goal";
-    goal.textContent = run.goal || "—";
-    goal.title = run.goal || "";
-
     const status = document.createElement("span");
     status.className = `team-history-cell team-history-status status-${run.status}`;
     status.textContent = run.status;
 
-    const agentsCell = document.createElement("span");
-    agentsCell.className = "team-history-cell";
-    agentsCell.textContent = `${run.agentCount} agent(s)`;
+    const goal = document.createElement("span");
+    goal.className = "team-history-cell team-history-goal";
+    goal.textContent = run.goal || "(sans objectif)";
+    goal.title = run.goal || "";
 
-    const providersCell = document.createElement("span");
-    providersCell.className = "team-history-cell";
-    providersCell.textContent = run.providers.join(", ") || "—";
+    const date = document.createElement("span");
+    date.className = "team-history-cell team-history-date";
+    date.textContent = run.completedAt ? new Date(run.completedAt).toLocaleString() : "—";
 
-    const tokensCell = document.createElement("span");
-    tokensCell.className = "team-history-cell";
     const totalTokens =
       (run.usage.claude.input || 0) +
       (run.usage.claude.output || 0) +
@@ -989,13 +1252,17 @@ function renderTeamHistory(history) {
       (run.usage.codex.output || 0) +
       (run.usage.codex.cached || 0) +
       (run.usage.codex.reasoning || 0);
-    tokensCell.textContent = totalTokens ? `${fmt(totalTokens)} tokens` : "—";
+    const metaParts = [
+      `${run.agentCount} agent(s)`,
+      run.providers.join(", ") || "—",
+      totalTokens ? `${fmt(totalTokens)} tokens` : "0 tokens",
+      run.duration !== null ? formatDuration(run.duration) : "—",
+    ];
+    const meta = document.createElement("span");
+    meta.className = "team-history-meta";
+    meta.textContent = metaParts.join(" · ");
 
-    const durationCell = document.createElement("span");
-    durationCell.className = "team-history-cell";
-    durationCell.textContent = run.duration !== null ? formatDuration(run.duration) : "—";
-
-    row.append(date, goal, status, agentsCell, providersCell, tokensCell, durationCell);
+    row.append(status, goal, date, meta);
     row.addEventListener("click", () => showTeamHistoryDetail(run.runId));
     teamHistoryList.appendChild(row);
   }
@@ -1096,10 +1363,228 @@ function renderTeamState(state) {
       : "Aucun agent ne peut plus faire progresser ce run automatiquement.";
   }
 
+  renderTeamMetrics(state);
   renderTeamUsageSummary(state.usage);
   renderTeamAgents(agents, tasks);
   renderTaskBoard(tasks, agents);
   renderTeamDecisions(decisions);
+
+  renderRunPanelCurrentRun(run, tasks);
+  renderAcceptanceCriteria(tasks);
+  renderRunPanelActivity(decisions);
+  renderActivityTeamTimeline(decisions);
+  updateRunPanelVisibility();
+}
+
+// --- Activity : timeline complete des evenements d'equipe (etape 7) --------
+// Meme source (`decisions`) que teamDecisionsFeed/runPanelActivityList, juste
+// une presentation plus riche (icone + categorie + heure + detail) sur la
+// page Activity dediee. Aucun evenement deduit/invente : severityForEntry
+// classe uniquement des types/categories reels emis par le backend.
+function renderActivityTeamTimeline(decisions) {
+  activityTeamTimeline.innerHTML = "";
+  if (!decisions.length) {
+    const empty = document.createElement("p");
+    empty.className = "timeline-empty";
+    empty.textContent = "Aucun run Team pour l'instant.";
+    activityTeamTimeline.appendChild(empty);
+    return;
+  }
+  [...decisions].reverse().forEach((entry) => {
+    const severity = severityForEntry(entry);
+    const item = document.createElement("div");
+    item.className = `timeline-item is-${severity}`;
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "timeline-icon";
+    iconWrap.innerHTML = icon(ACTIVITY_ICONS[entry.type] || "activity", "icon-sm");
+
+    const body = document.createElement("div");
+    body.className = "timeline-body";
+    const top = document.createElement("div");
+    top.className = "timeline-top";
+    const label = document.createElement("span");
+    label.className = "timeline-label";
+    label.textContent = entry.type === "decision" ? (DECISION_CATEGORY_LABELS[entry.payload.category] || entry.payload.category || "Decision") : (TEAM_EVENT_LABELS[entry.type] || entry.type);
+    const time = document.createElement("span");
+    time.className = "timeline-time";
+    time.textContent = new Date(entry.time).toLocaleString();
+    top.append(label, time);
+    body.appendChild(top);
+
+    const detail = document.createElement("div");
+    detail.className = "timeline-detail";
+    detail.textContent = entry.type === "decision" ? entry.payload.message : "";
+    if (detail.textContent) body.appendChild(detail);
+
+    const tag = document.createElement("span");
+    tag.className = "timeline-tag";
+    tag.textContent = severity.replace("-", " ");
+    body.appendChild(tag);
+
+    item.append(iconWrap, body);
+    activityTeamTimeline.appendChild(item);
+  });
+}
+
+// --- Run Panel : Current Run (etape 5) --------------------------------------
+// Uniquement des champs reels de `run`/`tasks` — jamais de temps restant, ETA
+// ou score invente. Le bouton Stop (#teamStopBtn) est le meme element que
+// celui deja cable plus bas (juste relocalise dans le run-panel) : sa
+// logique de disabled reste celle deja posee dans renderTeamState ci-dessus.
+function renderRunPanelCurrentRun(run, tasks) {
+  if (!run) return;
+  runPanelGoal.textContent = run.goal || "(sans objectif)";
+  runPanelStatus.textContent = run.status;
+  runPanelStatus.className = `team-run-status status-${run.status}`;
+
+  const { completed, total } = computeRunProgress(tasks);
+  runPanelProgressFill.style.width = total ? `${Math.round((completed / total) * 100)}%` : "0%";
+  runPanelProgressLabel.textContent = total ? `${completed} / ${total} taches terminees` : "Aucune tache";
+
+  const metaParts = [];
+  if (run.startedAt) metaParts.push(`Demarre : ${new Date(run.startedAt).toLocaleString()}`);
+  if (run.completedAt) metaParts.push(`Termine : ${new Date(run.completedAt).toLocaleString()}`);
+  runPanelMeta.textContent = metaParts.join(" · ");
+}
+
+// --- Run Panel : Acceptance Criteria (etape 5) ------------------------------
+// Regle deterministe quand plusieurs taches verify/QA existent dans le run :
+// on prend la tache de type "verify" ayant reellement des acceptanceCriteria
+// dont l'activite (completedAt, sinon startedAt, sinon createdAt) est la plus
+// RECENTE — c'est la verification la plus a jour sur l'etat actuel du run.
+// Les taches "create"/"modify"/"command" ne sont jamais candidates ici, meme
+// si elles portent des acceptanceCriteria : ce panneau represente un verdict
+// QA, pas la liste de toutes les exigences du run.
+function pickAcceptanceTask(tasks) {
+  const candidates = tasks.filter(
+    (t) => t.taskType === "verify" && Array.isArray(t.acceptanceCriteria) && t.acceptanceCriteria.length
+  );
+  if (!candidates.length) return null;
+  const activityTime = (t) => Date.parse(t.completedAt || t.startedAt || t.createdAt || 0) || 0;
+  return candidates.slice().sort((a, b) => activityTime(b) - activityTime(a))[0];
+}
+
+// QA Guard 2 en lecture seule : un criterionId present dans
+// task.result.criterionResults mais ABSENT de task.acceptanceCriteria n'est
+// jamais affiche comme un critere valide (meme logique que
+// teamService.evaluateCriterionCoverage, reimplementee ici cote lecture
+// seule — le backend n'est pas modifie).
+function renderAcceptanceCriteria(tasks) {
+  const task = pickAcceptanceTask(tasks);
+  if (!task) {
+    runPanelAcceptance.hidden = true;
+    runPanelAcceptanceList.innerHTML = "";
+    return;
+  }
+
+  const rawResults = task.result && Array.isArray(task.result.criterionResults) ? task.result.criterionResults : [];
+  const resultsById = new Map();
+  rawResults.forEach((r) => {
+    if (r && typeof r.criterionId === "string") resultsById.set(r.criterionId, r);
+  });
+
+  runPanelAcceptanceList.innerHTML = "";
+  let passedCount = 0;
+  task.acceptanceCriteria.forEach((criterion) => {
+    const result = resultsById.get(criterion.id);
+    let statusClass = "is-pending";
+    let iconName = "clock";
+    if (result && result.status === "passed") { statusClass = "is-passed"; iconName = "check-circle"; passedCount++; }
+    else if (result && result.status === "failed") { statusClass = "is-failed"; iconName = "x-circle"; }
+    else if (result && result.status === "blocked") { statusClass = "is-blocked"; iconName = "pause-circle"; }
+
+    const li = document.createElement("li");
+    li.className = `acceptance-item ${statusClass}`;
+    li.innerHTML = icon(iconName, "icon-sm");
+    const text = document.createElement("span");
+    text.textContent = `${criterion.id} — ${criterion.description}`;
+    li.appendChild(text);
+    runPanelAcceptanceList.appendChild(li);
+  });
+
+  runPanelAcceptanceCount.textContent = `${passedCount} / ${task.acceptanceCriteria.length} passed`;
+  runPanelAcceptance.hidden = false;
+}
+
+// --- Run Panel : Activity (etape 5) -----------------------------------------
+// Timeline compacte des 6 derniers evenements reels de `decisions` — memes
+// donnees et memes libelles (TEAM_EVENT_LABELS) que teamDecisionsFeed, juste
+// une presentation plus courte. Aucun evenement deduit/invente.
+function renderRunPanelActivity(decisions) {
+  runPanelActivityList.innerHTML = "";
+  const recent = decisions.slice(-6).reverse();
+  if (!recent.length) {
+    const empty = document.createElement("p");
+    empty.className = "run-panel-empty";
+    empty.textContent = "Aucun evenement pour l'instant.";
+    runPanelActivityList.appendChild(empty);
+    return;
+  }
+  recent.forEach((entry) => {
+    const row = document.createElement("div");
+    row.className = "run-panel-activity-item";
+    row.innerHTML = icon(ACTIVITY_ICONS[entry.type] || "activity", "icon-sm");
+    const body = document.createElement("div");
+    const text = document.createElement("div");
+    text.className = "run-panel-activity-text";
+    text.textContent = entry.type === "decision" ? entry.payload.message : (TEAM_EVENT_LABELS[entry.type] || entry.type);
+    const time = document.createElement("div");
+    time.className = "run-panel-activity-time";
+    time.textContent = new Date(entry.time).toLocaleTimeString();
+    body.append(text, time);
+    row.appendChild(body);
+    runPanelActivityList.appendChild(row);
+  });
+}
+
+// Agrege {run, agents, tasks, usage} (forme exacte de /api/team/state) en
+// quelques nombres reels. Partage entre le stat-grid Team (etape 4) et
+// Overview (etape 6) : une seule formule de calcul, jamais deux qui
+// pourraient diverger.
+function computeTeamStats(state) {
+  const { run, agents, tasks, usage } = state;
+  const workingCount = agents.filter((a) => a.status === "working").length;
+  const completedCount = tasks.filter((t) => t.status === "completed").length;
+  const c = (usage && usage.claude) || {};
+  const x = (usage && usage.codex) || {};
+  const totalTokens =
+    (c.input || 0) + (c.output || 0) + (c.cacheRead || 0) + (c.cacheWrite || 0) +
+    (x.input || 0) + (x.output || 0) + (x.cached || 0) + (x.reasoning || 0);
+  return {
+    agentsCount: agents.length,
+    workingCount,
+    tasksCount: tasks.length,
+    completedCount,
+    runStatus: run ? run.status : null,
+    totalTokens,
+  };
+}
+
+function computeRunProgress(tasks) {
+  const total = tasks.length;
+  const completed = tasks.filter((t) => t.status === "completed").length;
+  return { completed, total };
+}
+
+// --- Metriques du run (etape 4) : uniquement des agregats des donnees deja
+// chargees par /api/team/state (agents/tasks/run/usage), jamais de nouvelle
+// route ni de valeur fabriquee.
+function renderTeamMetrics(state) {
+  const { run } = state;
+  const stats = computeTeamStats(state);
+  teamStatGrid.hidden = false;
+
+  teamStatAgentsValue.textContent = String(stats.agentsCount);
+  teamStatAgentsSub.textContent = stats.agentsCount ? `${stats.workingCount} en cours` : "";
+
+  teamStatTasksValue.textContent = String(stats.tasksCount);
+  teamStatTasksSub.textContent = stats.tasksCount ? `${stats.completedCount} termine(s)` : "";
+
+  teamStatRunValue.textContent = stats.runStatus || "—";
+  teamStatRunSub.textContent = run && run.startedAt ? `depuis ${new Date(run.startedAt).toLocaleTimeString()}` : "";
+
+  teamStatTokensValue.textContent = fmt(stats.totalTokens);
 }
 
 // "Attribues", pas "exacts" : mesures entre le debut et la fin de chaque
@@ -1146,6 +1631,13 @@ function renderTeamUsageSummary(usage) {
   teamUsageSummary.hidden = false;
 }
 
+// Agent != provider : le role logique (Backend Developer, QA...) est ce qui
+// identifie l'agent, Claude/Codex n'est que le moteur CLI sous-jacent — le
+// role est donc mis visuellement en avant, le provider en secondaire (voir
+// agentModel.js). agent.name vaut agent.role tant qu'aucun nom distinct
+// n'est fourni par le planificateur (voir createAgent) : on n'affiche donc
+// la ligne "name" que si elle differe reellement du role, jamais une
+// duplication fabriquee.
 function renderTeamAgents(agents, tasks) {
   teamAgentsGrid.innerHTML = "";
   agents.forEach((agent) => {
@@ -1154,29 +1646,43 @@ function renderTeamAgents(agents, tasks) {
 
     const head = document.createElement("div");
     head.className = "team-agent-head";
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    const name = document.createElement("b");
-    name.textContent = agent.name;
-    const providerTag = document.createElement("span");
+
+    const avatar = document.createElement("span");
+    avatar.className = "team-agent-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = agent.provider === "codex" ? "CX" : "CL";
+
+    const heading = document.createElement("div");
+    heading.className = "team-agent-heading";
+    const roleTitle = document.createElement("div");
+    roleTitle.className = "team-agent-role-title";
+    roleTitle.textContent = agent.role;
+    const providerTag = document.createElement("div");
     providerTag.className = "team-agent-provider";
     providerTag.textContent = agent.provider;
-    head.append(dot, name, providerTag);
+    heading.append(roleTitle, providerTag);
+    if (agent.name && agent.name !== agent.role) {
+      const nameNote = document.createElement("div");
+      nameNote.className = "team-agent-name-note";
+      nameNote.textContent = agent.name;
+      heading.appendChild(nameNote);
+    }
 
-    const role = document.createElement("div");
-    role.className = "team-agent-role";
-    role.textContent = agent.role;
+    const status = document.createElement("span");
+    status.className = `team-agent-status badge status-${agent.status}`;
+    status.textContent = agent.status;
+
+    head.append(avatar, heading, status);
 
     const taskLine = document.createElement("div");
     taskLine.className = "team-agent-task";
+    const taskLabel = document.createElement("span");
+    taskLabel.className = "team-agent-task-label";
+    taskLabel.textContent = "Tache en cours";
     const currentTask = tasks.find((t) => t.id === agent.currentTaskId);
-    taskLine.textContent = currentTask ? currentTask.title : "—";
+    taskLine.append(taskLabel, document.createTextNode(currentTask ? currentTask.title : "—"));
 
-    const status = document.createElement("span");
-    status.className = `team-agent-status status-${agent.status}`;
-    status.textContent = agent.status;
-
-    card.append(head, role, taskLine, status);
+    card.append(head, taskLine);
 
     const agentTokens = tasks
       .filter((t) => t.assignedAgentId === agent.id && t.usage)
@@ -1184,7 +1690,8 @@ function renderTeamAgents(agents, tasks) {
     if (agentTokens) {
       const tokens = document.createElement("div");
       tokens.className = "team-agent-tokens";
-      tokens.textContent = `${fmt(agentTokens)} tokens attribues`;
+      tokens.innerHTML = icon("zap", "icon-sm");
+      tokens.appendChild(document.createTextNode(`${fmt(agentTokens)} tokens attribues`));
       tokens.title = TEAM_USAGE_CAVEAT;
       card.appendChild(tokens);
     }
@@ -1202,7 +1709,9 @@ function renderTaskBoard(tasks, agents) {
 
     const heading = document.createElement("h4");
     const label = document.createElement("span");
-    label.textContent = TASK_STATUS_LABELS[status] || status;
+    label.className = "task-column-label";
+    label.innerHTML = icon(TASK_STATUS_ICONS[status] || "list", "icon-sm");
+    label.appendChild(document.createTextNode(TASK_STATUS_LABELS[status] || status));
     const count = document.createElement("span");
     count.className = "task-count";
     count.textContent = String(columnTasks.length);
@@ -1241,7 +1750,8 @@ function renderTaskBoard(tasks, agents) {
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "btn-ghost btn-small task-card-retry";
-        retryBtn.textContent = "Reprendre";
+        retryBtn.innerHTML = icon("refresh-cw", "icon-sm");
+        retryBtn.appendChild(document.createTextNode("Reprendre"));
         retryBtn.addEventListener("click", () => retryTaskRequest(task.id, retryBtn));
         card.appendChild(retryBtn);
       }
@@ -1294,6 +1804,103 @@ function renderTeamDecisions(decisions) {
     text.textContent = entry.type === "decision" ? entry.payload.message : TEAM_EVENT_LABELS[entry.type] || entry.type;
     row.append(time, text);
     teamDecisionsFeed.appendChild(row);
+  });
+}
+
+// --- Overview (etape 6) ------------------------------------------------------
+// Resume du projet/run courant a partir des donnees deja chargees
+// (currentProjectDir, latestTeamState, latestHistory) : aucune nouvelle
+// route API, aucune valeur fabriquee (pas de taux de reussite, cout,
+// ETA ou compte utilisateur). Chaque bloc reste cache si sa donnee reelle
+// est absente.
+function renderOverview() {
+  overviewProjectDirEl.textContent = currentProjectDir || "—";
+
+  if (!latestTeamState) return; // pas encore charge : le prochain refresh reappellera renderOverview()
+
+  const { run, agents, tasks, decisions } = latestTeamState;
+  const stats = computeTeamStats(latestTeamState);
+
+  overviewStatAgents.textContent = String(stats.agentsCount);
+  overviewStatTasks.textContent = String(stats.tasksCount);
+  overviewStatRun.textContent = stats.runStatus || "—";
+  overviewStatTokens.textContent = fmt(stats.totalTokens);
+
+  overviewCurrentRun.hidden = !run;
+  if (run) {
+    overviewRunStatus.textContent = run.status;
+    overviewRunStatus.className = `team-run-status status-${run.status}`;
+    overviewRunGoal.textContent = run.goal || "(sans objectif)";
+    const { completed, total } = computeRunProgress(tasks);
+    overviewRunProgress.textContent = total ? `${completed} / ${total} taches terminees` : "Aucune tache";
+  }
+
+  overviewTeamSection.hidden = !agents.length;
+  overviewTeamList.innerHTML = "";
+  agents.forEach((agent) => {
+    const row = document.createElement("div");
+    row.className = "overview-team-row";
+    const role = document.createElement("span");
+    role.className = "overview-team-role";
+    role.textContent = agent.role;
+    const provider = document.createElement("span");
+    provider.className = "overview-team-provider";
+    provider.textContent = agent.provider;
+    const status = document.createElement("span");
+    status.className = `badge ${badgeToneForStatus(agent.status)}`;
+    status.textContent = agent.status;
+    row.append(role, provider, status);
+    overviewTeamList.appendChild(row);
+  });
+
+  const attentionItems = [];
+  if (run && run.status === "needs_human_review") {
+    const lastReviewDecision = [...decisions]
+      .reverse()
+      .find((entry) => entry.type === "decision" && entry.payload.category === "run_needs_human_review");
+    attentionItems.push({
+      kind: "review",
+      icon: "alert-triangle",
+      text: lastReviewDecision
+        ? lastReviewDecision.payload.message.replace(/^Revue humaine requise\s*:\s*/, "")
+        : "Revue humaine requise.",
+    });
+  }
+  tasks.filter((t) => t.status === "failed").forEach((t) => {
+    attentionItems.push({ kind: "failed", icon: "x-circle", text: `Echec : ${t.title}` });
+  });
+  tasks.filter((t) => t.status === "blocked").forEach((t) => {
+    attentionItems.push({ kind: "blocked", icon: "pause-circle", text: `Bloque : ${t.title}` });
+  });
+
+  overviewAttentionSection.hidden = !attentionItems.length;
+  overviewAttentionList.innerHTML = "";
+  attentionItems.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = `overview-attention-item is-${item.kind}`;
+    row.innerHTML = icon(item.icon, "icon-sm");
+    row.appendChild(document.createTextNode(item.text));
+    overviewAttentionList.appendChild(row);
+  });
+
+  const recentRuns = latestHistory.slice(0, 5);
+  overviewHistorySection.hidden = !recentRuns.length;
+  overviewHistoryList.innerHTML = "";
+  recentRuns.forEach((historyRun) => {
+    const row = document.createElement("div");
+    row.className = "overview-history-row";
+    const goal = document.createElement("span");
+    goal.className = "overview-history-goal";
+    goal.textContent = historyRun.goal || "(sans objectif)";
+    goal.title = historyRun.goal || "";
+    const status = document.createElement("span");
+    status.className = `badge ${badgeToneForStatus(historyRun.status)}`;
+    status.textContent = historyRun.status;
+    const date = document.createElement("span");
+    date.className = "overview-history-date";
+    date.textContent = historyRun.completedAt ? new Date(historyRun.completedAt).toLocaleDateString() : "—";
+    row.append(goal, status, date);
+    overviewHistoryList.appendChild(row);
   });
 }
 
