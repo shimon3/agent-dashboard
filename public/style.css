@@ -957,8 +957,11 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: var(--space-3);
-  min-width: 220px;
+  min-width: 170px;
+  min-height: 320px;
   flex: 1;
+  display: flex;
+  flex-direction: column;
 }
 
 .task-column h4 {
@@ -996,6 +999,25 @@ body {
   font-size: 0.7rem;
 }
 
+/* Etat vide REEL d'une colonne (0 tache dans ce statut, voir
+   TASK_COLUMN_EMPTY dans app.js) : centre verticalement dans l'espace
+   restant de la colonne (min-height ci-dessus) plutot que de laisser un
+   grand vide sous l'entete. */
+.task-column-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 6px;
+  padding: var(--space-4) var(--space-2);
+  color: var(--text-tertiary);
+}
+.task-column-empty .icon { color: var(--border-strong); }
+.task-column-empty-title { font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); }
+.task-column-empty-sub { font-size: 0.7rem; color: var(--text-tertiary); }
+
 .task-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1007,7 +1029,34 @@ body {
 }
 
 .task-card-title { color: var(--text-primary); font-weight: 600; margin-bottom: 4px; }
-.task-card-meta { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.7rem; }
+
+/* task.taskType reel (create/modify/verify/command) — jamais de priorite
+   fictive a cote (voir TASK_TYPE_LABELS dans app.js, ce champ n'existe pas
+   cote serveur). */
+.task-card-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.task-card-type-badge {
+  font-size: 0.64rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-secondary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.task-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+/* Duree reelle (startedAt -> completedAt ou maintenant) — voir
+   taskRealDuration dans app.js, absente si startedAt n'existe pas. */
+.task-card-duration { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.task-card-duration .icon { width: 11px; height: 11px; }
 .task-card-deps, .task-card-reviews { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.68rem; margin-top: 2px; }
 .task-card-retry { display: flex; margin-top: var(--space-2); width: 100%; justify-content: center; }
 

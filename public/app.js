@@ -1043,6 +1043,19 @@ const BOARD_COLUMNS = [
 // l'intitule de la colonne qui l'accueille visuellement (aujourd'hui : le
 // seul cas est "review" regroupe dans "Working").
 const TASK_STATUS_BADGE_LABELS = { review: "Review" };
+// task.taskType reel (voir taskManager.TASK_TYPES) : jamais de "priorite"
+// ici, ce champ n'existe pas cote serveur (voir diagnostic Task Board).
+const TASK_TYPE_LABELS = { create: "Creation", modify: "Modification", verify: "Verification", command: "Commande" };
+// Etat vide REEL par colonne (0 tache reelle dans ce statut pour ce run) —
+// pas une colonne fantome : juste un message honnete a la place d'un espace
+// blanc, meme esprit que la maquette ("No failed tasks — All good so far!").
+const TASK_COLUMN_EMPTY = {
+  todo: { icon: "check-circle", title: "Rien en attente", sub: "Aucune tache a demarrer." },
+  working: { icon: "pause-circle", title: "Aucune tache en cours", sub: "Personne ne travaille dessus pour l'instant." },
+  completed: { icon: "clock", title: "Rien de termine pour l'instant", sub: "Les taches terminees apparaitront ici." },
+  failed: { icon: "check-circle", title: "Aucun echec", sub: "Tout va bien." },
+  blocked: { icon: "check-circle", title: "Aucune tache bloquee", sub: "Tout progresse normalement." },
+};
 const TEAM_EVENT_LABELS = {
   agent_created: "Agent cree",
   agent_request_approved: "Sous-agent approuve",
@@ -1932,9 +1945,23 @@ function renderTeamAgents(agents, tasks) {
   });
 }
 
+// Duree reelle uniquement si startedAt existe (jamais une estimation) : une
+// tache en cours affiche son temps ecoule jusqu'a MAINTENANT (pas une ETA),
+// une tache terminee/en echec affiche son temps ecoule jusqu'a completedAt.
+function taskRealDuration(task) {
+  if (!task.startedAt) return null;
+  const end = task.completedAt ? new Date(task.completedAt) : new Date();
+  const ms = end - new Date(task.startedAt);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return formatDuration(ms);
+}
+
 function renderTaskBoard(tasks, agents) {
   taskBoardColumns.innerHTML = "";
-  taskBoardCount.textContent = tasks.length ? `${tasks.length} tache${tasks.length > 1 ? "s" : ""}` : "";
+  const totalDeps = tasks.reduce((sum, t) => sum + t.dependencies.length, 0);
+  taskBoardCount.textContent = tasks.length
+    ? `${tasks.length} tache${tasks.length > 1 ? "s" : ""} · ${totalDeps} dependance${totalDeps > 1 ? "s" : ""}`
+    : "";
   BOARD_COLUMNS.forEach((col) => {
     const columnTasks = tasks.filter((t) => col.statuses.includes(t.status));
     const column = document.createElement("div");
@@ -1953,6 +1980,24 @@ function renderTaskBoard(tasks, agents) {
     heading.append(label, count);
     column.appendChild(heading);
 
+    if (!columnTasks.length) {
+      // Etat vide REEL (voir TASK_COLUMN_EMPTY) : cette colonne n'a
+      // effectivement aucune tache dans ce statut pour ce run, jamais une
+      // carte fantome pour combler l'espace.
+      const empty = TASK_COLUMN_EMPTY[col.key];
+      const emptyBox = document.createElement("div");
+      emptyBox.className = "task-column-empty";
+      emptyBox.innerHTML = icon(empty.icon, "icon-lg");
+      const emptyTitle = document.createElement("div");
+      emptyTitle.className = "task-column-empty-title";
+      emptyTitle.textContent = empty.title;
+      const emptySub = document.createElement("div");
+      emptySub.className = "task-column-empty-sub";
+      emptySub.textContent = empty.sub;
+      emptyBox.append(emptyTitle, emptySub);
+      column.appendChild(emptyBox);
+    }
+
     columnTasks.forEach((task) => {
       const agent = agents.find((a) => a.id === task.assignedAgentId);
       const card = document.createElement("div");
@@ -1963,10 +2008,32 @@ function renderTaskBoard(tasks, agents) {
       title.textContent = task.title;
       card.appendChild(title);
 
+      const tags = document.createElement("div");
+      tags.className = "task-card-tags";
+      if (TASK_TYPE_LABELS[task.taskType]) {
+        const typeTag = document.createElement("span");
+        typeTag.className = "task-card-type-badge";
+        typeTag.textContent = TASK_TYPE_LABELS[task.taskType];
+        tags.appendChild(typeTag);
+      }
+      if (tags.childNodes.length) card.appendChild(tags);
+
       if (agent) {
         const meta = document.createElement("div");
         meta.className = "task-card-meta";
-        meta.textContent = `${agent.provider} · ${agent.role}`;
+        const who = document.createElement("span");
+        who.textContent = `${agent.provider} · ${agent.role}`;
+        meta.appendChild(who);
+        // Duree reelle uniquement si calculable (voir taskRealDuration) —
+        // jamais une progression/ETA fabriquee pour une tache "working".
+        const duration = taskRealDuration(task);
+        if (duration) {
+          const durationEl = document.createElement("span");
+          durationEl.className = "task-card-duration";
+          durationEl.innerHTML = icon("clock", "icon-sm");
+          durationEl.appendChild(document.createTextNode(duration));
+          meta.appendChild(durationEl);
+        }
         card.appendChild(meta);
       }
       if (task.dependencies.length) {
