@@ -461,6 +461,11 @@ function updateTopbarProviderStatus() {
   const summary = providerStatusSummary();
   el.textContent = summary.text;
   applyProviderSummaryTone(document.getElementById("topbarProviderDot"), summary.tone);
+  const pill = el.closest(".app-topbar-status");
+  if (pill) {
+    pill.classList.toggle("is-online", summary.tone === "online");
+    pill.classList.toggle("is-partial", summary.tone === "partial");
+  }
 }
 
 function updateSidebarProviderSummary() {
@@ -958,6 +963,7 @@ const teamRunStatus = document.getElementById("teamRunStatus");
 const teamAgentsGrid = document.getElementById("teamAgentsGrid");
 const taskBoardSection = document.getElementById("taskBoardSection");
 const taskBoardColumns = document.getElementById("taskBoardColumns");
+const taskBoardCount = document.getElementById("taskBoardCount");
 const teamHistorySection = document.getElementById("teamHistorySection");
 const teamHistoryList = document.getElementById("teamHistoryList");
 const teamHistoryDetail = document.getElementById("teamHistoryDetail");
@@ -1899,16 +1905,27 @@ function renderTeamAgents(agents, tasks) {
 
     card.append(head, taskLine);
 
+    // Footer "stat" (etape maquette) : une seule colonne reelle (Tokens) —
+    // jamais de "Files modified" fabrique, aucune donnee de ce type n'existe
+    // par agent cote serveur.
     const agentTokens = tasks
       .filter((t) => t.assignedAgentId === agent.id && t.usage)
       .reduce((sum, t) => sum + Object.values(t.usage).reduce((a, b) => a + b, 0), 0);
     if (agentTokens) {
-      const tokens = document.createElement("div");
-      tokens.className = "team-agent-tokens";
-      tokens.innerHTML = icon("zap", "icon-sm");
-      tokens.appendChild(document.createTextNode(`${fmt(agentTokens)} tokens attribues`));
-      tokens.title = TEAM_USAGE_CAVEAT;
-      card.appendChild(tokens);
+      const footer = document.createElement("div");
+      footer.className = "team-agent-footer";
+      footer.title = TEAM_USAGE_CAVEAT;
+      const stat = document.createElement("div");
+      stat.className = "team-agent-stat";
+      const statLabel = document.createElement("span");
+      statLabel.className = "team-agent-stat-label";
+      statLabel.textContent = "Tokens utilises";
+      const statValue = document.createElement("span");
+      statValue.className = "team-agent-stat-value";
+      statValue.textContent = fmt(agentTokens);
+      stat.append(statLabel, statValue);
+      footer.appendChild(stat);
+      card.appendChild(footer);
     }
 
     teamAgentsGrid.appendChild(card);
@@ -1917,10 +1934,13 @@ function renderTeamAgents(agents, tasks) {
 
 function renderTaskBoard(tasks, agents) {
   taskBoardColumns.innerHTML = "";
+  taskBoardCount.textContent = tasks.length ? `${tasks.length} tache${tasks.length > 1 ? "s" : ""}` : "";
   BOARD_COLUMNS.forEach((col) => {
     const columnTasks = tasks.filter((t) => col.statuses.includes(t.status));
     const column = document.createElement("div");
-    column.className = "task-column";
+    // Hook visuel uniquement (todo/working/completed/failed/blocked) : colore
+    // l'entete de colonne comme la maquette, ne touche a aucun task.status reel.
+    column.className = `task-column task-column-${col.key}`;
 
     const heading = document.createElement("h4");
     const label = document.createElement("span");

@@ -129,11 +129,18 @@ body {
   overflow-y: auto;
 }
 
+/* Hauteur alignee sur .app-topbar (v2.3) : les deux barres partagent la
+   meme ligne de bordure horizontale pour lire comme une seule barre
+   superieure continue, sans dupliquer le branding dans la top bar. */
 .sidebar-brand {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: 0 var(--space-2);
+  height: 80px;
+  margin: calc(-1 * var(--space-5)) calc(-1 * var(--space-4)) 0;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
 }
 
 .brand-mark {
@@ -313,26 +320,37 @@ body {
   gap: var(--space-6);
 }
 
-/* --- Top bar (v2.2) : contexte projet + statut providers reels ----------
-   Barre pleine largeur (bordure inferieure seulement, pas une carte fermee),
-   nettement plus haute/dense que la v2.1 pour se rapprocher de la maquette. */
+/* --- Top bar (v2.3) : contexte projet + statut providers reels ----------
+   Carte projet ~50% de la largeur de la barre + pill de statut groupees a
+   gauche (pas de justify-content:space-between — la pill doit coller au
+   bloc projet, pas flotter au centre), actions a droite via margin-left:auto
+   sur .app-topbar-right — geometrie rapprochee de la maquette cible. */
 
 .app-topbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-5);
   flex-wrap: wrap;
-  min-height: 68px;
+  min-height: 80px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: var(--space-4) var(--space-5);
+  padding: var(--space-3) var(--space-6);
 }
 
-.app-topbar-project { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+.app-topbar-project {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  flex: 0 1 52%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px var(--space-4);
+}
 .app-topbar-project-icon {
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   border-radius: var(--radius-sm);
   background: var(--accent-subtle);
   color: var(--accent);
@@ -341,9 +359,9 @@ body {
   justify-content: center;
   flex-shrink: 0;
 }
-.app-topbar-project-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.app-topbar-project-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; gap: 2px; }
 .app-topbar-project-text strong {
-  font-size: 1rem;
+  font-size: 1.1rem;
   font-weight: 700;
   color: var(--text-primary);
   overflow: hidden;
@@ -351,7 +369,7 @@ body {
   white-space: nowrap;
 }
 .app-topbar-project-text span {
-  font-size: 0.72rem;
+  font-size: 0.8rem;
   color: var(--text-tertiary);
   font-family: var(--font-mono);
   overflow: hidden;
@@ -359,7 +377,7 @@ body {
   white-space: nowrap;
   max-width: 420px;
 }
-.app-topbar-chevron { color: var(--text-tertiary); flex-shrink: 0; }
+.app-topbar-chevron { color: var(--text-tertiary); flex-shrink: 0; margin-left: auto; }
 
 .app-topbar-status {
   display: flex;
@@ -369,10 +387,30 @@ body {
   font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
+  background: var(--surface-secondary);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 7px 16px;
 }
-.app-topbar-status .dot.is-online { box-shadow: 0 0 0 4px var(--success-subtle); }
+.app-topbar-status.is-online { background: var(--success-subtle); color: var(--success); border-color: transparent; }
+.app-topbar-status.is-partial { background: var(--warning-subtle); color: var(--warning); border-color: transparent; }
+.app-topbar-status .dot.is-online { box-shadow: 0 0 0 3px rgba(21, 128, 61, 0.15); }
+.app-topbar-status .dot.is-partial { box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.15); }
 
-.app-topbar-right { display: flex; align-items: center; gap: var(--space-3); flex-shrink: 0; }
+.app-topbar-right { display: flex; align-items: center; gap: var(--space-3); flex-shrink: 0; margin-left: auto; }
+.btn-icon {
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.btn-icon:hover { border-color: var(--accent); color: var(--accent); }
 
 .view-page {
   display: flex;
@@ -393,7 +431,10 @@ body {
 .team-review-banner-tasks[hidden],
 .run-panel-actions[hidden],
 .stat-grid[hidden],
-.team-usage-summary[hidden] { display: none; }
+.team-usage-summary[hidden],
+.btn-ghost[hidden],
+.btn-primary[hidden],
+.btn-danger[hidden] { display: none; }
 
 .view-page-header {
   display: flex;
@@ -416,6 +457,12 @@ body {
 }
 .view-page-actions { display: flex; gap: var(--space-3); flex-wrap: wrap; }
 
+.view-section-sub {
+  margin: 2px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
 .view-page-placeholder {
   background: var(--surface);
   border: 1px dashed var(--border-strong);
@@ -430,7 +477,7 @@ body {
 
 .stat-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-4);
 }
 
@@ -467,6 +514,9 @@ body {
   font-weight: 600;
   color: var(--text-primary);
   line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .stat-label {
   font-size: 0.78rem;
@@ -699,7 +749,7 @@ body {
 
 .team-agents-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-4);
 }
 
@@ -724,7 +774,7 @@ body {
 .team-agent-avatar {
   width: 34px;
   height: 34px;
-  border-radius: var(--radius-sm);
+  border-radius: 50%;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -775,8 +825,6 @@ body {
   font-size: 0.8rem;
   color: var(--text-secondary);
   min-height: 1.3em;
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--border);
 }
 .team-agent-task-label {
   display: block;
@@ -787,16 +835,29 @@ body {
   margin-bottom: 2px;
 }
 
-.team-agent-tokens {
-  margin-top: var(--space-1);
+/* Footer "stat" de la carte agent (geometrie maquette) : une seule colonne
+   reelle (Tokens utilises) — voir renderTeamAgents dans app.js, jamais de
+   "Files modified" fabrique. */
+.team-agent-footer {
   display: flex;
-  align-items: center;
-  gap: 5px;
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+.team-agent-stat { display: flex; flex-direction: column; gap: 2px; }
+.team-agent-stat-label {
+  font-size: 0.62rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--text-tertiary);
 }
-.team-agent-tokens .icon { color: var(--text-tertiary); }
+.team-agent-stat-value {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
 
 /* --- Bandeau de statut du run --- */
 
@@ -913,6 +974,18 @@ body {
 }
 .task-column-label { display: inline-flex; align-items: center; gap: 6px; }
 .task-column-label .icon { color: var(--text-tertiary); }
+
+/* Coloration par statut (hook visuel uniquement, voir renderTaskBoard dans
+   app.js — task-column-<key> vient de BOARD_COLUMNS, task.status reel
+   inchange) : rapproche l'entete de colonne de la maquette. */
+.task-column-working .task-column-label { color: var(--accent); }
+.task-column-working .task-column-label .icon { color: var(--accent); }
+.task-column-completed .task-column-label { color: var(--success); }
+.task-column-completed .task-column-label .icon { color: var(--success); }
+.task-column-failed .task-column-label { color: var(--danger); }
+.task-column-failed .task-column-label .icon { color: var(--danger); }
+.task-column-blocked .task-column-label { color: var(--warning); }
+.task-column-blocked .task-column-label .icon { color: var(--warning); }
 
 .task-count {
   font-family: var(--font-mono);
@@ -1699,10 +1772,14 @@ body {
 @media (max-width: 1099px) {
   :root { --sidebar-w: 200px; }
   .app-sidebar { padding: var(--space-4) var(--space-3); }
+  .sidebar-brand { height: 64px; margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-3)) 0; }
   .sidebar-brand-text span { display: none; }
   .nav-item { font-size: 0.8rem; padding: 8px var(--space-2); }
   .app-main { padding: var(--space-5) var(--space-5) var(--space-7); }
+  .app-topbar { min-height: 64px; }
+  .app-topbar-project { flex-basis: 46%; }
   .stat-grid { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+  .team-agents-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .task-column { min-width: 190px; }
 }
 
@@ -1719,6 +1796,10 @@ body {
      icone seule) pour eviter toute surcharge sur petit ecran — memes
      donnees reelles, juste moins de texte affiche a la fois. */
   .app-topbar { min-height: 56px; padding: var(--space-3) var(--space-4); }
+  .app-topbar-project { flex-basis: auto; padding: 6px var(--space-3); }
+  .app-topbar-project-icon { width: 30px; height: 30px; }
+  .app-topbar-project-text strong { font-size: 0.9rem; }
+  .app-topbar-status { padding: 5px 10px; font-size: 0.72rem; }
   .app-topbar-project-text span, .app-topbar-chevron { display: none; }
 
   .app-sidebar {
@@ -1753,6 +1834,7 @@ body {
 
   .stat-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--space-3); }
   .stat-card { padding: var(--space-3) var(--space-4); }
+  .team-agents-grid { grid-template-columns: 1fr; }
 
   .lanes { grid-template-columns: 1fr; }
   .task-column { min-width: 78vw; }
@@ -1763,6 +1845,15 @@ body {
   .composer-controls { flex-direction: column; align-items: stretch; }
   .composer-controls .btn-primary { width: 100%; justify-content: center; }
   .role-picker { flex-wrap: wrap; }
+
+  /* Barre "objectif" compacte (bas de la vue Team) : empilee sur mobile —
+     le textarea horizontal devient trop etroit pour rester lisible a cote
+     des pills + bouton (voir .composer.is-compact plus haut, geometrie
+     pensee pour desktop/tablette). */
+  .composer.is-compact { flex-direction: column; align-items: stretch; gap: var(--space-2); }
+  .composer.is-compact .composer-bar-icon { display: none; }
+  .composer.is-compact textarea#teamGoalInput { flex: none; width: 100%; }
+  .composer.is-compact .composer-controls { flex-direction: row; flex-wrap: wrap; }
 
   .chat-input-row { flex-direction: column; }
   .chat-input-row .btn-primary { width: 100%; justify-content: center; }

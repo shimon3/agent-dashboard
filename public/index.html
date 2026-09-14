@@ -139,14 +139,15 @@
 
   <main class="app-main">
 
-    <!-- Top bar (v2.2) : contexte projet + statut providers reels + raccourci
-         Settings — plus haute/dense pour se rapprocher de la maquette. Pas de
-         selecteur multi-projet (un seul dossier actif dans cette app), pas de
-         "System Healthy", pas d'avatar/compte, pas de Docs/Feedback (aucune
-         fonction reelle derriere) — voir diagnostic v2.1/v2.2. -->
+    <!-- Top bar (v2.3) : contexte projet + statut providers reels + raccourci
+         Settings — geometrie rapprochee de la maquette (carte projet ~50%,
+         pill de statut, action Settings a droite). Pas de selecteur
+         multi-projet (un seul dossier actif dans cette app), pas de vrai
+         avatar/compte, pas de Docs/Feedback/theme (aucune fonction reelle
+         derriere) — voir diagnostic v2.1/v2.2/v2.3. -->
     <header class="app-topbar">
       <div class="app-topbar-project">
-        <span class="app-topbar-project-icon icon" data-icon="home" aria-hidden="true"></span>
+        <span class="app-topbar-project-icon icon icon-lg" data-icon="home" aria-hidden="true"></span>
         <div class="app-topbar-project-text">
           <strong id="topbarProjectName">—</strong>
           <span id="topbarProjectPath"></span>
@@ -160,8 +161,8 @@
         <span id="topbarProviderStatus">Providers Status</span>
       </div>
       <div class="app-topbar-right">
-        <button type="button" class="btn-ghost btn-small" id="topbarSettingsBtn" title="Settings">
-          <span class="icon icon-sm" data-icon="sliders"></span>Settings
+        <button type="button" class="btn-icon" id="topbarSettingsBtn" title="Settings" aria-label="Settings">
+          <span class="icon" data-icon="sliders"></span>
         </button>
       </div>
     </header>
@@ -319,14 +320,23 @@
 
       <section class="team-view" id="teamViewSection" hidden>
         <div class="team-view-head">
-          <h3>AI Team <span class="team-run-status" id="teamRunStatus"></span></h3>
+          <div>
+            <h3>AI Team <span class="team-run-status" id="teamRunStatus"></span></h3>
+            <p class="view-section-sub">Agents assignes a ce projet</p>
+          </div>
         </div>
         <div class="team-usage-summary" id="teamUsageSummary" hidden></div>
         <div class="team-agents-grid" id="teamAgentsGrid"></div>
       </section>
 
+      <!-- Sous-titre reel (nombre de taches du run) rempli par renderTaskBoard
+           — pas de "Drag to reorder"/"Dependencies shown" : ces fonctions
+           n'existent pas, jamais affichees comme si elles existaient. -->
       <section class="task-board" id="taskBoardSection" hidden>
-        <h3>Task Board</h3>
+        <div>
+          <h3>Task Board</h3>
+          <p class="view-section-sub" id="taskBoardCount"></p>
+        </div>
         <div class="task-board-columns" id="taskBoardColumns"></div>
       </section>
 
