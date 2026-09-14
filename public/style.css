@@ -227,23 +227,46 @@ body {
 .sidebar-footer {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-3);
   padding: var(--space-3);
   border-top: 1px solid var(--border);
 }
-.sidebar-footer-title {
-  font-size: 0.68rem;
+.sidebar-footer-card {
+  background: var(--surface-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.sidebar-footer-card-title {
+  font-size: 0.64rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-tertiary);
 }
+.sidebar-footer-card-value {
+  font-family: var(--font-mono);
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
 .sidebar-provider-row {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   color: var(--text-secondary);
+  min-width: 0;
+}
+.sidebar-provider-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .sidebar-provider-row .dot { background: var(--text-tertiary); }
 .sidebar-provider-row .dot.is-online { background: var(--success-strong); box-shadow: 0 0 0 3px var(--success-subtle); }
@@ -257,6 +280,48 @@ body {
   flex-direction: column;
   gap: var(--space-6);
 }
+
+/* --- Top bar (v2.1) : contexte projet + statut providers reels --------- */
+
+.app-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  box-shadow: var(--shadow-xs);
+}
+.app-topbar-project { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.app-topbar-project .icon { color: var(--accent); flex-shrink: 0; }
+.app-topbar-project-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.app-topbar-project-text strong {
+  font-size: 0.85rem;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-topbar-project-text span {
+  font-size: 0.68rem;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+.app-topbar-right { display: flex; align-items: center; gap: var(--space-3); flex-shrink: 0; }
+.app-topbar-provider-status {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.app-topbar-provider-status.is-online { color: var(--success); }
 
 .view-page {
   display: flex;
@@ -921,6 +986,7 @@ body {
   color: var(--text-primary);
 }
 .run-panel-section-head h3 { margin-bottom: 0; }
+.run-panel-subtle { font-weight: 500; color: var(--text-tertiary); font-size: 0.78rem; }
 
 .run-panel-goal-label {
   display: block;
@@ -1354,7 +1420,19 @@ body {
 .timeline { display: flex; flex-direction: column; gap: var(--space-4); }
 .timeline-empty { color: var(--text-tertiary); font-size: 0.82rem; margin: 0; }
 
-.timeline-item { display: flex; gap: var(--space-3); }
+.timeline-item { display: flex; gap: var(--space-3); position: relative; }
+/* Connecteur vertical entre deux icones (reliant les evenements comme une
+   vraie timeline) : une ligne fine centree sous chaque icone, jusqu'au
+   prochain point. Absent sur le dernier element (rien a relier apres). */
+.timeline-item:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 30px;
+  bottom: calc(-1 * var(--space-4));
+  width: 1px;
+  background: var(--border);
+}
 .timeline-icon {
   width: 30px;
   height: 30px;
@@ -1365,6 +1443,8 @@ body {
   justify-content: center;
   background: var(--surface-secondary);
   color: var(--text-secondary);
+  position: relative;
+  z-index: 1;
 }
 .timeline-item.is-success .timeline-icon { background: var(--success-subtle); color: var(--success); }
 .timeline-item.is-warning .timeline-icon { background: var(--warning-subtle); color: var(--warning); }
@@ -1373,8 +1453,8 @@ body {
 .timeline-item.is-failover .timeline-icon { background: var(--accent-subtle); color: var(--accent); }
 .timeline-item.is-human-review .timeline-icon { background: var(--warning-subtle); color: var(--warning); }
 
-.timeline-body { min-width: 0; padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); flex: 1; }
-.timeline-item:last-child .timeline-body { border-bottom: none; padding-bottom: 0; }
+.timeline-body { min-width: 0; padding-bottom: var(--space-2); flex: 1; }
+.timeline-item:last-child .timeline-body { padding-bottom: 0; }
 .timeline-top { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
 .timeline-label { font-size: 0.85rem; color: var(--text-primary); font-weight: 600; }
 .timeline-time { font-size: 0.7rem; color: var(--text-tertiary); font-family: var(--font-mono); white-space: nowrap; }

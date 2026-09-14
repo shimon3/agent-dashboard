@@ -66,6 +66,12 @@
         <button type="button" class="nav-item" data-view="runs">
           <span class="nav-icon" data-icon="play-circle"></span>Runs
         </button>
+        <!-- Pas une page distincte : reutilise reellement Team + son Task
+             Board (voir setView("tasks") dans app.js, qui appelle
+             setMode("team") comme le ferait le bouton Team). -->
+        <button type="button" class="nav-item" data-view="tasks">
+          <span class="nav-icon" data-icon="list"></span>Tasks
+        </button>
         <button type="button" class="nav-item" data-view="chat">
           <span class="nav-icon" data-icon="message-square"></span>Chat
         </button>
@@ -91,19 +97,46 @@
     </nav>
 
     <div class="sidebar-footer">
-      <span class="sidebar-footer-title">Providers</span>
-      <div class="sidebar-provider-row">
-        <span class="dot" id="sidebarDot-claude"></span>
-        <span>Claude — <span id="sidebarStatus-claude">non verifie</span></span>
+      <!-- Tokens reels cumules (meme donnee que Settings > Consommation de
+           tokens, /api/usage) : jamais de quota/pourcentage invente. -->
+      <div class="sidebar-footer-card">
+        <span class="sidebar-footer-card-title">Tokens Usage</span>
+        <span class="sidebar-footer-card-value" id="sidebarTokensValue">0</span>
       </div>
-      <div class="sidebar-provider-row">
-        <span class="dot" id="sidebarDot-codex"></span>
-        <span>Codex — <span id="sidebarStatus-codex">non verifie</span></span>
+      <div class="sidebar-footer-card">
+        <span class="sidebar-footer-card-title">Providers</span>
+        <div class="sidebar-provider-row">
+          <span class="dot" id="sidebarDot-claude"></span>
+          <span class="sidebar-provider-text">Claude — <span id="sidebarStatus-claude">non verifie</span></span>
+        </div>
+        <div class="sidebar-provider-row">
+          <span class="dot" id="sidebarDot-codex"></span>
+          <span class="sidebar-provider-text">Codex — <span id="sidebarStatus-codex">non verifie</span></span>
+        </div>
       </div>
     </div>
   </aside>
 
   <main class="app-main">
+
+    <!-- Top bar (v2.1) : contexte projet + statut providers reels + raccourci
+         Settings. Pas de selecteur multi-projet, pas de "System Healthy",
+         pas d'avatar/compte, pas de Docs/Feedback — voir diagnostic v2.1. -->
+    <header class="app-topbar">
+      <div class="app-topbar-project">
+        <span class="icon icon-sm" data-icon="home" aria-hidden="true"></span>
+        <div class="app-topbar-project-text">
+          <strong id="topbarProjectName">—</strong>
+          <span id="topbarProjectPath"></span>
+        </div>
+      </div>
+      <div class="app-topbar-right">
+        <span class="app-topbar-provider-status" id="topbarProviderStatus">Providers non verifies</span>
+        <button type="button" class="btn-ghost btn-small" id="topbarSettingsBtn" title="Settings">
+          <span class="icon icon-sm" data-icon="sliders"></span>
+        </button>
+      </div>
+    </header>
 
     <!-- OVERVIEW — etape 6. Uniquement des agregats de donnees deja chargees
          (config, /api/team/state, /api/team/history) : aucune nouvelle API,
@@ -522,18 +555,23 @@
        Chaque section reste masquee si sa donnee reelle est absente. -->
   <aside class="run-panel" id="runPanel" hidden>
 
+    <!-- Ordre v2.1 : statut/heure de depart/progression d'abord (identite du
+         run), Objective + action reelle dans un second bloc distinct. -->
     <section class="run-panel-section">
       <div class="run-panel-section-head">
         <h3>Current Run</h3>
         <span class="team-run-status" id="runPanelStatus"></span>
       </div>
-      <span class="run-panel-goal-label">Objective</span>
-      <p class="run-panel-goal" id="runPanelGoal"></p>
+      <p class="run-panel-meta" id="runPanelMeta"></p>
       <div class="run-panel-progress">
         <div class="run-panel-progress-track"><div class="run-panel-progress-fill" id="runPanelProgressFill"></div></div>
         <span class="run-panel-progress-label" id="runPanelProgressLabel"></span>
       </div>
-      <p class="run-panel-meta" id="runPanelMeta"></p>
+    </section>
+
+    <section class="run-panel-section">
+      <span class="run-panel-goal-label">Objective</span>
+      <p class="run-panel-goal" id="runPanelGoal"></p>
       <div class="run-panel-actions" id="runPanelActions">
         <button id="teamStopBtn" class="btn-ghost btn-small">Arreter l'equipe</button>
       </div>
@@ -545,15 +583,15 @@
          criteres reels. -->
     <section class="run-panel-section" id="runPanelAcceptance" hidden>
       <div class="run-panel-section-head">
-        <h3>Acceptance Criteria</h3>
+        <h3>Acceptance Criteria <span class="run-panel-subtle">(QA Guard)</span></h3>
         <span class="run-panel-acceptance-count" id="runPanelAcceptanceCount"></span>
       </div>
       <ul class="acceptance-list" id="runPanelAcceptanceList"></ul>
     </section>
 
     <section class="run-panel-section">
-      <h3>Activity</h3>
-      <div class="run-panel-activity-list" id="runPanelActivityList"></div>
+      <h3>Activity Feed</h3>
+      <div class="timeline" id="runPanelActivityList"></div>
     </section>
 
     <!-- Human Review — relocalise depuis la page Team (meme element, meme

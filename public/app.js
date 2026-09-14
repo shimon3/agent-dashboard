@@ -49,7 +49,10 @@ applyStaticIcons();
 // directement pour ces trois-la, et gere en plus les pages qui n'avaient
 // pas d'equivalent "mode" avant (Activity/History/Providers/Settings) en
 // jouant sur hidden. Overview reste desactive (etape 6, pas encore migree).
-const LEGACY_MODE_BY_VIEW = { team: "team", runs: "orch", chat: "chat" };
+// "tasks" n'est pas une vraie page : c'est un raccourci vers Team (meme
+// setMode("team")), qui scroll ensuite jusqu'au vrai Task Board — voir le
+// gestionnaire de clic plus bas. Aucune nouvelle route/vue.
+const LEGACY_MODE_BY_VIEW = { team: "team", tasks: "team", runs: "orch", chat: "chat" };
 const sidebarViewPages = {
   overview: document.getElementById("view-overview"),
   activity: document.getElementById("view-activity"),
@@ -87,8 +90,14 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     if (btn.disabled) return;
     const view = btn.dataset.view;
     setView(view);
-    if (view === "team") refreshTeamState();
+    if (view === "team" || view === "tasks") refreshTeamState();
     if (view === "history") refreshTeamHistory();
+    if (view === "tasks") {
+      // Laisse le temps a setMode("team") de demasquer la page avant de
+      // scroller — sinon taskBoardSection.scrollIntoView() n'a aucun effet
+      // sur un conteneur encore display:none.
+      setTimeout(() => taskBoardSection.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+    }
     closeSidebar();
   });
 });
@@ -120,7 +129,7 @@ let latestTeamState = null;
 
 function updateRunPanelVisibility() {
   const hasRun = !!(latestTeamState && latestTeamState.run);
-  const show = currentView === "team" && hasRun;
+  const show = (currentView === "team" || currentView === "tasks") && hasRun;
   runPanel.hidden = !show;
   appShell.classList.toggle("has-run-panel", show);
 }
@@ -361,6 +370,7 @@ function connect() {
       case "config":
         document.getElementById("dirStatus").textContent = `Dossier actif : ${msg.projectDir}`;
         currentProjectDir = msg.projectDir || "";
+        updateTopbarProject();
         if (currentView === "overview") renderOverview();
         break;
       case "usage":
@@ -413,6 +423,31 @@ connect();
 // --- Connexion aux comptes ---------------------------------------------------
 const authLog = document.getElementById("authLog");
 
+// Libelle court reutilise partout ou le statut réel d'un provider doit
+// s'afficher de facon compacte (pied de sidebar, top bar) — une seule
+// formulation, jamais deux qui pourraient diverger.
+function providerStatusLabel(status) {
+  return status === "connected" ? "connecte"
+    : status === "connecting" ? "connexion..."
+    : status === "error" ? "erreur"
+    : "non verifie";
+}
+
+// Dernier statut reel connu par provider (mis a jour uniquement par
+// setAuthStatus ci-dessous) : sert a composer le badge de la top bar sans
+// dupliquer la logique de setAuthStatus ni inventer un etat.
+const authState = { claude: "unverified", codex: "unverified" };
+
+function updateTopbarProviderStatus() {
+  const el = document.getElementById("topbarProviderStatus");
+  if (!el) return;
+  const bothConnected = authState.claude === "connected" && authState.codex === "connected";
+  el.textContent = bothConnected
+    ? "Claude & Codex connectes"
+    : `Claude ${providerStatusLabel(authState.claude)} · Codex ${providerStatusLabel(authState.codex)}`;
+  el.classList.toggle("is-online", bothConnected);
+}
+
 function setAuthStatus(agent, status, error, email) {
   const el = document.getElementById(`authStatus-${agent}`);
   const btn = document.getElementById(`authBtn-${agent}`);
@@ -439,13 +474,11 @@ function setAuthStatus(agent, status, error, email) {
   // courte. Purement additif — n'affecte pas la logique ci-dessus.
   const sidebarStatusEl = document.getElementById(`sidebarStatus-${agent}`);
   const sidebarDotEl = document.getElementById(`sidebarDot-${agent}`);
-  if (sidebarStatusEl) {
-    sidebarStatusEl.textContent =
-      status === "connected" ? "connecte" :
-      status === "connecting" ? "connexion..." :
-      status === "error" ? "erreur" : "non verifie";
-  }
+  if (sidebarStatusEl) sidebarStatusEl.textContent = providerStatusLabel(status);
   if (sidebarDotEl) sidebarDotEl.classList.toggle("is-online", status === "connected");
+
+  authState[agent] = status;
+  updateTopbarProviderStatus();
 }
 
 ["claude", "codex"].forEach((agent) => {
@@ -697,21 +730,25 @@ function renderUsage(usage) {
   if (!usage) return;
   const c = usage.claude || {};
   const x = usage.codex || {};
+  const claudeTotal = (c.input || 0) + (c.output || 0) + (c.cacheRead || 0) + (c.cacheWrite || 0);
+  const codexTotal = (x.input || 0) + (x.output || 0) + (x.cached || 0) + (x.reasoning || 0);
+
   document.getElementById("usage-claude-input").textContent = fmt(c.input);
   document.getElementById("usage-claude-output").textContent = fmt(c.output);
   document.getElementById("usage-claude-cacheRead").textContent = fmt(c.cacheRead);
   document.getElementById("usage-claude-cacheWrite").textContent = fmt(c.cacheWrite);
-  document.getElementById("usage-claude-total").textContent = fmt(
-    (c.input || 0) + (c.output || 0) + (c.cacheRead || 0) + (c.cacheWrite || 0)
-  );
+  document.getElementById("usage-claude-total").textContent = fmt(claudeTotal);
 
   document.getElementById("usage-codex-input").textContent = fmt(x.input);
   document.getElementById("usage-codex-output").textContent = fmt(x.output);
   document.getElementById("usage-codex-cached").textContent = fmt(x.cached);
   document.getElementById("usage-codex-reasoning").textContent = fmt(x.reasoning);
-  document.getElementById("usage-codex-total").textContent = fmt(
-    (x.input || 0) + (x.output || 0) + (x.cached || 0) + (x.reasoning || 0)
-  );
+  document.getElementById("usage-codex-total").textContent = fmt(codexTotal);
+
+  // Bas de sidebar (v2.1) : meme total reel, jamais de quota/pourcentage —
+  // usage-tracker.js n'a aucune notion de plafond, voir diagnostic v2.1.
+  const sidebarTokensValue = document.getElementById("sidebarTokensValue");
+  if (sidebarTokensValue) sidebarTokensValue.textContent = fmt(claudeTotal + codexTotal);
 }
 
 document.getElementById("usageReset").addEventListener("click", async () => {
@@ -777,12 +814,26 @@ document.getElementById("sendTask").addEventListener("click", async () => {
 // --- Config du dossier -------------------------------------------------------
 let currentProjectDir = "";
 
+// Top bar (v2.1) : nom + chemin du projet actif reel, derives de
+// currentProjectDir — jamais de selecteur multi-projet invente (un seul
+// dossier actif a la fois dans cette app, voir server.js).
+function updateTopbarProject() {
+  const nameEl = document.getElementById("topbarProjectName");
+  const pathEl = document.getElementById("topbarProjectPath");
+  if (!nameEl) return;
+  const dir = currentProjectDir || "";
+  const segments = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
+  nameEl.textContent = segments[segments.length - 1] || "Projet";
+  if (pathEl) pathEl.textContent = dir;
+}
+
 async function loadConfig() {
   const res = await fetch("/api/config");
   const data = await res.json();
   document.getElementById("dirInput").value = data.projectDir;
   document.getElementById("dirStatus").textContent = `Dossier actif : ${data.projectDir}`;
   currentProjectDir = data.projectDir || "";
+  updateTopbarProject();
   if (currentView === "overview") renderOverview();
 }
 loadConfig();
@@ -801,8 +852,13 @@ document.getElementById("dirSave").addEventListener("click", async () => {
     : `Erreur : ${data.error}`;
   if (data.ok) {
     currentProjectDir = data.projectDir || "";
+    updateTopbarProject();
     if (currentView === "overview") renderOverview();
   }
+});
+
+document.getElementById("topbarSettingsBtn").addEventListener("click", () => {
+  document.querySelector('.nav-item[data-view="settings"]').click();
 });
 
 // --- Onglet Equipe (mode multi-agents dynamique) ----------------------------
@@ -1486,16 +1542,25 @@ function renderTeamEmptyRecent(state) {
 // une presentation plus riche (icone + categorie + heure + detail) sur la
 // page Activity dediee. Aucun evenement deduit/invente : severityForEntry
 // classe uniquement des types/categories reels emis par le backend.
-function renderActivityTeamTimeline(decisions) {
-  activityTeamTimeline.innerHTML = "";
-  if (!decisions.length) {
+// Construit une timeline verticale (icone + titre + sous-titre + heure,
+// reliee par un connecteur CSS entre les points — voir .timeline-item dans
+// style.css) dans `container`, a partir des vraies `decisions` du run.
+// Partagee par la page Activity (liste complete) et l'Activity Feed compact
+// du run-panel (`limit` derniers evenements) : un seul endroit qui decide du
+// libelle/de la severite d'un evenement, jamais deux implementations qui
+// pourraient diverger. Aucun evenement synthetique : uniquement ce que
+// `decisions` contient reellement.
+function buildTimelineItems(container, decisions, { limit, emptyText, showTag } = {}) {
+  container.innerHTML = "";
+  const list = (limit ? decisions.slice(-limit) : decisions).slice().reverse();
+  if (!list.length) {
     const empty = document.createElement("p");
     empty.className = "timeline-empty";
-    empty.textContent = "Aucun run Team pour l'instant.";
-    activityTeamTimeline.appendChild(empty);
+    empty.textContent = emptyText || "Aucun evenement pour l'instant.";
+    container.appendChild(empty);
     return;
   }
-  [...decisions].reverse().forEach((entry) => {
+  list.forEach((entry) => {
     const severity = severityForEntry(entry);
     const item = document.createElement("div");
     item.className = `timeline-item is-${severity}`;
@@ -1522,14 +1587,20 @@ function renderActivityTeamTimeline(decisions) {
     detail.textContent = entry.type === "decision" ? entry.payload.message : "";
     if (detail.textContent) body.appendChild(detail);
 
-    const tag = document.createElement("span");
-    tag.className = "timeline-tag";
-    tag.textContent = severity.replace("-", " ");
-    body.appendChild(tag);
+    if (showTag) {
+      const tag = document.createElement("span");
+      tag.className = "timeline-tag";
+      tag.textContent = severity.replace("-", " ");
+      body.appendChild(tag);
+    }
 
     item.append(iconWrap, body);
-    activityTeamTimeline.appendChild(item);
+    container.appendChild(item);
   });
+}
+
+function renderActivityTeamTimeline(decisions) {
+  buildTimelineItems(activityTeamTimeline, decisions, { emptyText: "Aucun run Team pour l'instant.", showTag: true });
 }
 
 // --- Run Panel : Current Run (etape 5) --------------------------------------
@@ -1617,35 +1688,12 @@ function renderAcceptanceCriteria(tasks) {
   runPanelAcceptance.hidden = false;
 }
 
-// --- Run Panel : Activity (etape 5) -----------------------------------------
-// Timeline compacte des 6 derniers evenements reels de `decisions` — memes
-// donnees et memes libelles (TEAM_EVENT_LABELS) que teamDecisionsFeed, juste
-// une presentation plus courte. Aucun evenement deduit/invente.
+// --- Run Panel : Activity Feed (v2.1) ---------------------------------------
+// Meme timeline que la page Activity (buildTimelineItems), limitee aux 6
+// derniers evenements reels de `decisions` — icone/titre/sous-titre/heure +
+// connecteur vertical CSS. Aucun evenement synthetique.
 function renderRunPanelActivity(decisions) {
-  runPanelActivityList.innerHTML = "";
-  const recent = decisions.slice(-6).reverse();
-  if (!recent.length) {
-    const empty = document.createElement("p");
-    empty.className = "run-panel-empty";
-    empty.textContent = "Aucun evenement pour l'instant.";
-    runPanelActivityList.appendChild(empty);
-    return;
-  }
-  recent.forEach((entry) => {
-    const row = document.createElement("div");
-    row.className = "run-panel-activity-item";
-    row.innerHTML = icon(ACTIVITY_ICONS[entry.type] || "activity", "icon-sm");
-    const body = document.createElement("div");
-    const text = document.createElement("div");
-    text.className = "run-panel-activity-text";
-    text.textContent = entry.type === "decision" ? entry.payload.message : (TEAM_EVENT_LABELS[entry.type] || entry.type);
-    const time = document.createElement("div");
-    time.className = "run-panel-activity-time";
-    time.textContent = new Date(entry.time).toLocaleTimeString();
-    body.append(text, time);
-    row.appendChild(body);
-    runPanelActivityList.appendChild(row);
-  });
+  buildTimelineItems(runPanelActivityList, decisions, { limit: 6 });
 }
 
 // Agrege {run, agents, tasks, usage} (forme exacte de /api/team/state) en
