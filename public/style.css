@@ -264,6 +264,20 @@ body {
   gap: var(--space-6);
 }
 .view-page[hidden], .mode-view[hidden] { display: none; }
+.empty-hero[hidden], .empty-recent[hidden], .composer[hidden] { display: none; }
+/* Audit complet (etape densification v2) : toute classe avec un display
+   flex/grid propre a elle ECRASE le [hidden] par defaut du navigateur, car
+   une regle d'AUTEUR (n'importe quelle specificite) gagne toujours contre le
+   style par defaut du user-agent, quel que soit l'ordre. Decouvert via
+   getComputedStyle() sur .error-banner (visible en permanence depuis le
+   debut, malgre hidden=true) et .team-review-banner — corrige ici pour
+   TOUTES les classes concernees, pas seulement celles du jour. */
+.error-banner[hidden],
+.team-review-banner[hidden],
+.team-review-banner-tasks[hidden],
+.run-panel-actions[hidden],
+.stat-grid[hidden],
+.team-usage-summary[hidden] { display: none; }
 
 .view-page-header {
   display: flex;
@@ -483,6 +497,85 @@ body {
   flex-wrap: wrap;
 }
 
+/* --- Composer compact ("Nouvel objectif", etape densification v2) --------
+   Meme element (#teamComposer, memes champs reels), deplace par JS entre
+   #teamComposerHeroSlot (etat vide, presentation pleine carte ci-dessus,
+   inchangee) et #teamComposerBarSlot (equipe/taches deja existantes) — voir
+   placeComposer() dans app.js. */
+.composer-bar-icon { display: none; }
+
+.composer.is-compact {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+.composer.is-compact .composer-title,
+.composer.is-compact .composer-label,
+.composer.is-compact .role-picker-label { display: none; }
+.composer.is-compact .composer-bar-icon {
+  display: flex;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.composer.is-compact textarea#teamGoalInput {
+  flex: 1;
+  min-height: 40px;
+  max-height: 80px;
+  padding: 10px var(--space-3);
+  resize: none;
+}
+.composer.is-compact .composer-controls {
+  margin-top: 0;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+/* Composer embarque dans la carte hero (etat EMPTY) : pas de double cadre. */
+#teamComposerHeroSlot .composer {
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  background: transparent;
+}
+
+/* --- Etat EMPTY : hero + Recent Runs/Recent Activity ---------------------- */
+
+.empty-hero {
+  text-align: center;
+  padding: var(--space-8) var(--space-6);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+}
+.empty-hero-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: var(--space-3);
+}
+.empty-hero h3 { margin: 0; font-size: 1.2rem; font-weight: 700; color: var(--text-primary); }
+.empty-hero > p { margin: 0 0 var(--space-5); color: var(--text-secondary); font-size: 0.88rem; }
+.empty-hero #teamComposerHeroSlot { width: 100%; max-width: 640px; text-align: left; }
+
+.empty-recent {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-5);
+}
+/* min-width:0 requis : un enfant de grid/flex ne retrecit jamais sous la
+   largeur intrinseque de son contenu par defaut, ce qui aurait autrement
+   fait deborder toute la page a cause du texte non coupe des lignes
+   d'historique (voir .overview-history-goal). */
+.empty-recent-col { min-width: 0; }
+.empty-recent-col h4 { margin: 0 0 var(--space-3); font-size: 0.82rem; font-weight: 700; color: var(--text-secondary); }
+
 .role-picker { display: flex; align-items: center; gap: 10px; }
 .role-picker-label { font-size: 0.8rem; color: var(--text-secondary); }
 
@@ -638,6 +731,20 @@ body {
 .team-review-banner-text .icon { color: var(--warning); margin-top: 1px; }
 .team-review-banner-text strong { color: var(--warning); font-size: 0.85rem; display: block; }
 .team-review-banner-text p { margin: 4px 0 0; color: var(--text-primary); font-size: 0.82rem; }
+.team-review-banner-tasks {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.team-review-banner-tasks li {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  padding-left: var(--space-2);
+  border-left: 2px solid #FBDFA7;
+}
 
 .team-usage-summary {
   display: flex;
@@ -714,6 +821,24 @@ body {
 .task-card-meta { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.7rem; }
 .task-card-deps, .task-card-reviews { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.68rem; margin-top: 2px; }
 .task-card-retry { display: flex; margin-top: var(--space-2); width: 100%; justify-content: center; }
+
+/* Le vrai task.status ("review") n'est jamais modifie — seule la colonne
+   d'affichage regroupe cette tache visuellement dans "Working" (voir
+   BOARD_COLUMNS dans app.js). Ce badge rend le vrai statut visible malgre
+   tout, sur la carte. */
+.task-card-status-badge {
+  display: inline-block;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
 
 /* --- Proposition d'equipe --- */
 
@@ -797,11 +922,25 @@ body {
 }
 .run-panel-section-head h3 { margin-bottom: 0; }
 
+.run-panel-goal-label {
+  display: block;
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+  margin-bottom: 4px;
+}
 .run-panel-goal {
   margin: 0 0 var(--space-3);
   font-size: 0.82rem;
   color: var(--text-secondary);
   line-height: 1.45;
+  /* Contenu reel complet (jamais tronque en donnees), seulement contenu
+     visuellement : le texte integral reste dans le DOM/title, evite que
+     l'objectif ne domine tout le run-panel (voir diagnostic layout). */
+  max-height: 4.4em;
+  overflow-y: auto;
 }
 
 .run-panel-progress { display: flex; flex-direction: column; gap: 6px; margin-bottom: var(--space-2); }
@@ -908,7 +1047,7 @@ body {
   border-radius: var(--radius-sm);
   font-size: 0.8rem;
 }
-.overview-history-goal { color: var(--text-primary); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-history-goal { color: var(--text-primary); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .overview-history-date { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.72rem; }
 
 /* ============================================================================

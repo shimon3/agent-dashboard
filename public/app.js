@@ -845,17 +845,27 @@ const teamRunStatus = document.getElementById("teamRunStatus");
 const teamAgentsGrid = document.getElementById("teamAgentsGrid");
 const taskBoardSection = document.getElementById("taskBoardSection");
 const taskBoardColumns = document.getElementById("taskBoardColumns");
-const teamDecisionsSection = document.getElementById("teamDecisionsSection");
-const teamDecisionsFeed = document.getElementById("teamDecisionsFeed");
 const teamHistorySection = document.getElementById("teamHistorySection");
 const teamHistoryList = document.getElementById("teamHistoryList");
 const teamHistoryDetail = document.getElementById("teamHistoryDetail");
 const teamStopBtn = document.getElementById("teamStopBtn");
 const teamReviewBanner = document.getElementById("teamReviewBanner");
 const teamReviewBannerReason = document.getElementById("teamReviewBannerReason");
+const teamReviewBannerTasks = document.getElementById("teamReviewBannerTasks");
 const teamResumeBtn = document.getElementById("teamResumeBtn");
 const teamUsageSummary = document.getElementById("teamUsageSummary");
 const teamStatGrid = document.getElementById("teamStatGrid");
+
+// --- Densification Team v2 (composer unique deplace, etat EMPTY) -----------
+const teamNewObjectiveBtn = document.getElementById("teamNewObjectiveBtn");
+const teamEmptyHero = document.getElementById("teamEmptyHero");
+const teamEmptyRecent = document.getElementById("teamEmptyRecent");
+const teamEmptyRecentRuns = document.getElementById("teamEmptyRecentRuns");
+const teamEmptyRecentActivity = document.getElementById("teamEmptyRecentActivity");
+const teamComposerEl = document.getElementById("teamComposer");
+const teamComposerHeroSlot = document.getElementById("teamComposerHeroSlot");
+const teamComposerBarSlot = document.getElementById("teamComposerBarSlot");
+const runPanelActions = document.getElementById("runPanelActions");
 const teamStatAgentsValue = document.getElementById("teamStatAgentsValue");
 const teamStatAgentsSub = document.getElementById("teamStatAgentsSub");
 const teamStatTasksValue = document.getElementById("teamStatTasksValue");
@@ -893,25 +903,27 @@ const overviewAttentionList = document.getElementById("overviewAttentionList");
 const overviewHistorySection = document.getElementById("overviewHistorySection");
 const overviewHistoryList = document.getElementById("overviewHistoryList");
 
-const TASK_BOARD_COLUMNS = ["pending", "ready", "working", "review", "blocked", "completed", "failed"];
-const TASK_STATUS_LABELS = {
-  pending: "A faire",
-  ready: "Pret",
-  working: "En cours",
-  review: "Revue",
-  blocked: "Bloque",
-  completed: "Termine",
-  failed: "Echec",
-};
-const TASK_STATUS_ICONS = {
-  pending: "clock",
-  ready: "play-circle",
-  working: "activity",
-  review: "alert-triangle",
-  blocked: "pause-circle",
-  completed: "check-circle",
-  failed: "x-circle",
-};
+// Consolidation PUREMENT presentationnelle (etape densification v2) : 7
+// task.status reels regroupes en 5 colonnes visuelles, demandee explicitement
+// pour se rapprocher de la maquette. task.status n'est JAMAIS reecrit — seule
+// la colonne d'AFFICHAGE change. "pending"+"ready" fusionnent dans "Todo"
+// (aucune des deux n'est encore commencee, distinction sans interet pour
+// l'utilisateur) ; "review" (jamais emis par le code de production actuel,
+// mais couvert par securite) s'affiche dans "Working" avec un badge "Review"
+// sur la carte (voir renderTaskBoard) pour que le vrai statut reste visible.
+// Chaque statut reel appartient a EXACTEMENT une colonne : aucune tache ne
+// peut disparaitre du board.
+const BOARD_COLUMNS = [
+  { key: "todo", label: "A faire", icon: "clock", statuses: ["pending", "ready"] },
+  { key: "working", label: "En cours", icon: "activity", statuses: ["working", "review"] },
+  { key: "completed", label: "Termine", icon: "check-circle", statuses: ["completed"] },
+  { key: "failed", label: "Echec", icon: "x-circle", statuses: ["failed"] },
+  { key: "blocked", label: "Bloque", icon: "pause-circle", statuses: ["blocked"] },
+];
+// Libelle du badge affiche sur une carte dont le VRAI statut differe de
+// l'intitule de la colonne qui l'accueille visuellement (aujourd'hui : le
+// seul cas est "review" regroupe dans "Working").
+const TASK_STATUS_BADGE_LABELS = { review: "Review" };
 const TEAM_EVENT_LABELS = {
   agent_created: "Agent cree",
   agent_request_approved: "Sous-agent approuve",
@@ -1344,12 +1356,10 @@ function renderTeamState(state) {
   const hasRun = !!run;
   teamViewSection.hidden = !hasRun;
   taskBoardSection.hidden = !hasRun;
-  teamDecisionsSection.hidden = !decisions.length;
 
   if (hasRun) {
     teamRunStatus.textContent = run.status;
     teamRunStatus.className = `team-run-status status-${run.status}`;
-    teamStopBtn.disabled = !["planning", "executing"].includes(run.status);
   }
 
   const needsReview = hasRun && run.status === "needs_human_review";
@@ -1361,19 +1371,114 @@ function renderTeamState(state) {
     teamReviewBannerReason.textContent = lastReviewDecision
       ? lastReviewDecision.payload.message.replace(/^Revue humaine requise\s*:\s*/, "")
       : "Aucun agent ne peut plus faire progresser ce run automatiquement.";
+
+    // Tache(s) affectee(s), si identifiable : les taches "blocked" reelles de
+    // ce run sont la cause la plus frequente d'une revue humaine (voir
+    // taskManager.hasUnsatisfiableDependency/escalateToHumanReview cote
+    // serveur) — jamais fabrique, masque si aucune.
+    const affectedTasks = tasks.filter((t) => t.status === "blocked");
+    teamReviewBannerTasks.innerHTML = "";
+    teamReviewBannerTasks.hidden = !affectedTasks.length;
+    affectedTasks.forEach((t) => {
+      const li = document.createElement("li");
+      li.textContent = t.title;
+      teamReviewBannerTasks.appendChild(li);
+    });
   }
+
+  // --- Densification v2 : etat EMPTY (aucun agent/tache pour ce projet) ---
+  // Composer unique deplace entre la carte hero (EMPTY) et la barre compacte
+  // (equipe/taches existantes) — jamais duplique, memes champs reels.
+  const isEmpty = agents.length === 0 && tasks.length === 0;
+  teamEmptyHero.hidden = !isEmpty;
+  teamEmptyRecent.hidden = !isEmpty;
+  teamNewObjectiveBtn.hidden = isEmpty;
+  placeComposer(isEmpty);
+  if (isEmpty) renderTeamEmptyRecent(state);
 
   renderTeamMetrics(state);
   renderTeamUsageSummary(state.usage);
   renderTeamAgents(agents, tasks);
   renderTaskBoard(tasks, agents);
-  renderTeamDecisions(decisions);
 
   renderRunPanelCurrentRun(run, tasks);
   renderAcceptanceCriteria(tasks);
   renderRunPanelActivity(decisions);
   renderActivityTeamTimeline(decisions);
   updateRunPanelVisibility();
+}
+
+// Deplace le composer reel (#teamComposer, memes #teamGoalInput/
+// #teamAnalyzeBtn partout) entre les deux emplacements possibles — jamais
+// recree, jamais duplique : appendChild sur un noeud deja attache le
+// DEPLACE simplement, ses ecouteurs restent intacts.
+function placeComposer(isEmpty) {
+  const target = isEmpty ? teamComposerHeroSlot : teamComposerBarSlot;
+  if (teamComposerEl.parentElement !== target) target.appendChild(teamComposerEl);
+  teamComposerEl.classList.toggle("is-compact", !isEmpty);
+}
+
+teamNewObjectiveBtn.addEventListener("click", () => {
+  teamComposerBarSlot.scrollIntoView({ behavior: "smooth", block: "center" });
+  document.getElementById("teamGoalInput").focus();
+});
+
+// --- Etat EMPTY : Recent Runs + Recent Activity (etape densification v2) ---
+// Reutilise latestHistory (deja charge par refreshTeamHistory) et
+// state.decisions — quand aucun run n'est actif, teamService.getState()
+// renvoie decisions.getEvents(undefined) = TOUT le journal cross-run, donc
+// deja la bonne donnee pour "Recent Activity" sans nouvelle route.
+function renderTeamEmptyRecent(state) {
+  teamEmptyRecentRuns.innerHTML = "";
+  const recentRuns = latestHistory.slice(0, 5);
+  if (!recentRuns.length) {
+    const empty = document.createElement("p");
+    empty.className = "run-panel-empty";
+    empty.textContent = "Aucun run pour l'instant.";
+    teamEmptyRecentRuns.appendChild(empty);
+  } else {
+    recentRuns.forEach((historyRun) => {
+      const row = document.createElement("div");
+      row.className = "overview-history-row";
+      const goal = document.createElement("span");
+      goal.className = "overview-history-goal";
+      goal.textContent = historyRun.goal || "(sans objectif)";
+      goal.title = historyRun.goal || "";
+      const status = document.createElement("span");
+      status.className = `badge ${badgeToneForStatus(historyRun.status)}`;
+      status.textContent = historyRun.status;
+      const date = document.createElement("span");
+      date.className = "overview-history-date";
+      date.textContent = historyRun.completedAt ? new Date(historyRun.completedAt).toLocaleDateString() : "—";
+      row.append(goal, status, date);
+      teamEmptyRecentRuns.appendChild(row);
+    });
+  }
+
+  teamEmptyRecentActivity.innerHTML = "";
+  const recentDecisions = (state.decisions || []).slice(-6).reverse();
+  if (!recentDecisions.length) {
+    const empty = document.createElement("p");
+    empty.className = "run-panel-empty";
+    empty.textContent = "Aucun evenement pour l'instant.";
+    teamEmptyRecentActivity.appendChild(empty);
+  } else {
+    recentDecisions.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "run-panel-activity-item";
+      row.innerHTML = icon(ACTIVITY_ICONS[entry.type] || "activity", "icon-sm");
+      const body = document.createElement("div");
+      const text = document.createElement("div");
+      text.className = "run-panel-activity-text";
+      text.textContent = entry.type === "decision" ? entry.payload.message : (TEAM_EVENT_LABELS[entry.type] || entry.type);
+      const time = document.createElement("div");
+      time.className = "run-panel-activity-time";
+      time.textContent = new Date(entry.time).toLocaleTimeString();
+      body.append(text, time);
+      row.appendChild(body);
+      teamEmptyRecentActivity.appendChild(row);
+    });
+  }
 }
 
 // --- Activity : timeline complete des evenements d'equipe (etape 7) --------
@@ -1446,6 +1551,11 @@ function renderRunPanelCurrentRun(run, tasks) {
   if (run.startedAt) metaParts.push(`Demarre : ${new Date(run.startedAt).toLocaleString()}`);
   if (run.completedAt) metaParts.push(`Termine : ${new Date(run.completedAt).toLocaleString()}`);
   runPanelMeta.textContent = metaParts.join(" · ");
+
+  // Le bouton Stop ne s'affiche que pour un run reellement arretable — pas
+  // seulement disabled (evite un bouton mort visible sur un run termine/en
+  // revue, voir diagnostic layout §9 "pas de boutons Stop/Pause inutiles").
+  runPanelActions.hidden = !["planning", "executing"].includes(run.status);
 }
 
 // --- Run Panel : Acceptance Criteria (etape 5) ------------------------------
@@ -1702,16 +1812,16 @@ function renderTeamAgents(agents, tasks) {
 
 function renderTaskBoard(tasks, agents) {
   taskBoardColumns.innerHTML = "";
-  TASK_BOARD_COLUMNS.forEach((status) => {
-    const columnTasks = tasks.filter((t) => t.status === status);
+  BOARD_COLUMNS.forEach((col) => {
+    const columnTasks = tasks.filter((t) => col.statuses.includes(t.status));
     const column = document.createElement("div");
     column.className = "task-column";
 
     const heading = document.createElement("h4");
     const label = document.createElement("span");
     label.className = "task-column-label";
-    label.innerHTML = icon(TASK_STATUS_ICONS[status] || "list", "icon-sm");
-    label.appendChild(document.createTextNode(TASK_STATUS_LABELS[status] || status));
+    label.innerHTML = icon(col.icon, "icon-sm");
+    label.appendChild(document.createTextNode(col.label));
     const count = document.createElement("span");
     count.className = "task-count";
     count.textContent = String(columnTasks.length);
@@ -1746,7 +1856,18 @@ function renderTaskBoard(tasks, agents) {
         reviews.textContent = `${task.reviewCount} revue(s)`;
         card.appendChild(reviews);
       }
-      if (status === "failed" || status === "blocked") {
+      // Le vrai task.status ("review") reste affiche via ce badge, meme
+      // quand la colonne visuelle qui accueille la carte porte un autre nom
+      // (voir BOARD_COLUMNS/TASK_STATUS_BADGE_LABELS) — jamais perdu.
+      if (TASK_STATUS_BADGE_LABELS[task.status]) {
+        const statusBadge = document.createElement("span");
+        statusBadge.className = "task-card-status-badge";
+        statusBadge.textContent = TASK_STATUS_BADGE_LABELS[task.status];
+        card.appendChild(statusBadge);
+      }
+      // Le bouton Reprendre se base sur le VRAI statut (failed/blocked),
+      // jamais sur la cle de colonne visuelle.
+      if (task.status === "failed" || task.status === "blocked") {
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "btn-ghost btn-small task-card-retry";
@@ -1784,28 +1905,10 @@ async function retryTaskRequest(taskId, btn) {
   refreshTeamState();
 }
 
-function renderTeamDecisions(decisions) {
-  teamDecisionsFeed.innerHTML = "";
-  if (!decisions.length) {
-    const empty = document.createElement("p");
-    empty.className = "team-decisions-empty";
-    empty.textContent = "Rien a signaler pour l'instant.";
-    teamDecisionsFeed.appendChild(empty);
-    return;
-  }
-  decisions.forEach((entry) => {
-    const row = document.createElement("div");
-    row.className = "team-decision-item";
-    const time = document.createElement("span");
-    time.className = "team-decision-time";
-    time.textContent = new Date(entry.time).toLocaleTimeString();
-    const text = document.createElement("span");
-    text.className = "team-decision-text";
-    text.textContent = entry.type === "decision" ? entry.payload.message : TEAM_EVENT_LABELS[entry.type] || entry.type;
-    row.append(time, text);
-    teamDecisionsFeed.appendChild(row);
-  });
-}
+// renderTeamDecisions (bloc "Decisions" brut) a ete retire de Team (etape
+// densification v2) : le journal complet, avec categorisation, vit desormais
+// uniquement dans la vue Activity (renderActivityTeamTimeline, reutilise la
+// meme donnee `decisions`).
 
 // --- Overview (etape 6) ------------------------------------------------------
 // Resume du projet/run courant a partir des donnees deja chargees

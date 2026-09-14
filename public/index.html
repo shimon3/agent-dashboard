@@ -173,13 +173,22 @@
       </section>
     </section>
 
-    <!-- TEAM — etape 4, ecran prioritaire. Ancien #modeTeam, redesigne. -->
+    <!-- TEAM — ecran prioritaire. Ancien #modeTeam, densifie en v2 (voir
+         diagnostic layout) : composer unique (#teamComposer) deplace par JS
+         entre #teamComposerHeroSlot (etat vide) et #teamComposerBarSlot
+         (equipe/taches deja existantes) — jamais duplique, memes champs
+         reels partout. -->
     <div class="mode-view view-page" id="modeTeam" role="tabpanel" aria-labelledby="modeTabTeam">
 
       <div class="view-page-header">
         <div>
-          <h2>Team</h2>
-          <p>Automatic Team — l'equipe d'agents IA qui construit ton projet</p>
+          <h2>Team Execution</h2>
+          <p>L'equipe d'agents IA qui construit ton projet</p>
+        </div>
+        <div class="view-page-actions">
+          <button type="button" class="btn-ghost" id="teamNewObjectiveBtn" hidden>
+            <span class="icon icon-sm" data-icon="zap"></span>Nouvel objectif
+          </button>
         </div>
       </div>
 
@@ -217,23 +226,27 @@
         </div>
       </div>
 
-      <section class="composer">
-        <h3 class="composer-title">Automatic Team</h3>
-        <label class="composer-label" for="teamGoalInput">Objectif global a atteindre</label>
-        <textarea id="teamGoalInput" rows="3" placeholder="ex: construis une appli SaaS avec authentification, dashboard et systeme de paiement"></textarea>
-        <div class="composer-controls">
-          <div class="role-picker">
-            <span class="role-picker-label">Qui analyse ?</span>
-            <div class="target-pills" role="radiogroup" aria-label="Choix du planificateur">
-              <button type="button" class="pill pill-claude active" data-planner="claude">Claude</button>
-              <button type="button" class="pill pill-codex" data-planner="codex">Codex</button>
-            </div>
-          </div>
-          <button id="teamAnalyzeBtn" class="btn-primary">Analyser</button>
+      <!-- Etat EMPTY : visible uniquement si aucun agent/tache n'existe encore
+           pour ce projet (voir isTeamEmpty dans app.js). -->
+      <section class="empty-hero panel-card" id="teamEmptyHero" hidden>
+        <span class="empty-hero-icon icon icon-lg" data-icon="users"></span>
+        <h3>Build with your AI Team</h3>
+        <p>Decris ce que ton equipe IA doit construire.</p>
+        <div id="teamComposerHeroSlot"></div>
+      </section>
+
+      <section class="empty-recent" id="teamEmptyRecent" hidden>
+        <div class="empty-recent-col">
+          <h4>Recent Runs</h4>
+          <div class="overview-history-list" id="teamEmptyRecentRuns"></div>
+        </div>
+        <div class="empty-recent-col">
+          <h4>Recent Activity</h4>
+          <div class="run-panel-activity-list" id="teamEmptyRecentActivity"></div>
         </div>
       </section>
 
-      <section class="team-proposal" id="teamProposalSection" hidden>
+      <section class="team-proposal panel-card" id="teamProposalSection" hidden>
         <h3>Equipe proposee</h3>
         <p class="team-proposal-summary" id="teamProposalSummary"></p>
         <div class="team-proposal-agents" id="teamProposalAgents"></div>
@@ -256,9 +269,25 @@
         <div class="task-board-columns" id="taskBoardColumns"></div>
       </section>
 
-      <section class="team-decisions" id="teamDecisionsSection" hidden>
-        <h3>Decisions</h3>
-        <div class="team-decisions-feed" id="teamDecisionsFeed"></div>
+      <!-- Barre compacte "Nouvel objectif" : visible quand agents/taches
+           existent deja (le composer y est deplace par JS). -->
+      <div id="teamComposerBarSlot"></div>
+
+      <section class="composer" id="teamComposer">
+        <h3 class="composer-title">Nouvel objectif</h3>
+        <label class="composer-label" for="teamGoalInput">Objectif global a atteindre</label>
+        <span class="icon composer-bar-icon" data-icon="zap" aria-hidden="true"></span>
+        <textarea id="teamGoalInput" rows="3" placeholder="ex: ajoute l'authentification, corrige le build, lance les tests..."></textarea>
+        <div class="composer-controls">
+          <div class="role-picker">
+            <span class="role-picker-label">Qui analyse ?</span>
+            <div class="target-pills" role="radiogroup" aria-label="Choix du planificateur">
+              <button type="button" class="pill pill-claude active" data-planner="claude">Claude</button>
+              <button type="button" class="pill pill-codex" data-planner="codex">Codex</button>
+            </div>
+          </div>
+          <button id="teamAnalyzeBtn" class="btn-primary">Analyser</button>
+        </div>
       </section>
     </div>
 
@@ -498,13 +527,14 @@
         <h3>Current Run</h3>
         <span class="team-run-status" id="runPanelStatus"></span>
       </div>
+      <span class="run-panel-goal-label">Objective</span>
       <p class="run-panel-goal" id="runPanelGoal"></p>
       <div class="run-panel-progress">
         <div class="run-panel-progress-track"><div class="run-panel-progress-fill" id="runPanelProgressFill"></div></div>
         <span class="run-panel-progress-label" id="runPanelProgressLabel"></span>
       </div>
       <p class="run-panel-meta" id="runPanelMeta"></p>
-      <div class="run-panel-actions">
+      <div class="run-panel-actions" id="runPanelActions">
         <button id="teamStopBtn" class="btn-ghost btn-small">Arreter l'equipe</button>
       </div>
     </section>
@@ -535,6 +565,7 @@
         <div>
           <strong>Revue humaine requise</strong>
           <p id="teamReviewBannerReason"></p>
+          <ul class="team-review-banner-tasks" id="teamReviewBannerTasks" hidden></ul>
         </div>
       </div>
       <button id="teamResumeBtn" class="btn-primary btn-small">Reprendre</button>
