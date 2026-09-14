@@ -964,6 +964,24 @@ const teamAgentsGrid = document.getElementById("teamAgentsGrid");
 const taskBoardSection = document.getElementById("taskBoardSection");
 const taskBoardColumns = document.getElementById("taskBoardColumns");
 const taskBoardCount = document.getElementById("taskBoardCount");
+const taskBoardList = document.getElementById("taskBoardList");
+const taskBoardDeps = document.getElementById("taskBoardDeps");
+
+// Vue active du Task Board (Board/List/Dependencies) : etat purement visuel,
+// jamais persiste, ne touche a aucune donnee reelle — voir renderTaskBoard.
+let taskBoardViewMode = "board";
+let latestTaskBoardTasks = [];
+let latestTaskBoardAgents = [];
+document.querySelectorAll(".task-board-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    taskBoardViewMode = btn.dataset.boardView;
+    document.querySelectorAll(".task-board-tab").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+      b.setAttribute("aria-selected", String(b === btn));
+    });
+    renderTaskBoardView();
+  });
+});
 const teamHistorySection = document.getElementById("teamHistorySection");
 const teamHistoryList = document.getElementById("teamHistoryList");
 const teamHistoryDetail = document.getElementById("teamHistoryDetail");
@@ -1956,12 +1974,31 @@ function taskRealDuration(task) {
   return formatDuration(ms);
 }
 
+// Point d'entree appele par renderTeamState : met a jour le sous-titre reel
+// (compteur de taches/dependances) et memorise les donnees pour permettre a
+// renderTaskBoardView() de rebasculer entre Board/List/Dependencies SANS
+// refaire d'appel reseau — memes donnees, juste une autre presentation.
 function renderTaskBoard(tasks, agents) {
-  taskBoardColumns.innerHTML = "";
+  latestTaskBoardTasks = tasks;
+  latestTaskBoardAgents = agents;
   const totalDeps = tasks.reduce((sum, t) => sum + t.dependencies.length, 0);
   taskBoardCount.textContent = tasks.length
     ? `${tasks.length} tache${tasks.length > 1 ? "s" : ""} · ${totalDeps} dependance${totalDeps > 1 ? "s" : ""}`
     : "";
+  renderTaskBoardView();
+}
+
+function renderTaskBoardView() {
+  taskBoardColumns.hidden = taskBoardViewMode !== "board";
+  taskBoardList.hidden = taskBoardViewMode !== "list";
+  taskBoardDeps.hidden = taskBoardViewMode !== "deps";
+  if (taskBoardViewMode === "list") renderTaskBoardList(latestTaskBoardTasks, latestTaskBoardAgents);
+  else if (taskBoardViewMode === "deps") renderTaskBoardDependencies(latestTaskBoardTasks);
+  else renderTaskBoardBoard(latestTaskBoardTasks, latestTaskBoardAgents);
+}
+
+function renderTaskBoardBoard(tasks, agents) {
+  taskBoardColumns.innerHTML = "";
   BOARD_COLUMNS.forEach((col) => {
     const columnTasks = tasks.filter((t) => col.statuses.includes(t.status));
     const column = document.createElement("div");
@@ -2072,6 +2109,125 @@ function renderTaskBoard(tasks, agents) {
     });
 
     taskBoardColumns.appendChild(column);
+  });
+}
+
+// --- Task Board : vue List --------------------------------------------------
+// Memes vraies taches que Board, a plat, une ligne par tache — aucune donnee
+// nouvelle, juste une autre presentation (voir renderTaskBoardView).
+function renderTaskBoardList(tasks, agents) {
+  taskBoardList.innerHTML = "";
+  if (!tasks.length) {
+    const empty = document.createElement("p");
+    empty.className = "run-panel-empty";
+    empty.textContent = "Aucune tache pour ce run.";
+    taskBoardList.appendChild(empty);
+    return;
+  }
+  tasks.forEach((task) => {
+    const agent = agents.find((a) => a.id === task.assignedAgentId);
+    const row = document.createElement("div");
+    row.className = "task-list-row";
+
+    const status = document.createElement("span");
+    status.className = `task-list-status task-list-status-${task.status}`;
+    status.textContent = task.status;
+    row.appendChild(status);
+
+    const main = document.createElement("div");
+    main.className = "task-list-main";
+    const title = document.createElement("div");
+    title.className = "task-list-title";
+    title.textContent = task.title;
+    main.appendChild(title);
+
+    const metaParts = [];
+    if (TASK_TYPE_LABELS[task.taskType]) metaParts.push(TASK_TYPE_LABELS[task.taskType]);
+    if (agent) metaParts.push(`${agent.provider} · ${agent.role}`);
+    if (task.dependencies.length) metaParts.push(`${task.dependencies.length} dependance(s)`);
+    if (metaParts.length) {
+      const meta = document.createElement("div");
+      meta.className = "task-list-meta";
+      meta.textContent = metaParts.join(" · ");
+      main.appendChild(meta);
+    }
+    row.appendChild(main);
+
+    const right = document.createElement("div");
+    right.className = "task-list-right";
+    if (TASK_STATUS_BADGE_LABELS[task.status]) {
+      const badge = document.createElement("span");
+      badge.className = "task-card-status-badge";
+      badge.textContent = TASK_STATUS_BADGE_LABELS[task.status];
+      right.appendChild(badge);
+    }
+    const duration = taskRealDuration(task);
+    if (duration) {
+      const durationEl = document.createElement("span");
+      durationEl.className = "task-card-duration";
+      durationEl.innerHTML = icon("clock", "icon-sm");
+      durationEl.appendChild(document.createTextNode(duration));
+      right.appendChild(durationEl);
+    }
+    if (task.status === "failed" || task.status === "blocked") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn-ghost btn-small";
+      retryBtn.innerHTML = icon("refresh-cw", "icon-sm");
+      retryBtn.appendChild(document.createTextNode("Reprendre"));
+      retryBtn.addEventListener("click", () => retryTaskRequest(task.id, retryBtn));
+      right.appendChild(retryBtn);
+    }
+    row.appendChild(right);
+
+    taskBoardList.appendChild(row);
+  });
+}
+
+// --- Task Board : vue Dependencies ------------------------------------------
+// Resolution ID -> titre a partir des VRAIES task.dependencies[] (voir
+// taskManager.js) — aucun graphe fabrique, juste la liste reelle "cette
+// tache attend telle(s) autre(s)". Les taches sans dependance n'apparaissent
+// pas ici (rien a montrer pour elles).
+function renderTaskBoardDependencies(tasks) {
+  taskBoardDeps.innerHTML = "";
+  const withDeps = tasks.filter((t) => t.dependencies.length);
+  if (!withDeps.length) {
+    const empty = document.createElement("p");
+    empty.className = "run-panel-empty";
+    empty.textContent = "Aucune dependance entre les taches de ce run.";
+    taskBoardDeps.appendChild(empty);
+    return;
+  }
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  withDeps.forEach((task) => {
+    const row = document.createElement("div");
+    row.className = "task-deps-row";
+
+    const title = document.createElement("div");
+    title.className = "task-deps-title";
+    title.textContent = task.title;
+    row.appendChild(title);
+
+    const list = document.createElement("ul");
+    list.className = "task-deps-list";
+    task.dependencies.forEach((depId) => {
+      const dep = byId.get(depId);
+      const li = document.createElement("li");
+      li.innerHTML = icon("chevron-right", "icon-sm");
+      const text = document.createElement("span");
+      text.textContent = dep ? dep.title : "(tache inconnue)";
+      li.appendChild(text);
+      if (dep) {
+        const depStatus = document.createElement("span");
+        depStatus.className = `task-list-status task-list-status-${dep.status}`;
+        depStatus.textContent = dep.status;
+        li.appendChild(depStatus);
+      }
+      list.appendChild(li);
+    });
+    row.appendChild(list);
+    taskBoardDeps.appendChild(row);
   });
 }
 

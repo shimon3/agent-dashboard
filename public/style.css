@@ -434,7 +434,10 @@ body {
 .team-usage-summary[hidden],
 .btn-ghost[hidden],
 .btn-primary[hidden],
-.btn-danger[hidden] { display: none; }
+.btn-danger[hidden],
+.task-board-columns[hidden],
+.task-board-list[hidden],
+.task-board-deps[hidden] { display: none; }
 
 .view-page-header {
   display: flex;
@@ -945,6 +948,31 @@ body {
 
 /* --- Task Board --- */
 
+.task-board-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.task-board-tabs { display: flex; gap: 4px; background: var(--surface-secondary); padding: 3px; border-radius: var(--radius-sm); }
+.task-board-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-head);
+  font-weight: 600;
+  font-size: 0.8rem;
+  padding: 6px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.task-board-tab.active { background: var(--surface); color: var(--text-primary); box-shadow: var(--shadow-xs); }
+.task-board-tab:hover:not(.active) { color: var(--text-primary); }
+
+#taskBoardAddBtn .nav-item-soon { margin-left: 6px; }
+
 .task-board-columns {
   display: flex;
   gap: var(--space-4);
@@ -1077,6 +1105,64 @@ body {
   background: var(--accent-subtle);
   color: var(--accent);
 }
+
+/* --- Task Board : vue List --- */
+
+.task-board-list { display: flex; flex-direction: column; gap: var(--space-2); }
+.task-list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+.task-list-main { flex: 1; min-width: 0; }
+.task-list-title { color: var(--text-primary); font-weight: 600; font-size: 0.85rem; }
+.task-list-meta { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.7rem; margin-top: 2px; }
+.task-list-right { display: flex; align-items: center; gap: var(--space-3); flex-shrink: 0; }
+
+/* Statut REEL de la tache (voir taskManager.STATUSES) — coloration directe,
+   sans passer par la cle de colonne visuelle (utile ici puisqu'il n'y a pas
+   de colonnes en vue List). */
+.task-list-status {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-secondary);
+  color: var(--text-secondary);
+  text-transform: lowercase;
+  flex-shrink: 0;
+}
+.task-list-status-working, .task-list-status-review { background: var(--accent-subtle); color: var(--accent); }
+.task-list-status-completed { background: var(--success-subtle); color: var(--success); }
+.task-list-status-failed { background: var(--danger-subtle); color: var(--danger); }
+.task-list-status-blocked { background: var(--warning-subtle); color: var(--warning); }
+
+/* --- Task Board : vue Dependencies --- */
+
+.task-board-deps { display: flex; flex-direction: column; gap: var(--space-3); }
+.task-deps-row {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+.task-deps-title { color: var(--text-primary); font-weight: 600; font-size: 0.85rem; margin-bottom: 6px; }
+.task-deps-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.task-deps-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  padding-left: var(--space-2);
+}
+.task-deps-list li .icon { color: var(--text-tertiary); }
+.task-deps-list li > span:first-of-type { flex: 1; }
 
 /* --- Proposition d'equipe --- */
 

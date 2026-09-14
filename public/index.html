@@ -337,7 +337,23 @@
           <h3>Task Board</h3>
           <p class="view-section-sub" id="taskBoardCount"></p>
         </div>
+        <div class="task-board-toolbar">
+          <div class="task-board-tabs" role="tablist" aria-label="Vue du Task Board">
+            <button type="button" class="task-board-tab active" data-board-view="board" role="tab" aria-selected="true">Board</button>
+            <button type="button" class="task-board-tab" data-board-view="list" role="tab" aria-selected="false">List</button>
+            <button type="button" class="task-board-tab" data-board-view="deps" role="tab" aria-selected="false">Dependencies</button>
+          </div>
+          <!-- Aucune route d'ajout de tache n'existe encore cote serveur (voir
+               diagnostic Task Board) : emplacement prepare pour le Commit 4,
+               desactive et honnete entre-temps, jamais un bouton qui ferait
+               croire a une fonction deja branchee. -->
+          <button type="button" class="btn-ghost btn-small" id="taskBoardAddBtn" disabled aria-disabled="true" title="Bientot disponible">
+            + Add Task<span class="nav-item-soon">Coming soon</span>
+          </button>
+        </div>
         <div class="task-board-columns" id="taskBoardColumns"></div>
+        <div class="task-board-list" id="taskBoardList" hidden></div>
+        <div class="task-board-deps" id="taskBoardDeps" hidden></div>
       </section>
 
       <!-- Barre compacte "Nouvel objectif" : visible quand agents/taches
