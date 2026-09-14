@@ -434,18 +434,41 @@ function providerStatusLabel(status) {
 }
 
 // Dernier statut reel connu par provider (mis a jour uniquement par
-// setAuthStatus ci-dessous) : sert a composer le badge de la top bar sans
+// setAuthStatus ci-dessous) : sert a composer le badge top bar/sidebar sans
 // dupliquer la logique de setAuthStatus ni inventer un etat.
 const authState = { claude: "unverified", codex: "unverified" };
+
+// Resume reel partage entre la top bar et le pied de sidebar (v2.2) : un
+// seul calcul, jamais deux formulations qui pourraient diverger. "online"
+// seulement si les DEUX providers sont reellement connected — sinon un
+// compte honnete (1/2) ou un intitule neutre, jamais un mensonge.
+function providerStatusSummary() {
+  const connectedCount = ["claude", "codex"].filter((p) => authState[p] === "connected").length;
+  if (connectedCount === 2) return { text: "All Providers Online", tone: "online" };
+  if (connectedCount === 1) return { text: "1/2 Providers Online", tone: "partial" };
+  return { text: "Providers Status", tone: "offline" };
+}
+
+function applyProviderSummaryTone(dotEl, tone) {
+  if (!dotEl) return;
+  dotEl.classList.toggle("is-online", tone === "online");
+  dotEl.classList.toggle("is-partial", tone === "partial");
+}
 
 function updateTopbarProviderStatus() {
   const el = document.getElementById("topbarProviderStatus");
   if (!el) return;
-  const bothConnected = authState.claude === "connected" && authState.codex === "connected";
-  el.textContent = bothConnected
-    ? "Claude & Codex connectes"
-    : `Claude ${providerStatusLabel(authState.claude)} · Codex ${providerStatusLabel(authState.codex)}`;
-  el.classList.toggle("is-online", bothConnected);
+  const summary = providerStatusSummary();
+  el.textContent = summary.text;
+  applyProviderSummaryTone(document.getElementById("topbarProviderDot"), summary.tone);
+}
+
+function updateSidebarProviderSummary() {
+  const el = document.getElementById("sidebarProvidersSummaryText");
+  if (!el) return;
+  const summary = providerStatusSummary();
+  el.textContent = summary.text;
+  applyProviderSummaryTone(document.getElementById("sidebarProvidersSummaryDot"), summary.tone);
 }
 
 function setAuthStatus(agent, status, error, email) {
@@ -471,14 +494,20 @@ function setAuthStatus(agent, status, error, email) {
   }
 
   // Miroir dans le pied de sidebar (etape 3) : meme information, forme
-  // courte. Purement additif — n'affecte pas la logique ci-dessus.
+  // courte. Purement additif — n'affecte pas la logique ci-dessus. Couleur
+  // du point : vert = connected, orange/rouge = erreur, gris = le reste
+  // (non verifie/connexion en cours) — jamais une 4e couleur inventee.
   const sidebarStatusEl = document.getElementById(`sidebarStatus-${agent}`);
   const sidebarDotEl = document.getElementById(`sidebarDot-${agent}`);
   if (sidebarStatusEl) sidebarStatusEl.textContent = providerStatusLabel(status);
-  if (sidebarDotEl) sidebarDotEl.classList.toggle("is-online", status === "connected");
+  if (sidebarDotEl) {
+    sidebarDotEl.classList.toggle("is-online", status === "connected");
+    sidebarDotEl.classList.toggle("is-error", status === "error");
+  }
 
   authState[agent] = status;
   updateTopbarProviderStatus();
+  updateSidebarProviderSummary();
 }
 
 ["claude", "codex"].forEach((agent) => {
@@ -726,6 +755,29 @@ function fmt(n) {
   return (n || 0).toLocaleString("fr-FR");
 }
 
+// Format compact (1.15B / 128.5K...) pour le pied de sidebar (v2.2) — la
+// valeur exacte reste toujours disponible via fmt() dans l'attribut title.
+// Jamais de quota/pourcentage : uniquement une mise en forme du meme nombre
+// reel.
+// .toFixed() seul arrondit parfois mal une valeur ".5" (ex: 12.45.toFixed(1)
+// === "12.4") a cause de l'imprecision binaire des flottants (12.45 est
+// reellement stocke comme 12.44999999999999928...) : un epsilon minuscule
+// avant Math.round() corrige ce cas sans affecter les valeurs normales.
+function roundHalfUp(value, decimals) {
+  const factor = Math.pow(10, decimals);
+  const eps = value >= 0 ? 1e-9 : -1e-9;
+  return Math.round(value * factor + eps) / factor;
+}
+
+function formatCompactNumber(n) {
+  const value = n || 0;
+  const abs = Math.abs(value);
+  if (abs >= 1e9) return roundHalfUp(value / 1e9, 2).toFixed(2) + "B";
+  if (abs >= 1e6) return roundHalfUp(value / 1e6, 2).toFixed(2) + "M";
+  if (abs >= 1e3) return roundHalfUp(value / 1e3, 1).toFixed(1) + "K";
+  return fmt(value);
+}
+
 function renderUsage(usage) {
   if (!usage) return;
   const c = usage.claude || {};
@@ -745,10 +797,15 @@ function renderUsage(usage) {
   document.getElementById("usage-codex-reasoning").textContent = fmt(x.reasoning);
   document.getElementById("usage-codex-total").textContent = fmt(codexTotal);
 
-  // Bas de sidebar (v2.1) : meme total reel, jamais de quota/pourcentage —
-  // usage-tracker.js n'a aucune notion de plafond, voir diagnostic v2.1.
+  // Bas de sidebar (v2.2) : meme total reel, formate en compact (1.15B...),
+  // valeur exacte dans title — jamais de quota/pourcentage invente
+  // (usage-tracker.js n'a aucune notion de plafond, voir diagnostic v2.1).
   const sidebarTokensValue = document.getElementById("sidebarTokensValue");
-  if (sidebarTokensValue) sidebarTokensValue.textContent = fmt(claudeTotal + codexTotal);
+  if (sidebarTokensValue) {
+    const total = claudeTotal + codexTotal;
+    sidebarTokensValue.textContent = formatCompactNumber(total);
+    sidebarTokensValue.title = `${fmt(total)} tokens`;
+  }
 }
 
 document.getElementById("usageReset").addEventListener("click", async () => {

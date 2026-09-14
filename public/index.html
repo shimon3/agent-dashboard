@@ -84,11 +84,22 @@
         <button type="button" class="nav-item" data-view="history">
           <span class="nav-icon" data-icon="clock"></span>History
         </button>
+        <!-- Aucune fonction reelle derriere : visible pour la composition de
+             la maquette, mais reellement desactive — jamais une fausse page
+             (voir aria-disabled + title "Coming soon"). -->
+        <button type="button" class="nav-item" data-view="reports" disabled aria-disabled="true" title="Coming soon">
+          <span class="nav-icon" data-icon="list"></span>Reports
+          <span class="nav-item-soon">Coming soon</span>
+        </button>
       </div>
       <div class="nav-group">
         <span class="nav-group-label">System</span>
         <button type="button" class="nav-item" data-view="providers">
           <span class="nav-icon" data-icon="plug"></span>Providers
+        </button>
+        <button type="button" class="nav-item" data-view="templates" disabled aria-disabled="true" title="Coming soon">
+          <span class="nav-icon" data-icon="copy"></span>Templates
+          <span class="nav-item-soon">Coming soon</span>
         </button>
         <button type="button" class="nav-item" data-view="settings">
           <span class="nav-icon" data-icon="sliders"></span>Settings
@@ -103,15 +114,24 @@
         <span class="sidebar-footer-card-title">Tokens Usage</span>
         <span class="sidebar-footer-card-value" id="sidebarTokensValue">0</span>
       </div>
-      <div class="sidebar-footer-card">
-        <span class="sidebar-footer-card-title">Providers</span>
+      <!-- Resume reel derive de authState (voir providerStatusSummary dans
+           app.js) : "All Providers Online" seulement si les DEUX sont
+           reellement connected, sinon un etat honnete ("1/2 Providers
+           Online", "Providers Status"). Jamais invente. -->
+      <div class="sidebar-footer-card sidebar-providers-card">
+        <div class="sidebar-provider-summary">
+          <span class="dot" id="sidebarProvidersSummaryDot"></span>
+          <span id="sidebarProvidersSummaryText">Providers Status</span>
+        </div>
         <div class="sidebar-provider-row">
           <span class="dot" id="sidebarDot-claude"></span>
-          <span class="sidebar-provider-text">Claude — <span id="sidebarStatus-claude">non verifie</span></span>
+          <span class="sidebar-provider-text">Claude</span>
+          <span class="sidebar-provider-substatus" id="sidebarStatus-claude">non verifie</span>
         </div>
         <div class="sidebar-provider-row">
           <span class="dot" id="sidebarDot-codex"></span>
-          <span class="sidebar-provider-text">Codex — <span id="sidebarStatus-codex">non verifie</span></span>
+          <span class="sidebar-provider-text">Codex</span>
+          <span class="sidebar-provider-substatus" id="sidebarStatus-codex">non verifie</span>
         </div>
       </div>
     </div>
@@ -119,21 +139,29 @@
 
   <main class="app-main">
 
-    <!-- Top bar (v2.1) : contexte projet + statut providers reels + raccourci
-         Settings. Pas de selecteur multi-projet, pas de "System Healthy",
-         pas d'avatar/compte, pas de Docs/Feedback — voir diagnostic v2.1. -->
+    <!-- Top bar (v2.2) : contexte projet + statut providers reels + raccourci
+         Settings — plus haute/dense pour se rapprocher de la maquette. Pas de
+         selecteur multi-projet (un seul dossier actif dans cette app), pas de
+         "System Healthy", pas d'avatar/compte, pas de Docs/Feedback (aucune
+         fonction reelle derriere) — voir diagnostic v2.1/v2.2. -->
     <header class="app-topbar">
       <div class="app-topbar-project">
-        <span class="icon icon-sm" data-icon="home" aria-hidden="true"></span>
+        <span class="app-topbar-project-icon icon" data-icon="home" aria-hidden="true"></span>
         <div class="app-topbar-project-text">
           <strong id="topbarProjectName">—</strong>
           <span id="topbarProjectPath"></span>
         </div>
+        <!-- Purement decoratif : pas un vrai selecteur multi-projet tant que
+             cette fonction n'existe pas reellement. -->
+        <span class="app-topbar-chevron icon icon-sm" data-icon="chevron-right" aria-hidden="true"></span>
+      </div>
+      <div class="app-topbar-status">
+        <span class="dot" id="topbarProviderDot"></span>
+        <span id="topbarProviderStatus">Providers Status</span>
       </div>
       <div class="app-topbar-right">
-        <span class="app-topbar-provider-status" id="topbarProviderStatus">Providers non verifies</span>
         <button type="button" class="btn-ghost btn-small" id="topbarSettingsBtn" title="Settings">
-          <span class="icon icon-sm" data-icon="sliders"></span>
+          <span class="icon icon-sm" data-icon="sliders"></span>Settings
         </button>
       </div>
     </header>
