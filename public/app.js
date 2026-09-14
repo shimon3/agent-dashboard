@@ -1002,6 +1002,9 @@ const teamEmptyRecentActivity = document.getElementById("teamEmptyRecentActivity
 const teamComposerEl = document.getElementById("teamComposer");
 const teamComposerHeroSlot = document.getElementById("teamComposerHeroSlot");
 const teamComposerBarSlot = document.getElementById("teamComposerBarSlot");
+const teamAnalyzeBtn = document.getElementById("teamAnalyzeBtn");
+const teamGoalInputEl = document.getElementById("teamGoalInput");
+const composerLockedHint = document.getElementById("composerLockedHint");
 const runPanelActions = document.getElementById("runPanelActions");
 const teamStatAgentsValue = document.getElementById("teamStatAgentsValue");
 const teamStatAgentsSub = document.getElementById("teamStatAgentsSub");
@@ -1179,11 +1182,20 @@ function badgeToneForStatus(status) {
   return "";
 }
 
-document.getElementById("teamAnalyzeBtn").addEventListener("click", async () => {
-  const goal = document.getElementById("teamGoalInput").value.trim();
+// Vrai garde-fou (voir renderTeamState) : une equipe deja "planning"/
+// "executing" bloque reellement /api/team/start cote serveur (memes deux
+// statuts, ACTIVE_RUN_STATUSES) — le bouton est desactive tant que c'est le
+// cas, jamais juste pendant l'appel reseau ci-dessous.
+function isComposerLocked() {
+  const run = latestTeamState && latestTeamState.run;
+  return !!run && ["planning", "executing"].includes(run.status);
+}
+
+teamAnalyzeBtn.addEventListener("click", async () => {
+  if (teamAnalyzeBtn.disabled) return;
+  const goal = teamGoalInputEl.value.trim();
   if (!goal) return;
-  const btn = document.getElementById("teamAnalyzeBtn");
-  btn.disabled = true;
+  teamAnalyzeBtn.disabled = true;
   teamProposalSection.hidden = true;
   try {
     const res = await fetch("/api/team/analyze", {
@@ -1200,8 +1212,32 @@ document.getElementById("teamAnalyzeBtn").addEventListener("click", async () => 
   } catch (err) {
     showError("Erreur de connexion au serveur.");
   } finally {
-    btn.disabled = false;
+    // Ne reactive jamais un envoi qui doit rester bloque (run devenu actif
+    // entre-temps) — voir isComposerLocked().
+    teamAnalyzeBtn.disabled = isComposerLocked();
   }
+});
+
+// Raccourcis "Ask the team" : preremplissent le VRAI champ #teamGoalInput
+// avec une intention realiste, sans jamais envoyer a la place de
+// l'utilisateur — le meme pipeline reel (/api/team/analyze -> proposition ->
+// /api/team/start) reste declenche uniquement par "Envoyer", relu/editable
+// avant depart.
+const GOAL_PRESETS = {
+  feature: "Planifie et implemente une nouvelle fonctionnalite pour ce projet.",
+  fix: "Corrige le probleme ou le bug rencontre dans ce projet.",
+  tests: "Lance la suite de tests du projet et corrige ce qui echoue.",
+  improve: "Ameliore la qualite et la structure du code existant, sans changer son comportement.",
+  security: "Revois la securite du code et corrige les failles trouvees.",
+  docs: "Met a jour la documentation du projet pour refleter l'etat actuel du code.",
+};
+document.querySelectorAll(".quick-action-chip[data-goal-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const preset = GOAL_PRESETS[btn.dataset.goalPreset];
+    if (!preset) return;
+    teamGoalInputEl.value = preset;
+    teamGoalInputEl.focus();
+  });
 });
 
 function renderTeamProposal(proposalId, proposal) {
@@ -1546,6 +1582,17 @@ function renderTeamState(state) {
   placeComposer(isEmpty);
   if (isEmpty) renderTeamEmptyRecent(state);
 
+  // "Ask the team" pendant un run deja actif : le VRAI garde-fou serveur
+  // (teamService.start -> TEAM_ALREADY_RUNNING) ne bloque qu'au lancement de
+  // la proposition, pas a l'analyse elle-meme — desactiver l'envoi ici evite
+  // de faire croire que ca ajoute une tache au run en cours (aucune API ne
+  // fait ca, voir diagnostic) ET evite un appel LLM reel pour un plan
+  // qu'on ne pourrait de toute facon pas lancer. Memes statuts EXACTS que
+  // ACTIVE_RUN_STATUSES cote serveur — jamais une regle inventee ici.
+  const runLocksComposer = hasRun && ["planning", "executing"].includes(run.status);
+  teamAnalyzeBtn.disabled = runLocksComposer;
+  composerLockedHint.hidden = !runLocksComposer;
+
   renderTeamMetrics(state);
   renderTeamUsageSummary(state.usage);
   renderTeamAgents(agents, tasks);
@@ -1565,7 +1612,7 @@ function renderTeamState(state) {
 function placeComposer(isEmpty) {
   const target = isEmpty ? teamComposerHeroSlot : teamComposerBarSlot;
   if (teamComposerEl.parentElement !== target) target.appendChild(teamComposerEl);
-  teamComposerEl.classList.toggle("is-compact", !isEmpty);
+  teamComposerEl.classList.toggle("is-bar", !isEmpty);
 }
 
 teamNewObjectiveBtn.addEventListener("click", () => {

@@ -437,7 +437,8 @@ body {
 .btn-danger[hidden],
 .task-board-columns[hidden],
 .task-board-list[hidden],
-.task-board-deps[hidden] { display: none; }
+.task-board-deps[hidden],
+.composer-locked-hint[hidden] { display: none; }
 
 .view-page-header {
   display: flex;
@@ -666,47 +667,64 @@ body {
   flex-wrap: wrap;
 }
 
-/* --- Composer compact ("Nouvel objectif", etape densification v2) --------
-   Meme element (#teamComposer, memes champs reels), deplace par JS entre
-   #teamComposerHeroSlot (etat vide, presentation pleine carte ci-dessus,
-   inchangee) et #teamComposerBarSlot (equipe/taches deja existantes) — voir
-   placeComposer() dans app.js. */
+/* --- "Ask the team" (etape Task Board Workspace) --------------------------
+   Meme element (#teamComposer, memes champs reels : #teamGoalInput,
+   #teamAnalyzeBtn, role-picker), deplace par JS entre #teamComposerHeroSlot
+   (etat vide, presentation pleine carte) et #teamComposerBarSlot (sous le
+   Task Board, une fois agents/taches existants) — voir placeComposer() dans
+   app.js. Les deux emplacements restent une grande carte lisible : ce n'est
+   plus une barre compressee (v2), la place ne manque plus une fois le Task
+   Board repositionne au-dessus. */
 .composer-bar-icon { display: none; }
 
-.composer.is-compact {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-}
-.composer.is-compact .composer-title,
-.composer.is-compact .composer-label,
-.composer.is-compact .role-picker-label { display: none; }
-.composer.is-compact .composer-bar-icon {
-  display: flex;
-  color: var(--text-tertiary);
-  flex-shrink: 0;
-}
-.composer.is-compact textarea#teamGoalInput {
-  flex: 1;
-  min-height: 40px;
-  max-height: 80px;
-  padding: 10px var(--space-3);
-  resize: none;
-}
-.composer.is-compact .composer-controls {
-  margin-top: 0;
-  flex-shrink: 0;
-  flex-wrap: nowrap;
-}
+.composer.is-bar .composer-label { display: none; }
 
-/* Composer embarque dans la carte hero (etat EMPTY) : pas de double cadre. */
+/* Verrouillage reel (voir isComposerLocked dans app.js) : visible
+   uniquement quand /api/team/start refuserait reellement un nouveau run
+   (meme run planning/executing affiche au-dessus dans Task Board). */
+.composer-locked-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--warning-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+  color: var(--warning);
+}
+.composer-locked-hint .icon { flex-shrink: 0; margin-top: 1px; }
+
+.composer-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.quick-action-chip {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
+  font-family: var(--font-head);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.quick-action-chip:hover { border-color: var(--accent); color: var(--accent); }
+
+/* Composer embarque dans la carte hero (etat EMPTY) : pas de double cadre,
+   pas de double titre ("Build with your AI Team" du hero suffit deja). */
 #teamComposerHeroSlot .composer {
   border: none;
   box-shadow: none;
   padding: 0;
   background: transparent;
 }
+#teamComposerHeroSlot .composer-title { display: none; }
 
 /* --- Etat EMPTY : hero + Recent Runs/Recent Activity ---------------------- */
 
@@ -1980,15 +1998,7 @@ body {
   .composer-controls { flex-direction: column; align-items: stretch; }
   .composer-controls .btn-primary { width: 100%; justify-content: center; }
   .role-picker { flex-wrap: wrap; }
-
-  /* Barre "objectif" compacte (bas de la vue Team) : empilee sur mobile —
-     le textarea horizontal devient trop etroit pour rester lisible a cote
-     des pills + bouton (voir .composer.is-compact plus haut, geometrie
-     pensee pour desktop/tablette). */
-  .composer.is-compact { flex-direction: column; align-items: stretch; gap: var(--space-2); }
-  .composer.is-compact .composer-bar-icon { display: none; }
-  .composer.is-compact textarea#teamGoalInput { flex: none; width: 100%; }
-  .composer.is-compact .composer-controls { flex-direction: row; flex-wrap: wrap; }
+  .composer-quick-actions { flex-direction: column; align-items: stretch; }
 
   .chat-input-row { flex-direction: column; }
   .chat-input-row .btn-primary { width: 100%; justify-content: center; }

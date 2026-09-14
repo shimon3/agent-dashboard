@@ -356,15 +356,23 @@
         <div class="task-board-deps" id="taskBoardDeps" hidden></div>
       </section>
 
-      <!-- Barre compacte "Nouvel objectif" : visible quand agents/taches
-           existent deja (le composer y est deplace par JS). -->
+      <!-- Barre "Ask the team" : visible quand agents/taches existent deja
+           (le composer y est deplace par JS, sous le Task Board). -->
       <div id="teamComposerBarSlot"></div>
 
       <section class="composer" id="teamComposer">
-        <h3 class="composer-title">Nouvel objectif</h3>
+        <h3 class="composer-title">Ask the team</h3>
         <label class="composer-label" for="teamGoalInput">Objectif global a atteindre</label>
         <span class="icon composer-bar-icon" data-icon="zap" aria-hidden="true"></span>
-        <textarea id="teamGoalInput" rows="3" placeholder="ex: ajoute l'authentification, corrige le build, lance les tests..."></textarea>
+        <textarea id="teamGoalInput" rows="3" placeholder="Ask the team something... (ex: ajoute l'authentification, corrige le build, lance les tests...)"></textarea>
+        <!-- Vrai garde-fou (voir isComposerLocked/renderTeamState dans
+             app.js) : /api/team/start refuse reellement un second run tant
+             que celui-ci est planning/executing — jamais laisser croire que
+             ceci ajoute une tache au run affiche au-dessus. -->
+        <p class="composer-locked-hint" id="composerLockedHint" hidden>
+          <span class="icon icon-sm" data-icon="alert-triangle"></span>
+          Une equipe travaille deja sur ce projet — attends la fin du run (ou arrete-le) avant d'envoyer un nouvel objectif.
+        </p>
         <div class="composer-controls">
           <div class="role-picker">
             <span class="role-picker-label">Qui analyse ?</span>
@@ -373,7 +381,18 @@
               <button type="button" class="pill pill-codex" data-planner="codex">Codex</button>
             </div>
           </div>
-          <button id="teamAnalyzeBtn" class="btn-primary">Analyser</button>
+          <button id="teamAnalyzeBtn" class="btn-primary">Envoyer</button>
+        </div>
+        <!-- Raccourcis reels (voir GOAL_PRESETS dans app.js) : preremplissent
+             #teamGoalInput, meme pipeline /api/team/analyze -> proposition ->
+             /api/team/start — jamais une action a part. -->
+        <div class="composer-quick-actions">
+          <button type="button" class="quick-action-chip" data-goal-preset="feature">Plan new feature</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="fix">Fix an issue</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="tests">Run tests</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="improve">Improve code</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="security">Review security</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="docs">Update documentation</button>
         </div>
       </section>
     </div>
