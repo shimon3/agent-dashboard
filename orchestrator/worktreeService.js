@@ -122,13 +122,22 @@ async function inspectRepository(projectDir) {
   const hasUntracked = statusLines.some((l) => l.startsWith("??"));
 
   // Marqueurs de fichiers standards de Git (pas une commande a part) :
-  // presents des qu'un merge/rebase est en cours, quel que soit l'etat du
-  // working tree par ailleurs.
+  // presents des qu'un merge/rebase/cherry-pick est en cours, quel que soit
+  // l'etat du working tree par ailleurs. Applique aussi bien au depot
+  // principal qu'a un worktree lie : chacun a son PROPRE git-dir (voir
+  // gitDir ci-dessus, resolu via --git-dir depuis CE cwd), donc ces
+  // marqueurs refletent toujours l'etat reel de CE worktree precis — jamais
+  // celui d'un autre worktree du meme depot.
   let mergeInProgress = false;
   let rebaseInProgress = false;
+  let cherryPickInProgress = false;
   if (gitDir) {
     mergeInProgress = fs.existsSync(path.join(gitDir, "MERGE_HEAD"));
     rebaseInProgress = fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"));
+    // P1.5C1 : necessaire pour refuser toute operation (commit Dashboard,
+    // cherry-pick vers main) tant qu'un cherry-pick precedent n'a pas ete
+    // proprement conclu/abandonne (voir cherryPickIntoMain/abortCherryPick).
+    cherryPickInProgress = fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"));
   }
 
   return {
@@ -142,6 +151,7 @@ async function inspectRepository(projectDir) {
     hasUntracked,
     mergeInProgress,
     rebaseInProgress,
+    cherryPickInProgress,
   };
 }
 
@@ -434,6 +444,260 @@ function isValidExecutionDir(dir) {
   }
 }
 
+// --- P1.5C1 : primitives d'integration controlee (LECTURE + commit du ----
+//     worktree + cherry-pick vers main) — RIEN ici n'est branche sur
+//     teamService/taskManager (voir l'audit P1.5C Phase 1) : ce ne sont que
+//     des primitives Git surete, testees isolement. Aucune politique
+//     d'integration automatique, aucun cleanup, aucune decision sur les
+//     commits crees par un agent (voir inspectTaskWorktreeGitState) —
+//     seulement de quoi construire cette politique plus tard en toute
+//     confiance.
+
+// SHA-1 complet uniquement (40 hex) : jamais une forme abregee, un nom de
+// branche, un tag, ou "HEAD~1" — aucune ambiguite possible sur CE commit
+// precis. Codex/Claude ne fournissent jamais ce SHA directement a ces
+// fonctions (aucun branchement teamService dans cette phase) ; cette
+// validation protege le futur appelant contre lui-meme autant que contre un
+// texte LLM qui s'y glisserait par erreur.
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function isValidCommitSha(sha) {
+  return typeof sha === "string" && COMMIT_SHA_RE.test(sha);
+}
+
+// Etat Git REEL d'un worktree de tache, en lecture seule — jamais de
+// mutation. Combine et reutilise integralement inspectWorktree (source de
+// verite Git sur "ce chemin est-il un worktree enregistre") et
+// inspectRepository (etat factuel scope au worktree lui-meme, qui a son
+// PROPRE git-dir — merge/rebase/cherry-pick y sont donc detectes
+// correctement, independamment du depot principal).
+//
+// commitsSinceBase / agentCreatedCommits : constate SEULEMENT si baseCommit
+// est un ANCETRE reel de HEAD (verifie via merge-base --is-ancestor, jamais
+// suppose) — un HEAD qui a diverge de baseCommit d'une autre facon (branche
+// changee, historique reecrit dans le worktree...) est un etat DIFFERENT
+// (HEAD_DIVERGED_FROM_BASE), jamais confondu avec "l'agent a commite
+// normalement au-dessus de la base".
+async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot }) {
+  const root = worktreesRoot || defaultWorktreesRoot();
+  const realRoot = ensureRoot(root);
+  const containment = isPathContained(realRoot, worktreePath);
+  if (!containment.ok) return { ok: false, code: containment.code };
+  const resolvedWorktreePath = containment.path;
+
+  const registration = await inspectWorktree({ projectDir, worktreePath: resolvedWorktreePath });
+  if (!registration.ok) return registration;
+  if (!registration.registered) return { ok: false, code: "NOT_A_REGISTERED_WORKTREE" };
+  if (!registration.existsOnDisk) return { ok: false, code: "WORKTREE_MISSING_ON_DISK" };
+
+  const info = await inspectRepository(resolvedWorktreePath);
+  if (!info.isGitRepo) return { ok: false, code: "WORKTREE_NOT_GIT" };
+
+  // Ordre delibere (meme principe que evaluateCreateSupport, P1.5A) : un
+  // rebase EN COURS detache aussi HEAD/change la branche apparente —
+  // signaler REBASE_IN_PROGRESS est plus actionnable que UNEXPECTED_BRANCH
+  // dans ce cas, jamais l'inverse.
+  if (info.mergeInProgress) return { ok: false, code: "MERGE_IN_PROGRESS" };
+  if (info.rebaseInProgress) return { ok: false, code: "REBASE_IN_PROGRESS" };
+  if (info.cherryPickInProgress) return { ok: false, code: "CHERRY_PICK_IN_PROGRESS" };
+
+  const actualBranch = registration.entry.branch;
+  if (branchName && actualBranch !== branchName) {
+    return { ok: false, code: "UNEXPECTED_BRANCH", actualBranch, expectedBranch: branchName };
+  }
+  if (!info.head) return { ok: false, code: "NO_HEAD_COMMIT" };
+
+  let commitsSinceBase = 0;
+  let agentCreatedCommits = false;
+  if (baseCommit && info.head !== baseCommit) {
+    const ancestry = await runGit(["merge-base", "--is-ancestor", baseCommit, "HEAD"], { cwd: resolvedWorktreePath });
+    if (ancestry.code !== 0) {
+      return { ok: false, code: "HEAD_DIVERGED_FROM_BASE", head: info.head, baseCommit };
+    }
+    const countRes = await runGit(["rev-list", "--count", `${baseCommit}..HEAD`], { cwd: resolvedWorktreePath });
+    commitsSinceBase = countRes.code === 0 ? parseInt(countRes.stdout, 10) || 0 : 0;
+    agentCreatedCommits = commitsSinceBase > 0;
+  }
+
+  const statusRes = await runGit(["status", "--porcelain=v1"], { cwd: resolvedWorktreePath });
+  const lines = statusRes.code === 0 ? statusRes.stdout.split("\n").filter(Boolean) : [];
+  let additions = 0;
+  let deletions = 0;
+  let trackedModifications = 0;
+  let untracked = 0;
+  for (const line of lines) {
+    const code = line.slice(0, 2);
+    if (code.startsWith("??")) untracked++;
+    else if (code.includes("A")) additions++;
+    else if (code.includes("D")) deletions++;
+    else if (code.includes("M")) trackedModifications++;
+  }
+
+  return {
+    ok: true,
+    worktreePath: resolvedWorktreePath,
+    branch: actualBranch,
+    head: info.head,
+    baseCommit: baseCommit || null,
+    commitsSinceBase,
+    // Etat structure demande par l'audit P1.5C : jamais decide/agi ici,
+    // seulement rapporte. Voir commitWorktreeChanges pour la seule
+    // consequence actuelle (refus explicite, aucune politique adoptee).
+    gitState: agentCreatedCommits ? "AGENT_CREATED_COMMITS" : "BASE",
+    clean: lines.length === 0,
+    trackedModifications,
+    additions,
+    deletions,
+    untracked,
+  };
+}
+
+// Cree le commit Dashboard dans un worktree DEJA valide (voir
+// inspectTaskWorktreeGitState ci-dessus, appelee integralement ici — jamais
+// une seconde logique de validation qui pourrait diverger). Message de
+// commit construit UNIQUEMENT a partir de shortId(taskId) (deja valide
+// serveur, voir buildBranchName) — jamais un texte LLM (goal/titre/prompt)
+// comme element de la commande.
+//
+// "git add -A" execute avec cwd=worktreePath (jamais un chemin en argument
+// distinct) : un worktree lie est un checkout physiquement separe avec sa
+// PROPRE racine et son PROPRE index — Git ne peut structurellement pas
+// suivre un chemin hors de cette racine avec cette commande, quel que soit
+// le contenu du disque a cote (verifie par test, voir
+// test/worktreeService.test.js).
+async function commitWorktreeChanges({ projectDir, worktreePath, branchName, baseCommit, taskId, worktreesRoot }) {
+  if (!isValidRunOrTaskId(taskId)) return { ok: false, code: "INVALID_TASK_ID" };
+
+  const inspection = await inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot });
+  if (!inspection.ok) return inspection;
+
+  // P1.5C1 ne choisit PAS encore de politique pour des commits crees par
+  // l'agent (voir l'audit) : ni commit Dashboard par-dessus, ni integration,
+  // ni reecriture — un refus structure explicite, jamais un silence ni une
+  // action par defaut.
+  if (inspection.gitState === "AGENT_CREATED_COMMITS") {
+    return {
+      ok: false,
+      code: "AGENT_CREATED_COMMITS",
+      commitsSinceBase: inspection.commitsSinceBase,
+      head: inspection.head,
+    };
+  }
+
+  if (inspection.clean) {
+    return { ok: true, noChanges: true };
+  }
+
+  const addRes = await runGit(["add", "-A"], { cwd: inspection.worktreePath });
+  if (addRes.code !== 0) return { ok: false, code: "GIT_ADD_FAILED", message: addRes.stderr || addRes.stdout };
+
+  const message = `Agent Dashboard task ${shortId(taskId)}`;
+  const commitRes = await runGit(["commit", "-m", message], { cwd: inspection.worktreePath });
+  if (commitRes.code !== 0) return { ok: false, code: "GIT_COMMIT_FAILED", message: commitRes.stderr || commitRes.stdout };
+
+  // SHA reel RELU via Git (jamais parse depuis la sortie texte de "commit",
+  // dont le format n'est pas un contrat stable) — meme discipline que
+  // createWorktree (baseCommit vient toujours de rev-parse, jamais devine).
+  const headRes = await runGit(["rev-parse", "HEAD"], { cwd: inspection.worktreePath });
+  if (headRes.code !== 0 || !isValidCommitSha(headRes.stdout)) {
+    return { ok: false, code: "COMMIT_SHA_UNREADABLE" };
+  }
+
+  return { ok: true, noChanges: false, commitSha: headRes.stdout };
+}
+
+// Primitive READ-ONLY de revalidation du depot principal avant toute
+// integration — IMPORTANT (voir l'audit) : HEAD != baseCommit d'une tache
+// n'est PAS verifie ici et n'est PAS une erreur — une autre tache a pu etre
+// integree entre-temps, c'est le cas normal que P1.5C2 doit gerer, jamais
+// une raison de refuser a ce niveau.
+async function inspectMainIntegrationState({ projectDir, expectedBranch }) {
+  const info = await inspectRepository(projectDir);
+  if (!info.isGitRepo) return { ok: false, code: "NOT_GIT_REPOSITORY" };
+  // Ordre delibere, meme principe que evaluateCreateSupport/
+  // inspectTaskWorktreeGitState : un merge/rebase/cherry-pick EN COURS
+  // laisse presque toujours le working tree "dirty" (fichiers en conflit
+  // non resolus) — verifier ces causes plus specifiques AVANT le simple
+  // dirty evite de masquer la vraie raison derriere WORKTREE_DIRTY.
+  if (info.mergeInProgress) return { ok: false, code: "MERGE_IN_PROGRESS" };
+  if (info.rebaseInProgress) return { ok: false, code: "REBASE_IN_PROGRESS" };
+  if (info.cherryPickInProgress) return { ok: false, code: "CHERRY_PICK_IN_PROGRESS" };
+  if (info.detached) return { ok: false, code: "DETACHED_HEAD" };
+  if (expectedBranch && info.branch !== expectedBranch) {
+    return { ok: false, code: "UNEXPECTED_BRANCH", actualBranch: info.branch, expectedBranch };
+  }
+  if (info.dirty || info.hasUntracked) return { ok: false, code: "WORKTREE_DIRTY" };
+  return { ok: true, head: info.head, branch: info.branch };
+}
+
+// Cherry-pick CONTROLE d'un commit REEL et deja valide vers le depot
+// principal. N'accepte jamais un texte LLM, un nom de branche, ou une
+// revision relative : uniquement un SHA-1 complet, verifie EXISTANT comme
+// objet commit reel (git cat-file) avant toute mutation. "-x" (jamais omis)
+// laisse une trace verifiable ("cherry picked from commit ...") dans le
+// message final — coherent avec le principe "Agent Dashboard reste
+// proprietaire et tracable du lifecycle Git".
+async function cherryPickIntoMain({ projectDir, commitSha, expectedBranch }) {
+  if (!isValidCommitSha(commitSha)) return { ok: false, code: "INVALID_COMMIT_SHA" };
+
+  const validation = await inspectMainIntegrationState({ projectDir, expectedBranch });
+  if (!validation.ok) return validation;
+
+  const exists = await runGit(["cat-file", "-e", `${commitSha}^{commit}`], { cwd: projectDir });
+  if (exists.code !== 0) return { ok: false, code: "COMMIT_NOT_FOUND" };
+
+  const res = await runGit(["cherry-pick", "-x", commitSha], { cwd: projectDir });
+  if (res.code !== 0) {
+    const gitDirRes = await runGit(["rev-parse", "--git-dir"], { cwd: projectDir });
+    const gitDir = gitDirRes.code === 0 ? path.resolve(projectDir, gitDirRes.stdout) : null;
+    const conflict = gitDir ? fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD")) : false;
+    // Jamais resolu ici (pas de --continue/--skip/reecriture) : un conflit
+    // remonte tel quel, a traiter exclusivement via abortCherryPick.
+    return { ok: false, code: conflict ? "CHERRY_PICK_CONFLICT" : "CHERRY_PICK_FAILED", message: res.stderr || res.stdout };
+  }
+
+  const headRes = await runGit(["rev-parse", "HEAD"], { cwd: projectDir });
+  if (headRes.code !== 0 || !isValidCommitSha(headRes.stdout)) {
+    return { ok: false, code: "COMMIT_SHA_UNREADABLE" };
+  }
+  return { ok: true, newHead: headRes.stdout };
+}
+
+// SEUL mecanisme de recuperation autorise apres un conflit (voir l'entete du
+// fichier : jamais reset --hard/checkout ./clean -fd). Verifie ENSUITE,
+// via de vraies commandes Git (jamais suppose depuis le seul code de
+// sortie de --abort), que le depot est reellement revenu a son etat propre
+// d'avant le cherry-pick — un abort qui echoue ou laisse une trace ne doit
+// JAMAIS declencher une seconde tentative automatique de reparation.
+async function abortCherryPick({ projectDir }) {
+  const gitDirRes = await runGit(["rev-parse", "--git-dir"], { cwd: projectDir });
+  if (gitDirRes.code !== 0) return { ok: false, code: "NOT_GIT_REPOSITORY" };
+  const gitDir = path.resolve(projectDir, gitDirRes.stdout);
+
+  if (!fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) {
+    return { ok: false, code: "NO_CHERRY_PICK_IN_PROGRESS" };
+  }
+
+  const abortRes = await runGit(["cherry-pick", "--abort"], { cwd: projectDir });
+
+  const stillPresent = fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"));
+  const statusRes = await runGit(["status", "--porcelain=v1"], { cwd: projectDir });
+  const mainClean = statusRes.code === 0 && statusRes.stdout.trim() === "";
+  const headRes = await runGit(["rev-parse", "HEAD"], { cwd: projectDir });
+
+  if (abortRes.code !== 0 || stillPresent || !mainClean) {
+    return {
+      ok: false,
+      code: "CHERRY_PICK_ABORT_FAILED",
+      message: abortRes.stderr || abortRes.stdout,
+      cherryPickHeadStillPresent: stillPresent,
+      mainClean,
+    };
+  }
+
+  return { ok: true, head: headRes.code === 0 ? headRes.stdout : null, mainClean: true };
+}
+
 module.exports = {
   BRANCH_PREFIX,
   isValidRunOrTaskId,
@@ -441,6 +705,7 @@ module.exports = {
   shortId,
   buildBranchName,
   isValidBranchName,
+  isValidCommitSha,
   runGit,
   inspectRepository,
   checkSupport,
@@ -453,4 +718,9 @@ module.exports = {
   deleteBranch,
   resolveExecutionDir,
   isValidExecutionDir,
+  inspectTaskWorktreeGitState,
+  commitWorktreeChanges,
+  inspectMainIntegrationState,
+  cherryPickIntoMain,
+  abortCherryPick,
 };

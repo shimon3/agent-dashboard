@@ -28,6 +28,12 @@ function initRepoWithCommit(dir) {
   git(["init", "-q"], dir);
   git(["config", "user.email", "test@example.com"], dir);
   git(["config", "user.name", "Test"], dir);
+  // Desactive toute conversion de fin de ligne : sans ca, un contenu ecrit
+  // avec \n peut etre relu en \r\n selon la config Git globale de la
+  // machine (core.autocrlf), ce qui casserait des comparaisons de contenu
+  // EXACT (voir les tests d'integration P1.5C1) sans rapport avec les
+  // primitives elles-memes.
+  git(["config", "core.autocrlf", "false"], dir);
   fs.writeFileSync(path.join(dir, "README.md"), "hello\n", "utf8");
   git(["add", "."], dir);
   git(["commit", "-q", "-m", "initial"], dir);
@@ -65,6 +71,75 @@ function makeConflictedRebase(dir) {
   git(["commit", "-qam", "conflit master"], dir);
   git(["checkout", "-q", "branche-a"], dir);
   git(["rebase", "master"], dir); // echoue avec un conflit, rebase reste en cours
+}
+
+// --- P1.5C1 : helpers pour les primitives d'integration ---------------------
+
+// Cree un vrai worktree de tache (via la primitive reelle deja testee plus
+// haut) pour servir de fixture aux tests d'integration — jamais reimplemente
+// a la main, reutilise createWorktree tel quel.
+async function makeTaskWorktree(projectDir, t) {
+  const result = await worktreeService.createWorktree({
+    projectDir,
+    projectId: randomProjectId(),
+    runId: crypto.randomUUID(),
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, true, `creation du worktree de fixture a echoue: ${JSON.stringify(result)}`);
+  return result;
+}
+
+// Provoque un merge/rebase EN COURS a l'interieur d'un worktree DEJA
+// checkout sur sa propre branche agent-dashboard/... — jamais "master"
+// (deja checkout dans le depot principal, Git refuserait un second
+// checkout de la meme branche). Cree deux branches TEMPORAIRES locales au
+// worktree, jamais utilisees ailleurs.
+function makeConflictedMergeInWorktree(dir, trackedFile) {
+  const original = git(["rev-parse", "--abbrev-ref", "HEAD"], dir).stdout;
+  git(["checkout", "-qb", "wt-merge-a", "HEAD"], dir);
+  fs.writeFileSync(path.join(dir, trackedFile), "version a\n", "utf8");
+  git(["commit", "-qam", "conflit a"], dir);
+  git(["checkout", "-q", original], dir);
+  fs.writeFileSync(path.join(dir, trackedFile), "version b\n", "utf8");
+  git(["commit", "-qam", "conflit b"], dir);
+  git(["merge", "wt-merge-a"], dir); // echoue avec un conflit, merge reste en cours
+}
+
+function makeConflictedRebaseInWorktree(dir, trackedFile) {
+  const original = git(["rev-parse", "--abbrev-ref", "HEAD"], dir).stdout;
+  git(["checkout", "-qb", "wt-rebase-a", "HEAD"], dir);
+  fs.writeFileSync(path.join(dir, trackedFile), "version a\n", "utf8");
+  git(["commit", "-qam", "conflit a"], dir);
+  git(["checkout", "-q", original], dir);
+  fs.writeFileSync(path.join(dir, trackedFile), "version b\n", "utf8");
+  git(["commit", "-qam", "conflit b"], dir);
+  git(["checkout", "-q", "wt-rebase-a"], dir);
+  git(["rebase", original], dir); // echoue avec un conflit, rebase reste en cours
+}
+
+// Laisse un VRAI CHERRY_PICK_HEAD dans targetDir : cree une branche
+// TEMPORAIRE locale (jamais utilisee ailleurs) a partir de la MEME base que
+// la branche actuelle de targetDir, y commite une modification, revient sur
+// la branche d'origine, y commite une modification INCOMPATIBLE du meme
+// fichier, puis cherry-picke le commit de la branche temporaire — garantit
+// une VRAIE divergence (un simple commit lineaire sur le meme historique ne
+// produirait aucun conflit, Git le detecterait comme deja applique).
+function provokeCherryPickConflict(targetDir, trackedFile) {
+  const original = git(["rev-parse", "--abbrev-ref", "HEAD"], targetDir).stdout;
+  const base = git(["rev-parse", "HEAD"], targetDir).stdout;
+
+  git(["checkout", "-qb", "cp-conflict-source", base], targetDir);
+  fs.writeFileSync(path.join(targetDir, trackedFile), "version source conflictuelle\n", "utf8");
+  git(["commit", "-qam", "conflit source"], targetDir);
+  const sourceSha = git(["rev-parse", "HEAD"], targetDir).stdout;
+  git(["checkout", "-q", original], targetDir);
+
+  fs.writeFileSync(path.join(targetDir, trackedFile), "version cible conflictuelle\n", "utf8");
+  git(["commit", "-qam", "conflit cible"], targetDir);
+
+  const res = git(["cherry-pick", sourceSha], targetDir);
+  return { sourceSha, res };
 }
 
 test.beforeEach((t) => {
@@ -544,4 +619,475 @@ test("isValidExecutionDir : uniquement un dossier absolu existant", (t) => {
   const file = path.join(dir, "fichier.txt");
   fs.writeFileSync(file, "x", "utf8");
   assert.equal(worktreeService.isValidExecutionDir(file), false); // un fichier n'est pas un dossier
+});
+
+// =============================================================================
+// P1.5C1 — primitives d'integration controlee. AUCUN branchement teamService
+// ici (voir l'audit P1.5C Phase 1) : uniquement les primitives Git elles-memes,
+// contre de vrais depots temporaires.
+// =============================================================================
+
+// --- inspectTaskWorktreeGitState ---------------------------------------------
+
+test("inspectTaskWorktreeGitState : worktree propre, HEAD == baseCommit -> gitState BASE", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  const info = await worktreeService.inspectTaskWorktreeGitState({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(info.ok, true);
+  assert.equal(info.gitState, "BASE");
+  assert.equal(info.clean, true);
+  assert.equal(info.commitsSinceBase, 0);
+  assert.equal(info.trackedModifications, 0);
+  assert.equal(info.additions, 0);
+  assert.equal(info.deletions, 0);
+  assert.equal(info.untracked, 0);
+  assert.equal(info.branch, wt.branchName);
+  assert.equal(info.head, wt.baseCommit);
+});
+
+test("inspectTaskWorktreeGitState : modification d'un fichier suivi detectee (trackedModifications)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "README.md"), "modifie\n", "utf8");
+  const info = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(info.clean, false);
+  assert.equal(info.trackedModifications, 1);
+  assert.equal(info.additions, 0);
+  assert.equal(info.untracked, 0);
+});
+
+test("inspectTaskWorktreeGitState : fichier ajoute non suivi detecte (untracked)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "nouveau.txt"), "x", "utf8");
+  const info = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(info.clean, false);
+  assert.equal(info.untracked, 1);
+  assert.equal(info.trackedModifications, 0);
+});
+
+test("inspectTaskWorktreeGitState : suppression d'un fichier suivi detectee (deletions)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.unlinkSync(path.join(wt.worktreePath, "README.md"));
+  const info = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(info.clean, false);
+  assert.equal(info.deletions, 1);
+});
+
+test("inspectTaskWorktreeGitState : plusieurs modifications simultanees, chaque compteur correct", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "README.md"), "modifie\n", "utf8"); // modification
+  fs.writeFileSync(path.join(wt.worktreePath, "nouveau1.txt"), "a", "utf8"); // untracked
+  fs.writeFileSync(path.join(wt.worktreePath, "nouveau2.txt"), "b", "utf8"); // untracked
+  const info = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(info.trackedModifications, 1);
+  assert.equal(info.untracked, 2);
+  assert.equal(info.clean, false);
+});
+
+test("inspectTaskWorktreeGitState : branche inattendue -> refus explicite (UNEXPECTED_BRANCH)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  const result = await worktreeService.inspectTaskWorktreeGitState({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: "agent-dashboard/aaaaaaaa/bbbbbbbb",
+    baseCommit: wt.baseCommit,
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "UNEXPECTED_BRANCH");
+  assert.equal(result.actualBranch, wt.branchName);
+});
+
+test("inspectTaskWorktreeGitState : merge EN COURS dans le worktree -> refus (priorite sur UNEXPECTED_BRANCH)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  makeConflictedMergeInWorktree(wt.worktreePath, "README.md");
+  const result = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "MERGE_IN_PROGRESS");
+});
+
+test("inspectTaskWorktreeGitState : rebase EN COURS dans le worktree -> refus", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  makeConflictedRebaseInWorktree(wt.worktreePath, "README.md");
+  const result = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "REBASE_IN_PROGRESS");
+});
+
+test("inspectTaskWorktreeGitState : cherry-pick DEJA EN COURS dans le worktree -> refus", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  const { res } = provokeCherryPickConflict(wt.worktreePath, "README.md");
+  assert.notEqual(res.code, 0); // confirme que le conflit a bien eu lieu
+  const result = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "CHERRY_PICK_IN_PROGRESS");
+});
+
+// --- commitWorktreeChanges ----------------------------------------------------
+
+test("commitWorktreeChanges : cree un commit reel, SHA verifie par Git, contenu exact, worktree clean ensuite", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu reel", "utf8");
+  const taskId = crypto.randomUUID();
+
+  const result = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId,
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.noChanges, false);
+  assert.match(result.commitSha, /^[0-9a-f]{40}$/i);
+
+  // SHA reellement verifie par Git (pas seulement renvoye par la primitive).
+  assert.equal(git(["cat-file", "-e", `${result.commitSha}^{commit}`], projectDir).code, 0);
+
+  // Le commit contient EXACTEMENT le changement attendu, rien d'autre.
+  const changedFiles = git(["show", "--name-only", "--format=", result.commitSha], wt.worktreePath).stdout;
+  assert.equal(changedFiles, "feature.txt");
+  const blob = git(["show", `${result.commitSha}:feature.txt`], wt.worktreePath).stdout;
+  assert.equal(blob, "contenu reel");
+
+  // Worktree clean apres le commit.
+  assert.equal(git(["status", "--porcelain"], wt.worktreePath).stdout, "");
+
+  // Message construit uniquement a partir d'identifiants surs.
+  const msg = git(["log", "-1", "--format=%s"], wt.worktreePath).stdout;
+  assert.equal(msg, `Agent Dashboard task ${worktreeService.shortId(taskId)}`);
+});
+
+test("commitWorktreeChanges : capture correctement ajout + modification + suppression dans le MEME commit", async (t) => {
+  // Le fichier a SUPPRIMER doit deja exister dans le commit de BASE (avant
+  // la creation du worktree) — le committer APRES coup, a l'interieur du
+  // worktree, creerait un commit agent (commitsSinceBase > 0) et ferait
+  // refuser ce test avec AGENT_CREATED_COMMITS, ce qui n'est pas ce que ce
+  // test verifie.
+  const projectDir = tempDir("wt-c1-repo-");
+  git(["init", "-q"], projectDir);
+  git(["config", "user.email", "test@example.com"], projectDir);
+  git(["config", "user.name", "Test"], projectDir);
+  git(["config", "core.autocrlf", "false"], projectDir);
+  fs.writeFileSync(path.join(projectDir, "README.md"), "hello\n", "utf8");
+  fs.mkdirSync(path.join(projectDir, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, "sub", "a.txt"), "x", "utf8");
+  git(["add", "."], projectDir);
+  git(["commit", "-q", "-m", "initial"], projectDir);
+
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "README.md"), "modifie\n", "utf8"); // modification (tracked)
+  fs.writeFileSync(path.join(wt.worktreePath, "nouveau.txt"), "ajoute", "utf8"); // ajout (untracked)
+  fs.unlinkSync(path.join(wt.worktreePath, "sub", "a.txt")); // suppression (deja trackee depuis la base)
+
+  const result = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.noChanges, false);
+  const changedFiles = git(["show", "--name-status", "--format=", result.commitSha], wt.worktreePath).stdout;
+  assert.match(changedFiles, /M\s+README\.md/);
+  assert.match(changedFiles, /A\s+nouveau\.txt/);
+  assert.match(changedFiles, /D\s+sub\/a\.txt/);
+  assert.equal(git(["status", "--porcelain"], wt.worktreePath).stdout, "");
+});
+
+test("commitWorktreeChanges : aucun changement -> noChanges:true, aucun commit cree, jamais d'erreur artificielle", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  const before = git(["rev-parse", "HEAD"], wt.worktreePath).stdout;
+
+  const result = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.noChanges, true);
+  assert.equal(result.commitSha, undefined);
+  assert.equal(git(["rev-parse", "HEAD"], wt.worktreePath).stdout, before, "aucun nouveau commit ne doit avoir ete cree");
+});
+
+test("commitWorktreeChanges : fichier hors du worktree jamais ajoute par 'git add -A' (isolation reelle)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "dedans.txt"), "dedans", "utf8");
+  // Fichier cree juste A COTE du worktree (meme dossier parent), jamais dans son arbre.
+  const outsideFile = path.join(path.dirname(wt.worktreePath), "dehors.txt");
+  fs.writeFileSync(outsideFile, "dehors", "utf8");
+
+  const result = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, true);
+  const changedFiles = git(["show", "--name-only", "--format=", result.commitSha], wt.worktreePath).stdout;
+  assert.equal(changedFiles, "dedans.txt");
+  assert.ok(fs.existsSync(outsideFile), "le fichier exterieur doit toujours exister, intact");
+});
+
+// --- Agent-created commits : detectes, jamais reecrits -----------------------
+
+test("inspectTaskWorktreeGitState / commitWorktreeChanges : un commit cree par l'agent est detecte (AGENT_CREATED_COMMITS), jamais reecrit/integre automatiquement", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "agent.txt"), "fait par l'agent", "utf8");
+  git(["add", "."], wt.worktreePath);
+  git(["commit", "-qm", "commit spontane de l'agent"], wt.worktreePath);
+  const agentSha = git(["rev-parse", "HEAD"], wt.worktreePath).stdout;
+
+  const info = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(info.ok, true);
+  assert.equal(info.gitState, "AGENT_CREATED_COMMITS");
+  assert.equal(info.commitsSinceBase, 1);
+  assert.equal(info.head, agentSha);
+
+  const result = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "AGENT_CREATED_COMMITS");
+  assert.equal(result.commitsSinceBase, 1);
+  // Le commit de l'agent n'a JAMAIS ete touche, reecrit, ou complete par-dessus.
+  assert.equal(git(["rev-parse", "HEAD"], wt.worktreePath).stdout, agentSha);
+  assert.equal(git(["log", "--oneline"], wt.worktreePath).stdout.split("\n").length, 2); // commit initial + celui de l'agent, rien de plus
+});
+
+test("inspectTaskWorktreeGitState : plusieurs commits agent detectes (commitsSinceBase exact)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "a.txt"), "1", "utf8");
+  git(["add", "."], wt.worktreePath);
+  git(["commit", "-qm", "commit agent 1"], wt.worktreePath);
+  fs.writeFileSync(path.join(wt.worktreePath, "b.txt"), "2", "utf8");
+  git(["add", "."], wt.worktreePath);
+  git(["commit", "-qm", "commit agent 2"], wt.worktreePath);
+
+  const info = await worktreeService.inspectTaskWorktreeGitState({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, worktreesRoot: t.worktreesRoot });
+  assert.equal(info.gitState, "AGENT_CREATED_COMMITS");
+  assert.equal(info.commitsSinceBase, 2);
+});
+
+// --- inspectMainIntegrationState ----------------------------------------------
+
+test("inspectMainIntegrationState : depot principal propre, bonne branche -> valide", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const result = await worktreeService.inspectMainIntegrationState({ projectDir, expectedBranch: "master" });
+  assert.equal(result.ok, true);
+  assert.equal(result.branch, "master");
+});
+
+test("inspectMainIntegrationState : depot principal dirty -> refus", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  fs.writeFileSync(path.join(projectDir, "README.md"), "modifie sans commit\n", "utf8");
+  const result = await worktreeService.inspectMainIntegrationState({ projectDir, expectedBranch: "master" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "WORKTREE_DIRTY");
+});
+
+test("inspectMainIntegrationState : mauvaise branche attendue -> refus", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const result = await worktreeService.inspectMainIntegrationState({ projectDir, expectedBranch: "main" }); // le depot reel est sur "master"
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "UNEXPECTED_BRANCH");
+  assert.equal(result.actualBranch, "master");
+});
+
+test("inspectMainIntegrationState : HEAD principal avance depuis la creation d'une tache -> AUTORISE si sain par ailleurs (pas une erreur)", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  fs.writeFileSync(path.join(projectDir, "avance.txt"), "x", "utf8");
+  git(["add", "."], projectDir);
+  git(["commit", "-qm", "main avance"], projectDir);
+  const result = await worktreeService.inspectMainIntegrationState({ projectDir, expectedBranch: "master" });
+  assert.equal(result.ok, true, "un HEAD avance ne doit jamais etre traite comme une erreur ici");
+});
+
+test("inspectMainIntegrationState : merge/rebase/cherry-pick en cours sur main -> refus", async () => {
+  const projectDirMerge = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  makeConflictedMerge(projectDirMerge);
+  assert.equal((await worktreeService.inspectMainIntegrationState({ projectDir: projectDirMerge, expectedBranch: "master" })).code, "MERGE_IN_PROGRESS");
+
+  const projectDirRebase = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  makeConflictedRebase(projectDirRebase);
+  assert.equal((await worktreeService.inspectMainIntegrationState({ projectDir: projectDirRebase })).code, "REBASE_IN_PROGRESS");
+
+  const projectDirPick = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  provokeCherryPickConflict(projectDirPick, "README.md");
+  assert.equal((await worktreeService.inspectMainIntegrationState({ projectDir: projectDirPick })).code, "CHERRY_PICK_IN_PROGRESS");
+});
+
+// --- cherryPickIntoMain --------------------------------------------------------
+
+test("cherryPickIntoMain : SHA invalide refuse AVANT toute mutation Git (jamais de texte libre/branche/revision relative)", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const before = git(["rev-parse", "HEAD"], projectDir).stdout;
+  for (const bad of ["HEAD~1", "master", "fix login bug", "abc123", "", "..; rm -rf /"]) {
+    const result = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: bad, expectedBranch: "master" });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "INVALID_COMMIT_SHA");
+  }
+  assert.equal(git(["rev-parse", "HEAD"], projectDir).stdout, before, "aucune mutation Git ne doit avoir eu lieu");
+});
+
+test("cherryPickIntoMain : cherry-pick simple reussit, nouveau SHA reel retourne, trace '-x' presente", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+
+  const result = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commit.commitSha, expectedBranch: "master" });
+  assert.equal(result.ok, true);
+  assert.match(result.newHead, /^[0-9a-f]{40}$/i);
+  assert.notEqual(result.newHead, commit.commitSha, "cherry-pick cree un NOUVEAU commit dans main, jamais un simple deplacement de pointeur");
+  assert.ok(fs.existsSync(path.join(projectDir, "feature.txt")));
+  assert.equal(fs.readFileSync(path.join(projectDir, "feature.txt"), "utf8"), "contenu");
+  assert.match(git(["log", "-1", "--format=%B"], projectDir).stdout, /cherry picked from commit/);
+});
+
+test("cherryPickIntoMain : reussit meme si main a avance depuis (fichiers non lies)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+
+  fs.writeFileSync(path.join(projectDir, "autre.txt"), "sans rapport", "utf8");
+  git(["add", "."], projectDir);
+  git(["commit", "-qm", "main avance entre-temps"], projectDir);
+
+  const result = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commit.commitSha, expectedBranch: "master" });
+  assert.equal(result.ok, true);
+  assert.ok(fs.existsSync(path.join(projectDir, "autre.txt")));
+  assert.ok(fs.existsSync(path.join(projectDir, "feature.txt")));
+});
+
+// --- Conflit + abort ----------------------------------------------------------
+
+test("cherryPickIntoMain + abortCherryPick : conflit reel detecte, abort restaure main EXACTEMENT, worktree source intact", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+
+  fs.writeFileSync(path.join(wt.worktreePath, "README.md"), "version worktree\n", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+
+  fs.writeFileSync(path.join(projectDir, "README.md"), "version main\n", "utf8");
+  git(["commit", "-qam", "main avance de facon conflictuelle"], projectDir);
+  const mainHeadBeforeCherryPick = git(["rev-parse", "HEAD"], projectDir).stdout;
+
+  const pick = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commit.commitSha, expectedBranch: "master" });
+  assert.equal(pick.ok, false);
+  assert.equal(pick.code, "CHERRY_PICK_CONFLICT");
+
+  // Worktree source jamais touche par la tentative cote main.
+  assert.equal(git(["status", "--porcelain"], wt.worktreePath).stdout, "");
+  assert.equal(git(["rev-parse", "HEAD"], wt.worktreePath).stdout, commit.commitSha);
+
+  const abort = await worktreeService.abortCherryPick({ projectDir });
+  assert.equal(abort.ok, true);
+  assert.equal(abort.mainClean, true);
+  assert.equal(abort.head, mainHeadBeforeCherryPick, "HEAD doit etre restaure EXACTEMENT au SHA pre-cherry-pick");
+  assert.equal(git(["status", "--porcelain"], projectDir).stdout, "", "main doit etre clean apres abort");
+
+  const gitDirRes = git(["rev-parse", "--git-dir"], projectDir);
+  const gitDir = path.resolve(projectDir, gitDirRes.stdout);
+  assert.ok(!fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD")), "aucun CHERRY_PICK_HEAD ne doit subsister");
+});
+
+test("abortCherryPick : refuse proprement si aucun cherry-pick n'est en cours", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const result = await worktreeService.abortCherryPick({ projectDir });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "NO_CHERRY_PICK_IN_PROGRESS");
+});
+
+// --- Propriete fondamentale (voir P1.5C1 section 13) --------------------------
+
+test("propriete fondamentale : A et B independants bases sur X -> main contient A+B, meme si B n'est pas rebase", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const baseX = git(["rev-parse", "HEAD"], projectDir).stdout;
+
+  const wtA = await makeTaskWorktree(projectDir, t);
+  const wtB = await makeTaskWorktree(projectDir, t);
+  assert.equal(wtA.baseCommit, baseX);
+  assert.equal(wtB.baseCommit, baseX);
+
+  fs.writeFileSync(path.join(wtA.worktreePath, "a.txt"), "contenu A", "utf8");
+  fs.writeFileSync(path.join(wtB.worktreePath, "b.txt"), "contenu B", "utf8");
+
+  const commitA = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wtA.worktreePath, branchName: wtA.branchName, baseCommit: wtA.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  const commitB = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wtB.worktreePath, branchName: wtB.branchName, baseCommit: wtB.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commitA.ok, true);
+  assert.equal(commitB.ok, true);
+
+  const pickA = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitA.commitSha, expectedBranch: "master" });
+  assert.equal(pickA.ok, true);
+
+  // B est cherry-picke alors que main a DEJA avance (contient A) — jamais
+  // rebase, jamais retouche : reussit quand meme puisque fichiers distincts.
+  const pickB = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitB.commitSha, expectedBranch: "master" });
+  assert.equal(pickB.ok, true);
+
+  assert.equal(fs.readFileSync(path.join(projectDir, "a.txt"), "utf8"), "contenu A");
+  assert.equal(fs.readFileSync(path.join(projectDir, "b.txt"), "utf8"), "contenu B");
+});
+
+test("propriete fondamentale (conflit) : A integre, B conflictuel -> abort -> main reste EXACTEMENT X+A, rien de plus", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
+  const wtA = await makeTaskWorktree(projectDir, t);
+  const wtB = await makeTaskWorktree(projectDir, t);
+
+  fs.writeFileSync(path.join(wtA.worktreePath, "README.md"), "version A\n", "utf8");
+  fs.writeFileSync(path.join(wtB.worktreePath, "README.md"), "version B incompatible\n", "utf8");
+
+  const commitA = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wtA.worktreePath, branchName: wtA.branchName, baseCommit: wtA.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  const commitB = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wtB.worktreePath, branchName: wtB.branchName, baseCommit: wtB.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commitA.ok, true);
+  assert.equal(commitB.ok, true);
+
+  const pickA = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitA.commitSha, expectedBranch: "master" });
+  assert.equal(pickA.ok, true);
+  const mainAfterA = pickA.newHead;
+
+  const pickB = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitB.commitSha, expectedBranch: "master" });
+  assert.equal(pickB.ok, false);
+  assert.equal(pickB.code, "CHERRY_PICK_CONFLICT");
+
+  const abort = await worktreeService.abortCherryPick({ projectDir });
+  assert.equal(abort.ok, true);
+  assert.equal(abort.head, mainAfterA, "main doit rester EXACTEMENT X+A, ni plus (B) ni moins");
+  assert.equal(fs.readFileSync(path.join(projectDir, "README.md"), "utf8"), "version A\n");
+  assert.equal(git(["status", "--porcelain"], projectDir).stdout, "");
 });
