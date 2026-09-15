@@ -27,6 +27,9 @@ const ICONS = {
   send: '<path d="M4 12 20 4l-6 16-3-7-7-1z"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  book: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H12v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H12v16h6.5a1.5 1.5 0 0 0 1.5-1.5z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M3 12h2M19 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/>',
+  "chevron-down": '<path d="M5 9l7 7 7-7"/>',
 };
 
 // Renvoie un <svg> complet (chaine), pret a etre injecte via innerHTML.
