@@ -23,6 +23,7 @@ const usageTracker = require("./usage-tracker");
 const { createTeamService, ACTIVE_RUN_STATUSES } = require("./orchestrator/teamService");
 const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
+const { createReportService } = require("./orchestrator/reportService");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -904,6 +905,10 @@ const teamService = createTeamService({
 // serveur precedent (aucun processus CLI n'est plus reellement en vie).
 teamService.init();
 
+// Reports V1 : couche de lecture seule au-dessus de teamService, aucun
+// nouvel etat (voir orchestrator/reportService.js).
+const reportService = createReportService({ teamService });
+
 async function runOrchestration(goal, masterCli, slaveCli) {
   // Verification prealable : si l'un des deux agents n'est visiblement pas
   // connecte, on evite de lancer toute la planification (et ses tokens) pour
@@ -1275,6 +1280,29 @@ app.get("/api/team/history", (_req, res) => {
 app.get("/api/team/history/:runId", (req, res) => {
   try {
     res.json({ ok: true, ...teamService.getRunDetail(req.params.runId) });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Reports V1 — lecture seule, memes garanties que /api/team/history* :
+// runs termines uniquement, strictement scopes au projet actif (voir
+// reportService.js et teamService.getHistory/getRunDetail). Aucune
+// mutation, aucun nouvel etat.
+app.get("/api/reports", (_req, res) => {
+  try {
+    res.json({ ok: true, reports: reportService.listReports() });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Un runId d'un autre projet (ou actif, ou inconnu) renvoie RUN_NOT_FOUND
+// (404) — exactement le meme code que /api/team/history/:runId, jamais de
+// fuite cross-projet ni d'expose d'un run en cours comme Report.
+app.get("/api/reports/:runId", (req, res) => {
+  try {
+    res.json({ ok: true, report: reportService.getReport(req.params.runId) });
   } catch (err) {
     sendTeamError(res, err, null);
   }

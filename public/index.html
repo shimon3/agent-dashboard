@@ -97,12 +97,10 @@
         <button type="button" class="nav-item" data-view="history">
           <span class="nav-icon" data-icon="clock"></span><span data-i18n="nav.history">History</span>
         </button>
-        <!-- Aucune fonction reelle derriere : visible pour la composition de
-             la maquette, mais reellement desactive — jamais une fausse page
-             (voir aria-disabled + title "Coming soon"). -->
-        <button type="button" class="nav-item" data-view="reports" disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+        <!-- Reports V1 : lecture seule des runs Team termines (voir
+             orchestrator/reportService.js + view-reports plus bas). -->
+        <button type="button" class="nav-item" data-view="reports">
           <span class="nav-icon" data-icon="list"></span><span data-i18n="nav.reports">Reports</span>
-          <span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
         </button>
       </div>
       <div class="nav-group">
@@ -612,6 +610,35 @@
       <section class="team-history panel-card" id="teamHistorySection" hidden>
         <div class="team-history-list" id="teamHistoryList"></div>
         <div class="team-history-detail" id="teamHistoryDetail" hidden></div>
+      </section>
+    </section>
+
+    <!-- REPORTS (V1) — resultats/activite des runs Team TERMINES uniquement
+         (voir orchestrator/reportService.js) : lecture seule au-dessus de
+         teamService.getHistory()/getRunDetail(), aucun nouvel etat/aucune
+         nouvelle persistance. Une section du detail n'affiche que des
+         donnees reellement prouvees — "Non disponible" plutot qu'une
+         statistique inventee des qu'une donnee manque (voir
+         renderReportDetail dans app.js). -->
+    <section class="view-page" id="view-reports" hidden>
+      <div class="view-page-header"><div><h2 data-i18n="nav.reports">Reports</h2><p data-i18n="reports.subtitle">Résultats et activité de vos équipes IA.</p></div></div>
+      <p class="reports-current-project" id="reportsCurrentProject" hidden>
+        <span class="icon icon-sm" data-icon="folder" aria-hidden="true"></span>
+        <span data-i18n="reports.currentProjectPrefix">Projet actuel :</span>
+        <strong id="reportsCurrentProjectName" dir="ltr">—</strong>
+      </p>
+
+      <section class="reports-panel panel-card" id="reportsPanel">
+        <div class="reports-grid" id="reportsList"></div>
+        <p class="reports-empty" id="reportsEmpty" data-i18n="reports.empty" hidden></p>
+
+        <div class="reports-detail" id="reportsDetail" hidden>
+          <button type="button" class="btn-ghost btn-small reports-detail-back" id="reportsDetailBackBtn">
+            <span class="icon icon-sm" data-icon="chevron-left" aria-hidden="true"></span>
+            <span data-i18n="reports.backToList">Retour aux Reports</span>
+          </button>
+          <div id="reportsDetailContent"></div>
+        </div>
       </section>
     </section>
 

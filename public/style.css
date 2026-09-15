@@ -615,7 +615,10 @@ body {
 .task-board-columns[hidden],
 .task-board-list[hidden],
 .task-board-deps[hidden],
-.composer-locked-hint[hidden] { display: none; }
+.composer-locked-hint[hidden],
+.reports-grid[hidden],
+.reports-panel[hidden],
+.report-detail-summary-head[hidden] { display: none; }
 
 .view-page-header {
   display: flex;
@@ -1485,6 +1488,10 @@ body {
 /* chevron "-> depend de" : icone directionnelle, retournee en RTL pour
    continuer a pointer dans le sens de lecture (voir dir sur <html>). */
 html[dir="rtl"] .task-deps-list li .icon { transform: scaleX(-1); }
+/* Bouton "Retour" (Reports) : meme logique — chevron-left pointe "en
+   arriere" en LTR, doit pointer vers la droite une fois repositionne au
+   debut du bouton par le flex row RTL (voir .reports-detail-back). */
+html[dir="rtl"] .reports-detail-back .icon { transform: scaleX(-1); }
 
 /* --- Proposition d'equipe --- */
 
@@ -2409,6 +2416,103 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 }
 .team-history-detail-task-result { color: var(--text-tertiary); font-size: 0.72rem; margin-top: 2px; }
 
+/* --- Reports V1 (voir orchestrator/reportService.js + app.js) ----------- */
+.reports-current-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+  margin: calc(var(--space-4) * -1) 0 var(--space-4);
+}
+.reports-current-project strong { color: var(--text-primary); font-weight: 600; }
+
+.reports-panel { display: flex; flex-direction: column; gap: var(--space-4); }
+
+.reports-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: var(--space-4);
+}
+
+.report-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+  width: 100%;
+}
+.report-card:hover { border-color: var(--accent); }
+.report-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+.report-card-goal {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 0.9rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.report-card-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font-size: 0.78rem; color: var(--text-tertiary); font-family: var(--font-mono); }
+
+.reports-empty { color: var(--text-tertiary); font-size: 0.85rem; text-align: center; padding: var(--space-5) 0; margin: 0; }
+
+.reports-detail-back { align-self: flex-start; margin-bottom: var(--space-2); }
+
+.report-detail-section { padding: var(--space-4) 0; border-top: 1px solid var(--border); }
+.report-detail-section:first-child { padding-top: 0; border-top: none; }
+.report-detail-section h3 {
+  margin: 0 0 var(--space-3);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.report-detail-summary-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); flex-wrap: wrap; }
+.report-detail-goal { margin: 0; font-size: 1rem; font-weight: 600; color: var(--text-primary); }
+
+.report-detail-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--space-3) var(--space-5); margin: 0; }
+.report-detail-summary-grid dt { font-size: 0.68rem; color: var(--text-tertiary); text-transform: uppercase; letter-spacing: 0.02em; margin: 0; }
+.report-detail-summary-grid dd { margin: 2px 0 0; font-size: 0.85rem; color: var(--text-primary); font-family: var(--font-mono); }
+
+.report-detail-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.report-detail-meta { margin: 0; font-size: 0.82rem; color: var(--text-secondary); }
+.report-detail-empty { margin: 0; font-size: 0.82rem; color: var(--text-tertiary); font-style: italic; }
+.report-detail-note { margin: var(--space-2) 0 0; font-size: 0.72rem; color: var(--text-tertiary); }
+.report-timeline-warning { color: var(--warning); font-style: normal; }
+
+.report-team-row, .report-task-row, .report-qa-row, .report-failover-row, .report-timeline-row {
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.report-team-row, .report-failover-row { flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
+.report-team-name { color: var(--text-primary); font-weight: 500; }
+.report-team-provider { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-tertiary); }
+.report-team-failover { font-size: 0.72rem; color: var(--accent); }
+
+.report-task-row-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.report-task-title { color: var(--text-primary); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.report-task-meta { font-size: 0.72rem; color: var(--text-tertiary); font-family: var(--font-mono); }
+.report-superseded { color: var(--warning); }
+.report-qa-verdict { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-secondary); white-space: nowrap; }
+
+.report-human-review { margin-top: var(--space-3); display: flex; flex-direction: column; gap: 2px; }
+
+.report-timeline-list { max-height: 360px; overflow-y: auto; }
+.report-timeline-row { flex-direction: row; align-items: baseline; gap: var(--space-3); }
+.report-timeline-time { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-tertiary); flex-shrink: 0; white-space: nowrap; }
+
 /* ============================================================================
    MOBILE TOPBAR + SIDEBAR DRAWER — etape 8
    ============================================================================ */
@@ -2569,6 +2673,10 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 
   .team-history-row { grid-template-columns: 1fr; grid-template-areas: "status" "goal" "date" "meta"; }
   .team-history-date { justify-self: start; }
+
+  .reports-grid { grid-template-columns: 1fr; }
+  .report-detail-summary-head { flex-direction: column; align-items: flex-start; }
+  .report-team-row, .report-failover-row, .report-timeline-row { flex-direction: column; align-items: flex-start; }
 
   .composer-controls { flex-direction: column; align-items: stretch; }
   .composer-controls .btn-primary { width: 100%; justify-content: center; }

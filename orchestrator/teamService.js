@@ -1456,6 +1456,10 @@ function createTeamService(deps) {
       tasks,
       decisions: decisions.getEvents(runId),
       usage: runUsage(tasks),
+      // Reports (voir orchestrator/reportService.js) a besoin de la duree
+      // exactement comme runSummary() ci-dessus : meme calcul null-safe,
+      // jamais reimplemente ailleurs.
+      duration: runDuration(run),
       remediationCycles: normalizedRemediationCycles(run),
     };
   }

@@ -77,6 +77,10 @@ function refreshDynamicTranslations() {
   }
   if (currentView === "overview") renderOverview();
   if (currentView === "templates") renderTemplatesGrid();
+  if (currentView === "reports") {
+    if (currentReportDetail) renderReportDetail(currentReportDetail);
+    else renderReportsList(latestReports);
+  }
   renderChatThread();
 }
 onLanguageChange(refreshDynamicTranslations);
@@ -201,6 +205,7 @@ const sidebarViewPages = {
   overview: document.getElementById("view-overview"),
   activity: document.getElementById("view-activity"),
   history: document.getElementById("view-history"),
+  reports: document.getElementById("view-reports"),
   providers: document.getElementById("view-providers"),
   templates: document.getElementById("view-templates"),
   settings: document.getElementById("view-settings"),
@@ -238,6 +243,7 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     if (view === "team" || view === "tasks") refreshTeamState();
     if (view === "history") refreshTeamHistory();
     if (view === "templates") renderTemplatesGrid();
+    if (view === "reports") loadReports();
     if (view === "tasks") {
       // Laisse le temps a setMode("team") de demasquer la page avant de
       // scroller — sinon taskBoardSection.scrollIntoView() n'a aucun effet
@@ -1902,6 +1908,336 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
   teamHistoryDetail.appendChild(decisionsList);
 
   teamHistoryDetail.hidden = false;
+}
+
+// --- Reports V1 (lecture seule, voir orchestrator/reportService.js) --------
+// Un Report = un run Team TERMINAL existant. Aucune mutation, aucun
+// lancement d'agent ici : uniquement GET /api/reports et
+// GET /api/reports/:runId. Chaque section n'affiche que des donnees
+// reellement fournies par le DTO — "Non disponible" des qu'un champ est
+// null/absent, jamais une valeur substituee (voir buildReportDTO).
+
+let latestReports = [];
+let currentReportDetail = null; // dernier Report affiche, pour rejouer le rendu au changement de langue sans nouvel appel reseau
+
+const reportsListEl = document.getElementById("reportsList");
+const reportsEmptyEl = document.getElementById("reportsEmpty");
+const reportsDetailEl = document.getElementById("reportsDetail");
+const reportsDetailContentEl = document.getElementById("reportsDetailContent");
+const reportsCurrentProjectEl = document.getElementById("reportsCurrentProject");
+const reportsCurrentProjectNameEl = document.getElementById("reportsCurrentProjectName");
+
+function reportEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function updateReportsCurrentProject() {
+  if (currentProjectDir && !projectUnavailable) {
+    reportsCurrentProjectNameEl.textContent = projectNameFromPathClient(currentProjectDir);
+    reportsCurrentProjectEl.hidden = false;
+  } else {
+    reportsCurrentProjectEl.hidden = true;
+  }
+}
+
+// Bascule list<->detail SANS toucher a reportsEmpty ici (renderReportsList
+// est seul responsable de son etat, rejoue au retour a la liste).
+function setReportsDetailVisible(visible) {
+  reportsDetailEl.hidden = !visible;
+  reportsListEl.hidden = visible;
+  reportsEmptyEl.hidden = visible || latestReports.length > 0;
+}
+
+async function loadReports() {
+  updateReportsCurrentProject();
+  try {
+    const res = await fetch("/api/reports");
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || t("errors.serverConnection"));
+      return;
+    }
+    latestReports = data.reports;
+    currentReportDetail = null;
+    setReportsDetailVisible(false);
+    renderReportsList(latestReports);
+  } catch (err) {
+    showError(t("errors.serverConnection"));
+  }
+}
+
+function reportTokensText(usageEntry) {
+  return usageEntry.available ? `${fmt(usageEntry.tokens)} ${t("reports.tokensSuffix")}` : t("reports.notAvailable");
+}
+
+function renderReportsList(reports) {
+  reportsListEl.innerHTML = "";
+  reportsEmptyEl.hidden = reports.length > 0;
+  reportsEmptyEl.textContent = t("reports.empty");
+
+  for (const report of reports) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "report-card panel-card";
+    card.addEventListener("click", () => showReportDetail(report.runId));
+
+    const head = reportEl("div", "report-card-head");
+    const goal = reportEl("span", "report-card-goal", report.goal || t("history.noObjective"));
+    goal.title = report.goal || "";
+    const status = reportEl("span", `team-run-status status-${report.status}`, statusLabel(report.status));
+    head.append(goal, status);
+
+    const meta = reportEl("div", "report-card-row");
+    meta.append(
+      reportEl("span", "report-card-date", report.completedAt ? new Date(report.completedAt).toLocaleString(currentLocale()) : "—"),
+      reportEl("span", "report-card-duration", report.durationMs !== null ? formatDuration(report.durationMs) : t("reports.notAvailable"))
+    );
+
+    const stats = reportEl("div", "report-card-row");
+    stats.append(
+      reportEl("span", null, t("reports.tasksCount", { completed: report.tasks.completed, total: report.tasks.total })),
+      reportEl("span", null, reportTokensText(report.usage.total))
+    );
+
+    card.append(head, meta, stats);
+    reportsListEl.appendChild(card);
+  }
+}
+
+async function showReportDetail(runId) {
+  try {
+    const res = await fetch(`/api/reports/${runId}`);
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || t("errors.serverConnection"));
+      return;
+    }
+    currentReportDetail = data.report;
+    renderReportDetail(currentReportDetail);
+    setReportsDetailVisible(true);
+  } catch (err) {
+    showError(t("errors.serverConnection"));
+  }
+}
+
+document.getElementById("reportsDetailBackBtn").addEventListener("click", () => {
+  currentReportDetail = null;
+  setReportsDetailVisible(false);
+});
+
+function reportSection(titleKey) {
+  const section = reportEl("section", "report-detail-section");
+  section.appendChild(reportEl("h3", null, t(titleKey)));
+  return section;
+}
+
+function renderReportSummary(report) {
+  const section = reportSection("reports.section.summary");
+  const goal = reportEl("p", "report-detail-goal", report.goal || t("history.noObjective"));
+  const status = reportEl("span", `team-run-status status-${report.status}`, statusLabel(report.status));
+  const head = reportEl("div", "report-detail-summary-head");
+  head.append(goal, status);
+  section.appendChild(head);
+
+  const grid = reportEl("dl", "report-detail-summary-grid");
+  const rows = [
+    ["reports.field.startedAt", report.startedAt ? new Date(report.startedAt).toLocaleString(currentLocale()) : t("reports.notAvailable")],
+    ["reports.field.completedAt", report.completedAt ? new Date(report.completedAt).toLocaleString(currentLocale()) : t("reports.notAvailable")],
+    ["reports.field.duration", report.durationMs !== null ? formatDuration(report.durationMs) : t("reports.notAvailable")],
+    ["reports.field.runId", report.runId],
+  ];
+  for (const [labelKey, value] of rows) {
+    const dt = reportEl("dt", null, t(labelKey));
+    const dd = reportEl("dd", null, value);
+    if (labelKey === "reports.field.runId") dd.dir = "ltr";
+    grid.append(dt, dd);
+  }
+  section.appendChild(grid);
+  return section;
+}
+
+function renderReportTeam(report) {
+  const section = reportSection("reports.section.team");
+  if (!report.team.length) {
+    section.appendChild(reportEl("p", "report-detail-empty", t("reports.notAvailable")));
+    return section;
+  }
+  const list = reportEl("ul", "report-detail-list");
+  for (const agent of report.team) {
+    const li = reportEl("li", "report-team-row");
+    li.appendChild(reportEl("span", "report-team-name", `${agent.name} — ${agent.role}`));
+    li.appendChild(reportEl("span", "report-team-provider", agent.provider || t("reports.notAvailable")));
+    if (agent.failoverEvents.length) {
+      const note = agent.failoverEvents
+        .map((f) => t("reports.failoverInline", { from: f.fromProvider, to: f.toProvider }))
+        .join(" · ");
+      li.appendChild(reportEl("span", "report-team-failover", note));
+    }
+    list.appendChild(li);
+  }
+  section.appendChild(list);
+  return section;
+}
+
+function renderReportTasks(report) {
+  const section = reportSection("reports.section.tasks");
+  const counts = reportEl(
+    "p",
+    "report-detail-meta",
+    t("reports.taskCounts", {
+      total: report.tasks.total,
+      completed: report.tasks.completed,
+      failed: report.tasks.failed,
+      blocked: report.tasks.blocked,
+    })
+  );
+  section.appendChild(counts);
+
+  const list = reportEl("ul", "report-detail-list");
+  for (const item of report.tasks.items) {
+    const li = reportEl("li", "report-task-row");
+    const head = reportEl("div", "report-task-row-head");
+    head.append(
+      reportEl("span", "report-task-title", item.title),
+      reportEl("span", `team-run-status status-${item.status}`, statusLabel(item.status))
+    );
+    li.appendChild(head);
+    const metaParts = [];
+    if (item.role) metaParts.push(item.role);
+    if (item.provider) metaParts.push(item.provider);
+    metaParts.push(item.dependencies.length ? t("history.dependsOnCount", { n: item.dependencies.length }) : t("reports.noDependencies"));
+    li.appendChild(reportEl("span", "report-task-meta", metaParts.join(" · ")));
+    list.appendChild(li);
+  }
+  section.appendChild(list);
+  return section;
+}
+
+function renderReportQa(report) {
+  const section = reportSection("reports.section.qa");
+
+  if (!report.qa.tasks.length) {
+    section.appendChild(reportEl("p", "report-detail-empty", t("reports.qaNoTasks")));
+  } else {
+    const list = reportEl("ul", "report-detail-list");
+    for (const qaTask of report.qa.tasks) {
+      const li = reportEl("li", "report-qa-row");
+      const head = reportEl("div", "report-task-row-head");
+      const verdictText = !qaTask.resultAvailable
+        ? t("reports.notAvailable")
+        : qaTask.passed
+        ? t("status.passed")
+        : t("status.failed");
+      head.append(reportEl("span", "report-task-title", qaTask.title), reportEl("span", "report-qa-verdict", verdictText));
+      li.appendChild(head);
+      if (qaTask.checks === null) {
+        li.appendChild(reportEl("span", "report-task-meta", t("reports.qaChecksNotAvailable")));
+      } else if (qaTask.checks.length === 0) {
+        li.appendChild(reportEl("span", "report-task-meta", t("reports.qaChecksEmpty")));
+      } else {
+        const checksLine = qaTask.checks
+          .map((c) => `${c && c.label ? c.label : "?"} (${c && c.passed ? t("status.passed") : t("status.failed")})`)
+          .join(" · ");
+        li.appendChild(reportEl("span", "report-task-meta", checksLine));
+      }
+      if (qaTask.supersededByRemediation) {
+        li.appendChild(reportEl("span", "report-task-meta report-superseded", t("reports.qaSuperseded")));
+      }
+      list.appendChild(li);
+    }
+    section.appendChild(list);
+  }
+
+  const humanReview = reportEl("div", "report-human-review");
+  humanReview.appendChild(
+    reportEl("p", "report-detail-meta", report.humanReview.required ? t("reports.humanReviewRequired") : t("reports.humanReviewNotRequired"))
+  );
+  if (report.humanReview.required) {
+    humanReview.appendChild(reportEl("p", "report-detail-meta", report.humanReview.reason || t("reports.notAvailable")));
+  }
+  section.appendChild(humanReview);
+
+  const remediation = reportEl(
+    "p",
+    "report-detail-meta",
+    t("reports.remediationCycles", {
+      n: report.remediation.cyclesUsed === null ? t("reports.notAvailable") : report.remediation.cyclesUsed,
+    })
+  );
+  section.appendChild(remediation);
+
+  return section;
+}
+
+function renderReportFailovers(report) {
+  const section = reportSection("reports.section.failovers");
+  if (!report.failovers.length) {
+    const text = report.timelineMayBeIncomplete ? t("reports.noFailoversMaybeIncomplete") : t("reports.noFailovers");
+    section.appendChild(reportEl("p", "report-detail-empty", text));
+    return section;
+  }
+  const list = reportEl("ul", "report-detail-list");
+  for (const fo of report.failovers) {
+    const li = reportEl("li", "report-failover-row");
+    li.appendChild(reportEl("span", null, t("reports.failoverLine", { from: fo.fromProvider, to: fo.toProvider, category: fo.category })));
+    li.appendChild(reportEl("span", "report-task-meta", t("reports.failoverAttempt", { n: fo.attempt })));
+    list.appendChild(li);
+  }
+  section.appendChild(list);
+  return section;
+}
+
+function renderReportUsage(report) {
+  const section = reportSection("reports.section.usage");
+  const grid = reportEl("dl", "report-detail-summary-grid");
+  const rows = [
+    ["reports.field.claudeTokens", reportTokensText(report.usage.claude)],
+    ["reports.field.codexTokens", reportTokensText(report.usage.codex)],
+    ["reports.field.totalTokens", reportTokensText(report.usage.total)],
+  ];
+  for (const [labelKey, value] of rows) {
+    grid.append(reportEl("dt", null, t(labelKey)), reportEl("dd", null, value));
+  }
+  section.appendChild(grid);
+  section.appendChild(reportEl("p", "report-detail-note", t("reports.usageAttributionNote")));
+  return section;
+}
+
+function renderReportTimeline(report) {
+  const section = reportSection("reports.section.timeline");
+  if (report.timelineMayBeIncomplete) {
+    section.appendChild(reportEl("p", "report-detail-note report-timeline-warning", t("reports.timelineMayBeIncomplete")));
+  }
+  if (!report.timeline.length) {
+    section.appendChild(reportEl("p", "report-detail-empty", t("reports.notAvailable")));
+    return section;
+  }
+  const list = reportEl("ul", "report-detail-list report-timeline-list");
+  for (const entry of report.timeline) {
+    const li = reportEl("li", "report-timeline-row");
+    li.appendChild(reportEl("span", "report-timeline-time", new Date(entry.time).toLocaleTimeString(currentLocale())));
+    const label = entry.type === "decision" ? entry.message || t(`events.${entry.type}`, null, entry.type) : t(`events.${entry.type}`, null, entry.type);
+    li.appendChild(reportEl("span", null, label));
+    list.appendChild(li);
+  }
+  section.appendChild(list);
+  return section;
+}
+
+function renderReportDetail(report) {
+  reportsDetailContentEl.innerHTML = "";
+  reportsDetailContentEl.append(
+    renderReportSummary(report),
+    renderReportTeam(report),
+    renderReportTasks(report),
+    renderReportQa(report),
+    renderReportFailovers(report),
+    renderReportUsage(report),
+    renderReportTimeline(report)
+  );
 }
 
 function renderTeamState(state) {

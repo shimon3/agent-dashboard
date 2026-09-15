@@ -19,6 +19,7 @@ const ICONS = {
   "pause-circle": '<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>',
   "refresh-cw": '<path d="M20 8a8 8 0 0 0-14.9-3.5M4 4v5h5"/><path d="M4 16a8 8 0 0 0 14.9 3.5M20 20v-5h-5"/>',
   "chevron-right": '<path d="M9 5l7 7-7 7"/>',
+  "chevron-left": '<path d="M15 5l-7 7 7 7"/>',
   zap: '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>',
   "stop-circle": '<circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none"/>',
