@@ -118,7 +118,7 @@ body {
 
 .app-sidebar {
   background: var(--surface);
-  border-right: 1px solid var(--border);
+  border-inline-end: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   padding: var(--space-5) var(--space-4);
@@ -204,7 +204,7 @@ body {
   padding: 9px var(--space-3);
   border-radius: var(--radius-sm);
   cursor: pointer;
-  text-align: left;
+  text-align: start;
   transition: background 0.12s ease, color 0.12s ease;
 }
 .nav-item .icon { color: var(--text-tertiary); }
@@ -223,7 +223,7 @@ body {
 }
 
 .nav-item-soon {
-  margin-left: auto;
+  margin-inline-start: auto;
   font-family: var(--font-mono);
   font-size: 0.6rem;
   color: var(--text-tertiary);
@@ -291,7 +291,7 @@ body {
   min-width: 0;
 }
 .sidebar-provider-substatus {
-  margin-left: auto;
+  margin-inline-start: auto;
   font-size: 0.68rem;
   color: var(--text-tertiary);
   flex-shrink: 0;
@@ -323,8 +323,9 @@ body {
 /* --- Top bar (v2.3) : contexte projet + statut providers reels ----------
    Carte projet ~50% de la largeur de la barre + pill de statut groupees a
    gauche (pas de justify-content:space-between — la pill doit coller au
-   bloc projet, pas flotter au centre), actions a droite via margin-left:auto
-   sur .app-topbar-right — geometrie rapprochee de la maquette cible. */
+   bloc projet, pas flotter au centre), actions en fin de ligne via
+   margin-inline-start:auto sur .app-topbar-right (suit le sens de lecture,
+   RTL inclus) — geometrie rapprochee de la maquette cible. */
 
 .app-topbar {
   display: flex;
@@ -377,7 +378,7 @@ body {
   white-space: nowrap;
   max-width: 420px;
 }
-.app-topbar-chevron { color: var(--text-tertiary); flex-shrink: 0; margin-left: auto; }
+.app-topbar-chevron { color: var(--text-tertiary); flex-shrink: 0; margin-inline-start: auto; }
 
 .app-topbar-status {
   display: flex;
@@ -397,20 +398,60 @@ body {
 .app-topbar-status .dot.is-online { box-shadow: 0 0 0 3px rgba(21, 128, 61, 0.15); }
 .app-topbar-status .dot.is-partial { box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.15); }
 
-.app-topbar-right { display: flex; align-items: center; gap: var(--space-3); flex-shrink: 0; margin-left: auto; }
-.btn-icon {
-  width: 40px;
-  height: 40px;
+.app-topbar-right { display: flex; align-items: center; gap: var(--space-4); flex-shrink: 0; margin-inline-start: auto; }
+
+/* Groupe d'actions (Docs / Feedback / Settings / Theme) : actions plates,
+   pas de gros bouton encadre 40x40 — seul Settings est reellement branche
+   (voir topbarSettingsBtn dans app.js), les autres sont honnetement
+   desactives (disabled + aria-disabled + title) tant qu'aucune fonction
+   reelle n'existe derriere (voir commentaires index.html). */
+.app-topbar-actions { display: flex; align-items: center; gap: var(--space-1); }
+.app-topbar-action {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border-strong);
+  gap: 6px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  background: var(--surface);
+  background: transparent;
   color: var(--text-secondary);
+  font-family: var(--font-head);
+  font-size: 0.84rem;
+  font-weight: 600;
   cursor: pointer;
 }
-.btn-icon:hover { border-color: var(--accent); color: var(--accent); }
+.app-topbar-action:not(:disabled):hover { background: var(--surface-secondary); color: var(--text-primary); }
+.app-topbar-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.app-topbar-action:disabled { color: var(--text-tertiary); cursor: not-allowed; }
+.app-topbar-action-icon { width: 36px; padding: 0; justify-content: center; }
+
+.app-topbar-separator { width: 1px; height: 28px; background: var(--border); flex-shrink: 0; }
+
+.app-topbar-profile { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.app-topbar-profile-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.app-topbar-profile-text { display: flex; flex-direction: column; line-height: 1.25; gap: 1px; min-width: 0; }
+.app-topbar-profile-text strong {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-topbar-profile-text span { font-size: 0.74rem; color: var(--text-tertiary); }
 
 .view-page {
   display: flex;
@@ -621,6 +662,14 @@ body {
    TEAM — etape 4 (ecran prioritaire, plein restyle)
    ============================================================================ */
 
+/* Densification (passe pixel-close) : la vue Team seule, jamais les autres
+   .view-page/.mode-view (Overview, Runs, Chat...) qui gardent leur propre
+   rythme — l'ecart le plus visible avec la maquette etait l'espacement
+   vertical entre header/metrics/AI Team/Task Board/Ask the team. */
+#modeTeam.view-page {
+  gap: var(--space-4);
+}
+
 .composer {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -672,12 +721,91 @@ body {
    #teamAnalyzeBtn, role-picker), deplace par JS entre #teamComposerHeroSlot
    (etat vide, presentation pleine carte) et #teamComposerBarSlot (sous le
    Task Board, une fois agents/taches existants) — voir placeComposer() dans
-   app.js. Les deux emplacements restent une grande carte lisible : ce n'est
-   plus une barre compressee (v2), la place ne manque plus une fois le Task
-   Board repositionne au-dessus. */
+   app.js. Dans #teamComposerBarSlot (.is-bar), la carte se comprime en une
+   barre a une seule ligne sur desktop (voir bloc .is-bar plus bas) ; le
+   picker Claude/Codex reste la meme vraie fonction (data-planner), juste
+   compresse en segmented control discret dans la meme ligne — jamais
+   masque, jamais retire. */
 .composer-bar-icon { display: none; }
 
 .composer.is-bar .composer-label { display: none; }
+
+.composer.is-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+.composer.is-bar .composer-title { display: none; }
+.composer.is-bar .composer-bar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  order: 1;
+}
+.composer.is-bar #teamGoalInput {
+  order: 2;
+  flex: 1 1 220px;
+  min-height: 0;
+  height: 40px;
+  padding: 0 var(--space-3);
+  line-height: 40px;
+  resize: none;
+  overflow: hidden;
+}
+.composer.is-bar .composer-controls {
+  order: 3;
+  flex: 0 0 auto;
+  margin-top: 0;
+  gap: var(--space-2);
+}
+/* Segmented control compact (meme pattern visuel que .task-board-tabs) : le
+   libelle "Qui analyse ?" reste dans le DOM pour les lecteurs d'ecran mais
+   ne prend plus de place visuelle une fois la carte compressee en barre. */
+.composer.is-bar .role-picker { gap: 0; }
+.composer.is-bar .role-picker-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.composer.is-bar .target-pills {
+  background: var(--surface-secondary);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  gap: 2px;
+}
+.composer.is-bar .pill {
+  border: none;
+  padding: 5px 10px;
+  font-size: 0.72rem;
+  border-radius: 6px;
+}
+.composer.is-bar .pill.active { box-shadow: var(--shadow-xs); }
+.composer.is-bar #teamAnalyzeBtn {
+  flex-shrink: 0;
+  padding: 0;
+  width: 40px;
+  height: 40px;
+  justify-content: center;
+}
+.composer.is-bar #teamAnalyzeBtn .btn-label { display: none; }
+.composer.is-bar .composer-locked-hint { order: 4; flex-basis: 100%; margin-top: 0; }
+.composer.is-bar .composer-quick-actions {
+  order: 5;
+  flex-basis: 100%;
+  margin-top: var(--space-1);
+  padding-top: 0;
+  border-top: none;
+}
 
 /* Verrouillage reel (voir isComposerLocked dans app.js) : visible
    uniquement quand /api/team/start refuserait reellement un nouveau run
@@ -749,7 +877,7 @@ body {
 }
 .empty-hero h3 { margin: 0; font-size: 1.2rem; font-weight: 700; color: var(--text-primary); }
 .empty-hero > p { margin: 0 0 var(--space-5); color: var(--text-secondary); font-size: 0.88rem; }
-.empty-hero #teamComposerHeroSlot { width: 100%; max-width: 640px; text-align: left; }
+.empty-hero #teamComposerHeroSlot { width: 100%; max-width: 640px; text-align: start; }
 
 .empty-recent {
   display: grid;
@@ -770,8 +898,12 @@ body {
 
 .team-agents-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-4);
+  /* auto-fit (pas repeat(4) fixe) : les colonnes vides s'effondrent et les
+     cartes reelles se repartissent sur toute la largeur, quel que soit le
+     nombre d'agents du projet — jamais de bande vide a droite comme avec un
+     nombre de colonnes fixe superieur au nombre de cartes. */
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
 }
 
 .team-agent-card {
@@ -779,11 +911,42 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
-  padding: var(--space-4);
+  padding: var(--space-3);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 6px;
 }
+
+/* Carte "Add Agent" (voir renderTeamAgents dans app.js) : aucune API
+   n'ajoute reellement un agent a un run deja lance — desactivee, jamais un
+   faux "+" cliquable. */
+.team-agent-add {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 4px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-secondary);
+  box-shadow: none;
+  cursor: not-allowed;
+  min-height: 138px;
+}
+.team-agent-add-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.2rem;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.team-agent-add-label { font-size: 0.85rem; font-weight: 700; color: var(--text-secondary); }
+.team-agent-add-soon { font-family: var(--font-mono); font-size: 0.66rem; color: var(--text-tertiary); }
 
 .team-agent-head {
   display: flex;
@@ -835,7 +998,7 @@ body {
   margin-top: 1px;
 }
 
-.team-agent-status { margin-left: auto; flex-shrink: 0; }
+.team-agent-status { margin-inline-start: auto; flex-shrink: 0; }
 .team-agent-status.status-working { background: var(--accent-subtle); color: var(--accent); }
 .team-agent-status.status-done { background: var(--success-subtle); color: var(--success); }
 .team-agent-status.status-idle, .team-agent-status.status-stopped { background: var(--surface-secondary); color: var(--text-secondary); }
@@ -940,8 +1103,8 @@ body {
 .team-review-banner-tasks li {
   font-size: 0.76rem;
   color: var(--text-secondary);
-  padding-left: var(--space-2);
-  border-left: 2px solid #FBDFA7;
+  padding-inline-start: var(--space-2);
+  border-inline-start: 2px solid #FBDFA7;
 }
 
 .team-usage-summary {
@@ -989,11 +1152,13 @@ body {
 .task-board-tab.active { background: var(--surface); color: var(--text-primary); box-shadow: var(--shadow-xs); }
 .task-board-tab:hover:not(.active) { color: var(--text-primary); }
 
-#taskBoardAddBtn .nav-item-soon { margin-left: 6px; }
+#taskBoardAddBtn .nav-item-soon,
+#teamEditTeamBtn .nav-item-soon,
+#teamAutoTeamBtn .nav-item-soon { margin-inline-start: 6px; }
 
 .task-board-columns {
   display: flex;
-  gap: var(--space-4);
+  gap: var(--space-3);
   overflow-x: auto;
   padding-bottom: var(--space-2);
 }
@@ -1004,14 +1169,14 @@ body {
   border-radius: var(--radius-lg);
   padding: var(--space-3);
   min-width: 170px;
-  min-height: 320px;
+  min-height: 240px;
   flex: 1;
   display: flex;
   flex-direction: column;
 }
 
 .task-column h4 {
-  margin: 0 0 var(--space-3);
+  margin: 0 0 var(--space-2);
   font-size: 0.72rem;
   color: var(--text-secondary);
   font-weight: 700;
@@ -1069,8 +1234,8 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-xs);
-  padding: var(--space-3);
-  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-2);
   font-size: 0.78rem;
 }
 
@@ -1177,10 +1342,13 @@ body {
   gap: 6px;
   font-size: 0.78rem;
   color: var(--text-secondary);
-  padding-left: var(--space-2);
+  padding-inline-start: var(--space-2);
 }
 .task-deps-list li .icon { color: var(--text-tertiary); }
 .task-deps-list li > span:first-of-type { flex: 1; }
+/* chevron "-> depend de" : icone directionnelle, retournee en RTL pour
+   continuer a pointer dans le sens de lecture (voir dir sur <html>). */
+html[dir="rtl"] .task-deps-list li .icon { transform: scaleX(-1); }
 
 /* --- Proposition d'equipe --- */
 
@@ -1206,7 +1374,7 @@ body {
   font-size: 0.82rem;
 }
 .team-proposal-agent-providers { display: flex; gap: 6px; }
-.team-proposal-agent-tasks { font-size: 0.78rem; color: var(--text-tertiary); margin-left: auto; }
+.team-proposal-agent-tasks { font-size: 0.78rem; color: var(--text-tertiary); margin-inline-start: auto; }
 .team-proposal-agent-remove:disabled { opacity: 0.4; cursor: not-allowed; }
 
 /* --- Decisions --- */
@@ -1230,7 +1398,7 @@ body {
    ============================================================================ */
 
 .run-panel {
-  border-left: 1px solid var(--border);
+  border-inline-start: 1px solid var(--border);
   background: var(--surface);
   padding: var(--space-5) var(--space-4);
   display: flex;
@@ -1365,7 +1533,7 @@ body {
 }
 .overview-team-role { font-weight: 600; color: var(--text-primary); text-transform: capitalize; }
 .overview-team-provider { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; }
-.overview-team-row .badge { margin-left: auto; }
+.overview-team-row .badge { margin-inline-start: auto; }
 
 .overview-attention-list { display: flex; flex-direction: column; gap: 8px; }
 .overview-attention-item {
@@ -1416,8 +1584,8 @@ body {
 }
 .plan h3, .review h3 { margin: 0 0 10px; font-size: 0.85rem; color: var(--muted); font-weight: 600; }
 
-.plan-list { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
-.plan-list li { font-size: 0.88rem; color: var(--muted); padding-left: 4px; }
+.plan-list { margin: 0; padding-inline-start: 20px; display: flex; flex-direction: column; gap: 8px; }
+.plan-list li { font-size: 0.88rem; color: var(--muted); padding-inline-start: 4px; }
 .plan-list li.running { color: var(--text); }
 .plan-list li.running::marker { color: var(--success-legacy); }
 .plan-list li.done { color: var(--text); }
@@ -1433,7 +1601,7 @@ body {
   text-transform: uppercase;
   border-radius: 999px;
   padding: 1px 8px;
-  margin-right: 8px;
+  margin-inline-end: 8px;
   border: 1px solid var(--border-legacy);
 }
 .subtask-tag-master { color: var(--text); border-color: var(--text-tertiary); }
@@ -1479,7 +1647,7 @@ body {
 .lane.busy .dot { background: var(--success-strong); box-shadow: 0 0 0 3px var(--success-subtle); }
 .lane.error .dot { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-subtle); }
 
-.lane-state { margin-left: auto; font-size: 0.75rem; color: var(--muted); font-family: var(--font-mono); }
+.lane-state { margin-inline-start: auto; font-size: 0.75rem; color: var(--muted); font-family: var(--font-mono); }
 
 .console {
   flex: 1;
@@ -1513,8 +1681,8 @@ body {
 .chat-empty { color: var(--muted); font-size: 0.85rem; margin: auto; }
 
 .msg { max-width: 78%; padding: 9px 13px; border-radius: 12px; font-size: 0.88rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
-.msg-user { align-self: flex-end; background: var(--surface-secondary); border: 1px solid var(--border-legacy); color: var(--text); border-bottom-right-radius: 3px; }
-.msg-agent { align-self: flex-start; border-bottom-left-radius: 3px; color: var(--text); }
+.msg-user { align-self: flex-end; background: var(--surface-secondary); border: 1px solid var(--border-legacy); color: var(--text); border-end-end-radius: 3px; }
+.msg-agent { align-self: flex-start; border-end-start-radius: 3px; color: var(--text); }
 .chat-claude .msg-agent { background: var(--claude-dim); border: 1px solid var(--claude); }
 .chat-codex .msg-agent { background: var(--codex-dim); border: 1px solid var(--codex); }
 
@@ -1627,6 +1795,115 @@ body {
 }
 .settings-block h4 { margin: 0 0 12px; font-size: 0.85rem; color: var(--text); font-weight: 700; }
 
+/* --- Language Picker (Settings > Interface) --------------------------------
+   Combobox premium (Light Premium — memes tokens que topbar/metrics/Task
+   Board) qui remplace visuellement le <select> natif ; logique dans
+   initLanguagePicker() (app.js), qui appelle setLang() comme tout autre
+   appelant. Proprietes logiques partout : suit le RTL global sans hack
+   [dir=rtl] dedie. */
+.lang-picker-heading { display: flex; align-items: flex-start; gap: var(--space-3); margin-bottom: 14px; }
+.lang-picker-icon-box {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--accent-subtle);
+  font-size: 1.15rem;
+  line-height: 1;
+}
+.lang-picker-heading-text { min-width: 0; }
+.lang-picker-label { display: block; font-size: 0.9rem; font-weight: 700; color: var(--text-primary); }
+.lang-picker-desc { margin: 2px 0 0; font-size: 0.78rem; color: var(--text-tertiary); }
+
+.lang-picker-field { position: relative; max-width: 360px; }
+
+.lang-picker-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  font-family: var(--font-head);
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.lang-picker-trigger:hover { border-color: var(--accent); background: var(--surface-hover); }
+.lang-picker-trigger:focus-visible,
+.lang-picker-trigger.is-open {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-subtle);
+}
+/* Badge code-langue (pas un emoji drapeau, voir LANG_FLAGS dans app.js) :
+   meme esprit que .team-agent-avatar (pastille identite courte), decline en
+   plus discret pour un champ de formulaire. */
+.lang-picker-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--surface-secondary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.lang-picker-option.is-active .lang-picker-flag { background: var(--accent-subtle); color: var(--accent); }
+.lang-picker-current { flex: 1; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lang-picker-chevron { color: var(--text-tertiary); flex-shrink: 0; transition: transform 0.15s ease; }
+.lang-picker-trigger.is-open .lang-picker-chevron { transform: rotate(180deg); }
+
+.lang-picker-menu {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px;
+  position: absolute;
+  inset-inline: 0;
+  top: 100%;
+  z-index: 30;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+.lang-picker-menu[hidden] { display: none; }
+
+.lang-picker-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.lang-picker-option:hover { background: var(--surface-hover); }
+.lang-picker-option:focus-visible { outline: none; background: var(--surface-hover); box-shadow: inset 0 0 0 2px var(--accent); }
+.lang-picker-option.is-active { background: var(--accent-subtle); color: var(--accent); font-weight: 600; }
+.lang-picker-option-label { flex: 1; text-align: start; }
+.lang-picker-check { color: var(--accent); flex-shrink: 0; opacity: 0; }
+.lang-picker-option.is-active .lang-picker-check { opacity: 1; }
+
+@media (max-width: 767px) {
+  .lang-picker-field { max-width: 100%; }
+}
+
 .usage-panel { display: flex; flex-direction: column; gap: 12px; }
 .usage-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .usage-head h3 { margin: 0; font-size: 0.85rem; font-weight: 600; color: var(--text); }
@@ -1677,7 +1954,7 @@ body {
 .mode-badge {
   display: inline-block;
   vertical-align: middle;
-  margin-left: var(--space-2);
+  margin-inline-start: var(--space-2);
   font-family: var(--font-mono);
   font-size: 0.62rem;
   font-weight: 600;
@@ -1704,7 +1981,7 @@ body {
 .timeline-item:not(:last-child)::before {
   content: "";
   position: absolute;
-  left: 14px;
+  inset-inline-start: 14px;
   top: 30px;
   bottom: calc(-1 * var(--space-4));
   width: 1px;
@@ -1779,7 +2056,7 @@ body {
   display: inline-block;
   width: 4px;
   height: 4px;
-  margin-left: 4px;
+  margin-inline-start: 4px;
   border-radius: 50%;
   background: currentColor;
   animation: chat-thinking-dot 1s infinite ease-in-out;
@@ -1878,7 +2155,7 @@ body {
 
 .sidebar-close-btn {
   display: none;
-  margin-left: auto;
+  margin-inline-start: auto;
   border: none;
   background: none;
   color: var(--text-tertiary);
@@ -1911,7 +2188,7 @@ body {
   .app-shell.has-run-panel .run-panel {
     grid-column: 2;
     grid-row: 2;
-    border-left: none;
+    border-inline-start: none;
     border-top: 1px solid var(--border);
     position: static;
     height: auto;
@@ -1931,6 +2208,10 @@ body {
   .app-main { padding: var(--space-5) var(--space-5) var(--space-7); }
   .app-topbar { min-height: 64px; }
   .app-topbar-project { flex-basis: 46%; }
+  /* Laptop/tablette (<=1099px) : les actions secondaires sans fonction reelle
+     (Docs, Feedback, theme) cedent la place a Settings + profil, qui restent
+     toujours visibles/utilisables. */
+  #topbarDocsBtn, #topbarFeedbackBtn, #topbarThemeBtn { display: none; }
   .stat-grid { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
   .team-agents-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .task-column { min-width: 190px; }
@@ -1954,26 +2235,35 @@ body {
   .app-topbar-project-text strong { font-size: 0.9rem; }
   .app-topbar-status { padding: 5px 10px; font-size: 0.72rem; }
   .app-topbar-project-text span, .app-topbar-chevron { display: none; }
+  /* Mobile (<768px) : ne garder que Settings (seule action reellement
+     branchee) + le profil compacte (avatar seul, sans nom/role/chevron) —
+     aucun chevauchement ni debordement horizontal. */
+  .app-topbar-right { gap: var(--space-2); }
+  .app-topbar-separator { display: none; }
+  .app-topbar-profile-text { display: none; }
 
   .app-sidebar {
     position: fixed;
     top: 0;
-    left: 0;
+    inset-inline-start: 0;
     height: 100vh;
     width: min(280px, 85vw);
     max-width: 85vw;
     z-index: 50;
+    /* translateX n'a pas d'equivalent logique : replie hors-ecran cote
+       "start" (gauche en LTR) par defaut, RTL inverse juste en dessous. */
     transform: translateX(-100%);
     transition: transform 0.2s ease;
     box-shadow: var(--shadow-lg);
   }
+  html[dir="rtl"] .app-sidebar { transform: translateX(100%); }
   .app-sidebar.is-open { transform: translateX(0); }
   .sidebar-brand-text span { display: inline; }
   .sidebar-close-btn { display: flex; }
   .sidebar-backdrop:not([hidden]) { display: block; }
 
   .run-panel {
-    border-left: none;
+    border-inline-start: none;
     border-top: 1px solid var(--border);
     position: static;
     height: auto;

@@ -4,6 +4,19 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Agent Dashboard — AI Software Team Manager</title>
+<!-- Applique lang/dir AVANT le premier paint (voir i18n.js pour la version
+     complete/rejouable) : evite un flash LTR qui bascule en RTL des que
+     i18n.js charge, si la langue sauvegardee est l'hebreu. -->
+<script>
+(function () {
+  try {
+    var lang = localStorage.getItem("agentdashboard.lang");
+    if (["fr", "en", "he"].indexOf(lang) === -1) lang = "fr";
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "he" ? "rtl" : "ltr";
+  } catch (e) {}
+})();
+</script>
 <link rel="icon" type="image/svg+xml" href="favicon.svg" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -13,7 +26,7 @@
 
 <div class="error-banner" id="errorBanner" hidden>
   <span id="errorBannerText"></span>
-  <button type="button" id="errorBannerClose" aria-label="Fermer">&times;</button>
+  <button type="button" id="errorBannerClose" data-i18n-aria-label="common.close">&times;</button>
 </div>
 
 <!-- Ancien mecanisme de bascule Chat/Orchestration/Equipe (voir app.js
@@ -30,7 +43,7 @@
 <!-- Barre mobile (etape 8) : uniquement visible sous 768px (voir style.css).
      Ouvre/ferme la sidebar en tiroir sans dupliquer sa navigation. -->
 <header class="mobile-topbar">
-  <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Ouvrir le menu" aria-expanded="false">
+  <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" data-i18n-aria-label="nav.openMenu" aria-expanded="false">
     <span class="icon" data-icon="menu"></span>
   </button>
   <div class="mobile-topbar-brand">
@@ -47,62 +60,62 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div class="sidebar-brand-text">
         <strong>Agent Dashboard</strong>
-        <span>AI Software Team Manager</span>
+        <span data-i18n="app.tagline">AI Software Team Manager</span>
       </div>
-      <button type="button" class="sidebar-close-btn" id="sidebarCloseBtn" aria-label="Fermer le menu">
+      <button type="button" class="sidebar-close-btn" id="sidebarCloseBtn" data-i18n-aria-label="nav.closeMenu">
         <span class="icon" data-icon="x"></span>
       </button>
     </div>
 
-    <nav class="sidebar-nav" aria-label="Navigation principale">
+    <nav class="sidebar-nav" data-i18n-aria-label="aria.mainNav">
       <div class="nav-group">
-        <span class="nav-group-label">Workspace</span>
+        <span class="nav-group-label" data-i18n="nav.groupWorkspace">Workspace</span>
         <button type="button" class="nav-item" data-view="overview">
-          <span class="nav-icon" data-icon="home"></span>Overview
+          <span class="nav-icon" data-icon="home"></span><span data-i18n="nav.overview">Overview</span>
         </button>
         <button type="button" class="nav-item active" data-view="team">
-          <span class="nav-icon" data-icon="users"></span>Team
+          <span class="nav-icon" data-icon="users"></span><span data-i18n="nav.team">Team</span>
         </button>
         <button type="button" class="nav-item" data-view="runs">
-          <span class="nav-icon" data-icon="play-circle"></span>Runs
+          <span class="nav-icon" data-icon="play-circle"></span><span data-i18n="nav.runs">Runs</span>
         </button>
         <!-- Pas une page distincte : reutilise reellement Team + son Task
              Board (voir setView("tasks") dans app.js, qui appelle
              setMode("team") comme le ferait le bouton Team). -->
         <button type="button" class="nav-item" data-view="tasks">
-          <span class="nav-icon" data-icon="list"></span>Tasks
+          <span class="nav-icon" data-icon="list"></span><span data-i18n="nav.tasks">Tasks</span>
         </button>
         <button type="button" class="nav-item" data-view="chat">
-          <span class="nav-icon" data-icon="message-square"></span>Chat
+          <span class="nav-icon" data-icon="message-square"></span><span data-i18n="nav.chat">Chat</span>
         </button>
       </div>
       <div class="nav-group">
-        <span class="nav-group-label">Monitoring</span>
+        <span class="nav-group-label" data-i18n="nav.groupMonitoring">Monitoring</span>
         <button type="button" class="nav-item" data-view="activity">
-          <span class="nav-icon" data-icon="activity"></span>Activity
+          <span class="nav-icon" data-icon="activity"></span><span data-i18n="nav.activity">Activity</span>
         </button>
         <button type="button" class="nav-item" data-view="history">
-          <span class="nav-icon" data-icon="clock"></span>History
+          <span class="nav-icon" data-icon="clock"></span><span data-i18n="nav.history">History</span>
         </button>
         <!-- Aucune fonction reelle derriere : visible pour la composition de
              la maquette, mais reellement desactive — jamais une fausse page
              (voir aria-disabled + title "Coming soon"). -->
-        <button type="button" class="nav-item" data-view="reports" disabled aria-disabled="true" title="Coming soon">
-          <span class="nav-icon" data-icon="list"></span>Reports
-          <span class="nav-item-soon">Coming soon</span>
+        <button type="button" class="nav-item" data-view="reports" disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+          <span class="nav-icon" data-icon="list"></span><span data-i18n="nav.reports">Reports</span>
+          <span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
         </button>
       </div>
       <div class="nav-group">
-        <span class="nav-group-label">System</span>
+        <span class="nav-group-label" data-i18n="nav.groupSystem">System</span>
         <button type="button" class="nav-item" data-view="providers">
-          <span class="nav-icon" data-icon="plug"></span>Providers
+          <span class="nav-icon" data-icon="plug"></span><span data-i18n="nav.providers">Providers</span>
         </button>
-        <button type="button" class="nav-item" data-view="templates" disabled aria-disabled="true" title="Coming soon">
-          <span class="nav-icon" data-icon="copy"></span>Templates
-          <span class="nav-item-soon">Coming soon</span>
+        <button type="button" class="nav-item" data-view="templates" disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+          <span class="nav-icon" data-icon="copy"></span><span data-i18n="nav.templates">Templates</span>
+          <span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
         </button>
         <button type="button" class="nav-item" data-view="settings">
-          <span class="nav-icon" data-icon="sliders"></span>Settings
+          <span class="nav-icon" data-icon="sliders"></span><span data-i18n="nav.settings">Settings</span>
         </button>
       </div>
     </nav>
@@ -111,7 +124,7 @@
       <!-- Tokens reels cumules (meme donnee que Settings > Consommation de
            tokens, /api/usage) : jamais de quota/pourcentage invente. -->
       <div class="sidebar-footer-card">
-        <span class="sidebar-footer-card-title">Tokens Usage</span>
+        <span class="sidebar-footer-card-title" data-i18n="sidebar.tokensUsage">Tokens Usage</span>
         <span class="sidebar-footer-card-value" id="sidebarTokensValue">0</span>
       </div>
       <!-- Resume reel derive de authState (voir providerStatusSummary dans
@@ -121,17 +134,17 @@
       <div class="sidebar-footer-card sidebar-providers-card">
         <div class="sidebar-provider-summary">
           <span class="dot" id="sidebarProvidersSummaryDot"></span>
-          <span id="sidebarProvidersSummaryText">Providers Status</span>
+          <span id="sidebarProvidersSummaryText" data-i18n="providers.statusUnknown">Providers Status</span>
         </div>
         <div class="sidebar-provider-row">
           <span class="dot" id="sidebarDot-claude"></span>
           <span class="sidebar-provider-text">Claude</span>
-          <span class="sidebar-provider-substatus" id="sidebarStatus-claude">non verifie</span>
+          <span class="sidebar-provider-substatus" id="sidebarStatus-claude" data-i18n="providers.unverified">non verifie</span>
         </div>
         <div class="sidebar-provider-row">
           <span class="dot" id="sidebarDot-codex"></span>
           <span class="sidebar-provider-text">Codex</span>
-          <span class="sidebar-provider-substatus" id="sidebarStatus-codex">non verifie</span>
+          <span class="sidebar-provider-substatus" id="sidebarStatus-codex" data-i18n="providers.unverified">non verifie</span>
         </div>
       </div>
     </div>
@@ -139,12 +152,14 @@
 
   <main class="app-main">
 
-    <!-- Top bar (v2.3) : contexte projet + statut providers reels + raccourci
-         Settings — geometrie rapprochee de la maquette (carte projet ~50%,
-         pill de statut, action Settings a droite). Pas de selecteur
-         multi-projet (un seul dossier actif dans cette app), pas de vrai
-         avatar/compte, pas de Docs/Feedback/theme (aucune fonction reelle
-         derriere) — voir diagnostic v2.1/v2.2/v2.3. -->
+    <!-- Top bar (v2.4) : contexte projet + statut providers reels + actions
+         reelles/honnetes — geometrie de la maquette cible (carte projet,
+         pill de statut, groupe d'actions, separateur, bloc profil). Pas de
+         selecteur multi-projet (un seul dossier actif dans cette app), pas
+         de vrai systeme de comptes applicatif (distinct des comptes
+         Claude/Codex, voir .accounts-bar), pas de Docs/Feedback/theme
+         (aucune fonction reelle derriere) — voir diagnostic v2.1/v2.2/v2.3
+         et README pour le detail REAL / REAL BUT NEEDS CONNECTION / VISUAL. -->
     <header class="app-topbar">
       <div class="app-topbar-project">
         <span class="app-topbar-project-icon icon icon-lg" data-icon="home" aria-hidden="true"></span>
@@ -154,16 +169,43 @@
         </div>
         <!-- Purement decoratif : pas un vrai selecteur multi-projet tant que
              cette fonction n'existe pas reellement. -->
-        <span class="app-topbar-chevron icon icon-sm" data-icon="chevron-right" aria-hidden="true"></span>
+        <span class="app-topbar-chevron icon icon-sm" data-icon="chevron-down" aria-hidden="true"></span>
       </div>
       <div class="app-topbar-status">
         <span class="dot" id="topbarProviderDot"></span>
-        <span id="topbarProviderStatus">Providers Status</span>
+        <span id="topbarProviderStatus" data-i18n="providers.statusUnknown">Providers Status</span>
       </div>
       <div class="app-topbar-right">
-        <button type="button" class="btn-icon" id="topbarSettingsBtn" title="Settings" aria-label="Settings">
-          <span class="icon" data-icon="sliders"></span>
-        </button>
+        <div class="app-topbar-actions">
+          <!-- Aucune destination Docs reelle dans l'app (README non servi,
+               aucune vue documentation) : visible pour la fidelite a la
+               maquette, desactive et honnete — jamais de faux lien. -->
+          <button type="button" class="app-topbar-action" id="topbarDocsBtn" disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+            <span class="icon icon-sm" data-icon="book" aria-hidden="true"></span><span data-i18n="topbar.docs">Docs</span>
+          </button>
+          <!-- Aucun mecanisme de feedback reel dans l'app : meme regle. -->
+          <button type="button" class="app-topbar-action" id="topbarFeedbackBtn" disabled aria-disabled="true" data-i18n-title="common.comingSoon"><span data-i18n="topbar.feedback">Feedback</span></button>
+          <button type="button" class="app-topbar-action app-topbar-action-icon" id="topbarSettingsBtn" data-i18n-title="topbar.settings" data-i18n-aria-label="topbar.settings">
+            <span class="icon icon-sm" data-icon="sliders" aria-hidden="true"></span>
+          </button>
+          <!-- Aucun mecanisme Light/Dark reel (un seul theme, voir
+               style.css) : meme regle. -->
+          <button type="button" class="app-topbar-action app-topbar-action-icon" id="topbarThemeBtn" disabled aria-disabled="true" data-i18n-title="common.comingSoon" data-i18n-aria-label="topbar.theme">
+            <span class="icon icon-sm" data-icon="sun" aria-hidden="true"></span>
+          </button>
+        </div>
+        <span class="app-topbar-separator" aria-hidden="true"></span>
+        <!-- Aucun systeme de comptes/profils applicatif reel : representation
+             neutre et honnete plutot qu'une identite inventee. Le chevron
+             reste decoratif tant qu'aucun menu utilisateur n'existe. -->
+        <div class="app-topbar-profile" data-i18n-title="topbar.noAccountSystem">
+          <span class="app-topbar-profile-avatar" aria-hidden="true">AD</span>
+          <div class="app-topbar-profile-text">
+            <strong>Agent Dashboard</strong>
+            <span data-i18n="topbar.local">Local</span>
+          </div>
+          <span class="app-topbar-chevron icon icon-sm" data-icon="chevron-down" aria-hidden="true"></span>
+        </div>
       </div>
     </header>
 
@@ -174,8 +216,8 @@
     <section class="view-page" id="view-overview" hidden>
       <div class="view-page-header">
         <div>
-          <h2>Overview</h2>
-          <p>Current project — <span id="overviewProjectDir">—</span></p>
+          <h2 data-i18n="nav.overview">Overview</h2>
+          <p id="overviewProjectDir">—</p>
         </div>
       </div>
 
@@ -184,35 +226,35 @@
           <span class="stat-icon" data-icon="users"></span>
           <div class="stat-body">
             <div class="stat-value" id="overviewStatAgents">0</div>
-            <div class="stat-label">Agents</div>
+            <div class="stat-label" data-i18n="overview.agents">Agents</div>
           </div>
         </div>
         <div class="stat-card">
           <span class="stat-icon is-neutral" data-icon="list"></span>
           <div class="stat-body">
             <div class="stat-value" id="overviewStatTasks">0</div>
-            <div class="stat-label">Tasks</div>
+            <div class="stat-label" data-i18n="overview.tasks">Tasks</div>
           </div>
         </div>
         <div class="stat-card">
           <span class="stat-icon is-success" data-icon="play-circle"></span>
           <div class="stat-body">
             <div class="stat-value" id="overviewStatRun">—</div>
-            <div class="stat-label">Run Status</div>
+            <div class="stat-label" data-i18n="overview.runStatus">Run Status</div>
           </div>
         </div>
         <div class="stat-card">
           <span class="stat-icon is-warning" data-icon="zap"></span>
           <div class="stat-body">
             <div class="stat-value" id="overviewStatTokens">0</div>
-            <div class="stat-label">Tokens</div>
+            <div class="stat-label" data-i18n="overview.tokens">Tokens</div>
           </div>
         </div>
       </div>
 
       <section class="overview-block" id="overviewCurrentRun" hidden>
         <div class="overview-block-head">
-          <h3>Current Run</h3>
+          <h3 data-i18n="run.current">Current Run</h3>
           <span class="team-run-status" id="overviewRunStatus"></span>
         </div>
         <p class="overview-run-goal" id="overviewRunGoal"></p>
@@ -220,17 +262,17 @@
       </section>
 
       <section class="overview-block" id="overviewTeamSection" hidden>
-        <h3>AI Team</h3>
+        <h3 data-i18n="team.aiTeam">AI Team</h3>
         <div class="overview-team-list" id="overviewTeamList"></div>
       </section>
 
       <section class="overview-block overview-block-warning" id="overviewAttentionSection" hidden>
-        <h3>Needs Attention</h3>
+        <h3 data-i18n="overview.needsAttention">Needs Attention</h3>
         <div class="overview-attention-list" id="overviewAttentionList"></div>
       </section>
 
       <section class="overview-block" id="overviewHistorySection" hidden>
-        <h3>Recent Runs</h3>
+        <h3 data-i18n="history.recentRuns">Recent Runs</h3>
         <div class="overview-history-list" id="overviewHistoryList"></div>
       </section>
     </section>
@@ -244,12 +286,22 @@
 
       <div class="view-page-header">
         <div>
-          <h2>Team Execution</h2>
-          <p>L'equipe d'agents IA qui construit ton projet</p>
+          <h2 data-i18n="team.execution">Team Execution</h2>
+          <p data-i18n="team.executionSubtitle">L'equipe d'agents IA qui construit ton projet</p>
         </div>
         <div class="view-page-actions">
+          <!-- Aucune fonction reelle d'edition d'une equipe DEJA lancee, ni de
+               mode "Automatic Team" (voir diagnostic) — visibles pour la
+               fidelite a la maquette, desactives et honnetes, jamais de
+               faux clic. -->
+          <button type="button" class="btn-ghost btn-small" id="teamEditTeamBtn" hidden disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+            <span class="icon icon-sm" data-icon="sliders"></span><span data-i18n="team.editTeam">Edit Team</span><span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
+          </button>
+          <button type="button" class="btn-ghost btn-small" id="teamAutoTeamBtn" hidden disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+            <span class="icon icon-sm" data-icon="shuffle"></span><span data-i18n="team.automaticTeam">Automatic Team</span><span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
+          </button>
           <button type="button" class="btn-ghost" id="teamNewObjectiveBtn" hidden>
-            <span class="icon icon-sm" data-icon="zap"></span>Nouvel objectif
+            <span class="icon icon-sm" data-icon="zap"></span><span data-i18n="team.newObjective">Nouvel objectif</span>
           </button>
         </div>
       </div>
@@ -259,7 +311,7 @@
           <span class="stat-icon" data-icon="users"></span>
           <div class="stat-body">
             <div class="stat-value" id="teamStatAgentsValue">0</div>
-            <div class="stat-label">Agents actifs</div>
+            <div class="stat-label" data-i18n="team.activeAgents">Agents actifs</div>
             <div class="stat-sub" id="teamStatAgentsSub"></div>
           </div>
         </div>
@@ -267,7 +319,7 @@
           <span class="stat-icon is-neutral" data-icon="list"></span>
           <div class="stat-body">
             <div class="stat-value" id="teamStatTasksValue">0</div>
-            <div class="stat-label">Taches totales</div>
+            <div class="stat-label" data-i18n="team.totalTasks">Taches totales</div>
             <div class="stat-sub" id="teamStatTasksSub"></div>
           </div>
         </div>
@@ -275,7 +327,7 @@
           <span class="stat-icon is-success" data-icon="play-circle"></span>
           <div class="stat-body">
             <div class="stat-value" id="teamStatRunValue">—</div>
-            <div class="stat-label">Run</div>
+            <div class="stat-label" data-i18n="team.run">Run</div>
             <div class="stat-sub" id="teamStatRunSub"></div>
           </div>
         </div>
@@ -283,7 +335,7 @@
           <span class="stat-icon is-warning" data-icon="zap"></span>
           <div class="stat-body">
             <div class="stat-value" id="teamStatTokensValue">0</div>
-            <div class="stat-label">Tokens (ce run)</div>
+            <div class="stat-label" data-i18n="team.tokensThisRun">Tokens (ce run)</div>
           </div>
         </div>
       </div>
@@ -292,37 +344,37 @@
            pour ce projet (voir isTeamEmpty dans app.js). -->
       <section class="empty-hero panel-card" id="teamEmptyHero" hidden>
         <span class="empty-hero-icon icon icon-lg" data-icon="users"></span>
-        <h3>Build with your AI Team</h3>
-        <p>Decris ce que ton equipe IA doit construire.</p>
+        <h3 data-i18n="team.emptyTitle">Build with your AI Team</h3>
+        <p data-i18n="team.emptySubtitle">Decris ce que ton equipe IA doit construire.</p>
         <div id="teamComposerHeroSlot"></div>
       </section>
 
       <section class="empty-recent" id="teamEmptyRecent" hidden>
         <div class="empty-recent-col">
-          <h4>Recent Runs</h4>
+          <h4 data-i18n="history.recentRuns">Recent Runs</h4>
           <div class="overview-history-list" id="teamEmptyRecentRuns"></div>
         </div>
         <div class="empty-recent-col">
-          <h4>Recent Activity</h4>
+          <h4 data-i18n="activity.recent">Recent Activity</h4>
           <div class="run-panel-activity-list" id="teamEmptyRecentActivity"></div>
         </div>
       </section>
 
       <section class="team-proposal panel-card" id="teamProposalSection" hidden>
-        <h3>Equipe proposee</h3>
+        <h3 data-i18n="team.proposedTeam">Equipe proposee</h3>
         <p class="team-proposal-summary" id="teamProposalSummary"></p>
         <div class="team-proposal-agents" id="teamProposalAgents"></div>
         <div class="composer-controls">
-          <button id="teamLaunchBtn" class="btn-primary">Lancer</button>
-          <button id="teamCancelBtn" class="btn-ghost">Annuler</button>
+          <button id="teamLaunchBtn" class="btn-primary" data-i18n="common.launch">Lancer</button>
+          <button id="teamCancelBtn" class="btn-ghost" data-i18n="common.cancel">Annuler</button>
         </div>
       </section>
 
       <section class="team-view" id="teamViewSection" hidden>
         <div class="team-view-head">
           <div>
-            <h3>AI Team <span class="team-run-status" id="teamRunStatus"></span></h3>
-            <p class="view-section-sub">Agents assignes a ce projet</p>
+            <h3><span data-i18n="team.aiTeam">AI Team</span> <span class="team-run-status" id="teamRunStatus"></span></h3>
+            <p class="view-section-sub" data-i18n="team.assignedAgents">Agents assignes a ce projet</p>
           </div>
         </div>
         <div class="team-usage-summary" id="teamUsageSummary" hidden></div>
@@ -334,21 +386,21 @@
            n'existent pas, jamais affichees comme si elles existaient. -->
       <section class="task-board" id="taskBoardSection" hidden>
         <div>
-          <h3>Task Board</h3>
+          <h3 data-i18n="board.title">Task Board</h3>
           <p class="view-section-sub" id="taskBoardCount"></p>
         </div>
         <div class="task-board-toolbar">
-          <div class="task-board-tabs" role="tablist" aria-label="Vue du Task Board">
-            <button type="button" class="task-board-tab active" data-board-view="board" role="tab" aria-selected="true">Board</button>
-            <button type="button" class="task-board-tab" data-board-view="list" role="tab" aria-selected="false">List</button>
-            <button type="button" class="task-board-tab" data-board-view="deps" role="tab" aria-selected="false">Dependencies</button>
+          <div class="task-board-tabs" role="tablist" data-i18n-aria-label="aria.boardTabs">
+            <button type="button" class="task-board-tab active" data-board-view="board" role="tab" aria-selected="true" data-i18n="board.viewBoard">Board</button>
+            <button type="button" class="task-board-tab" data-board-view="list" role="tab" aria-selected="false" data-i18n="board.viewList">List</button>
+            <button type="button" class="task-board-tab" data-board-view="deps" role="tab" aria-selected="false" data-i18n="board.viewDependencies">Dependencies</button>
           </div>
           <!-- Aucune route d'ajout de tache n'existe encore cote serveur (voir
                diagnostic Task Board) : emplacement prepare pour le Commit 4,
                desactive et honnete entre-temps, jamais un bouton qui ferait
                croire a une fonction deja branchee. -->
-          <button type="button" class="btn-ghost btn-small" id="taskBoardAddBtn" disabled aria-disabled="true" title="Bientot disponible">
-            + Add Task<span class="nav-item-soon">Coming soon</span>
+          <button type="button" class="btn-ghost btn-small" id="taskBoardAddBtn" disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+            <span data-i18n="board.addTask">+ Add Task</span><span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
           </button>
         </div>
         <div class="task-board-columns" id="taskBoardColumns"></div>
@@ -361,38 +413,41 @@
       <div id="teamComposerBarSlot"></div>
 
       <section class="composer" id="teamComposer">
-        <h3 class="composer-title">Ask the team</h3>
-        <label class="composer-label" for="teamGoalInput">Objectif global a atteindre</label>
+        <h3 class="composer-title" data-i18n="composer.title">Ask the team</h3>
+        <label class="composer-label" for="teamGoalInput" data-i18n="composer.goalLabel">Objectif global a atteindre</label>
         <span class="icon composer-bar-icon" data-icon="zap" aria-hidden="true"></span>
-        <textarea id="teamGoalInput" rows="3" placeholder="Ask the team something... (ex: ajoute l'authentification, corrige le build, lance les tests...)"></textarea>
+        <textarea id="teamGoalInput" rows="3" data-i18n-placeholder="composer.placeholder" placeholder="Ask the team something... (ex: ajoute l'authentification, corrige le build, lance les tests...)"></textarea>
         <!-- Vrai garde-fou (voir isComposerLocked/renderTeamState dans
              app.js) : /api/team/start refuse reellement un second run tant
              que celui-ci est planning/executing — jamais laisser croire que
              ceci ajoute une tache au run affiche au-dessus. -->
         <p class="composer-locked-hint" id="composerLockedHint" hidden>
           <span class="icon icon-sm" data-icon="alert-triangle"></span>
-          Une equipe travaille deja sur ce projet — attends la fin du run (ou arrete-le) avant d'envoyer un nouvel objectif.
+          <span data-i18n="composer.lockedHint">Une equipe travaille deja sur ce projet — attends la fin du run (ou arrete-le) avant d'envoyer un nouvel objectif.</span>
         </p>
         <div class="composer-controls">
           <div class="role-picker">
-            <span class="role-picker-label">Qui analyse ?</span>
-            <div class="target-pills" role="radiogroup" aria-label="Choix du planificateur">
+            <span class="role-picker-label" data-i18n="composer.whoAnalyzes">Qui analyse ?</span>
+            <div class="target-pills" role="radiogroup" data-i18n-aria-label="aria.plannerChoice">
               <button type="button" class="pill pill-claude active" data-planner="claude">Claude</button>
               <button type="button" class="pill pill-codex" data-planner="codex">Codex</button>
             </div>
           </div>
-          <button id="teamAnalyzeBtn" class="btn-primary">Envoyer</button>
+          <button id="teamAnalyzeBtn" class="btn-primary" data-i18n-aria-label="common.send">
+            <span class="icon icon-sm" data-icon="send" aria-hidden="true"></span>
+            <span class="btn-label" data-i18n="common.send">Envoyer</span>
+          </button>
         </div>
         <!-- Raccourcis reels (voir GOAL_PRESETS dans app.js) : preremplissent
              #teamGoalInput, meme pipeline /api/team/analyze -> proposition ->
              /api/team/start — jamais une action a part. -->
         <div class="composer-quick-actions">
-          <button type="button" class="quick-action-chip" data-goal-preset="feature">Plan new feature</button>
-          <button type="button" class="quick-action-chip" data-goal-preset="fix">Fix an issue</button>
-          <button type="button" class="quick-action-chip" data-goal-preset="tests">Run tests</button>
-          <button type="button" class="quick-action-chip" data-goal-preset="improve">Improve code</button>
-          <button type="button" class="quick-action-chip" data-goal-preset="security">Review security</button>
-          <button type="button" class="quick-action-chip" data-goal-preset="docs">Update documentation</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="feature" data-i18n="composer.presetFeature">Plan new feature</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="fix" data-i18n="composer.presetFix">Fix an issue</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="tests" data-i18n="composer.presetTests">Run tests</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="improve" data-i18n="composer.presetImprove">Improve code</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="security" data-i18n="composer.presetSecurity">Review security</button>
+          <button type="button" class="quick-action-chip" data-goal-preset="docs" data-i18n="composer.presetDocs">Update documentation</button>
         </div>
       </section>
     </div>
@@ -401,34 +456,34 @@
     <div class="mode-view view-page" id="modeOrch" role="tabpanel" aria-labelledby="modeTabOrch" hidden>
       <div class="view-page-header">
         <div>
-          <h2>Runs <span class="mode-badge">Classic Orchestration</span></h2>
-          <p>Mode maitre / esclave a deux agents fixes (Claude + Codex)</p>
+          <h2><span data-i18n="runs.title">Runs</span> <span class="mode-badge" data-i18n="runs.classicBadge">Classic Orchestration</span></h2>
+          <p data-i18n="runs.subtitle">Mode maitre / esclave a deux agents fixes (Claude + Codex)</p>
         </div>
       </div>
 
       <section class="composer panel-card">
-        <h3 class="composer-title">Orchestration automatique</h3>
-        <label class="composer-label" for="promptInput">Objectif global a atteindre</label>
-        <textarea id="promptInput" rows="3" placeholder="ex: construis le site vitrine complet avec la page d'accueil, un formulaire de contact et la base de donnees des demandes"></textarea>
+        <h3 class="composer-title" data-i18n="runs.composerTitle">Orchestration automatique</h3>
+        <label class="composer-label" for="promptInput" data-i18n="composer.goalLabel">Objectif global a atteindre</label>
+        <textarea id="promptInput" rows="3" data-i18n-placeholder="runs.placeholder" placeholder="ex: construis le site vitrine complet avec la page d'accueil, un formulaire de contact et la base de donnees des demandes"></textarea>
         <div class="composer-controls">
           <div class="role-picker">
-            <span class="role-picker-label">Qui est le maitre ?</span>
-            <div class="target-pills" role="radiogroup" aria-label="Choix du maitre">
-              <button type="button" class="pill pill-claude active" data-master="claude">Claude maitre</button>
-              <button type="button" class="pill pill-codex" data-master="codex">Codex maitre</button>
+            <span class="role-picker-label" data-i18n="runs.whoIsMaster">Qui est le maitre ?</span>
+            <div class="target-pills" role="radiogroup" data-i18n-aria-label="aria.masterChoice">
+              <button type="button" class="pill pill-claude active" data-master="claude" data-i18n="runs.claudeMaster">Claude maitre</button>
+              <button type="button" class="pill pill-codex" data-master="codex" data-i18n="runs.codexMaster">Codex maitre</button>
             </div>
           </div>
-          <button id="sendTask" class="btn-primary">Lancer l'orchestration</button>
+          <button id="sendTask" class="btn-primary" data-i18n="runs.launch">Lancer l'orchestration</button>
         </div>
       </section>
 
       <section class="plan panel-card" id="planSection" hidden>
-        <h3>Plan du maitre</h3>
+        <h3 data-i18n="runs.plan">Plan du maitre</h3>
         <ol class="plan-list" id="planList"></ol>
       </section>
 
       <section class="handoff panel-card" id="handoffSection" hidden>
-        <h3>Journal des agents (ce que chacun a fait, en direct)</h3>
+        <h3 data-i18n="runs.journal">Journal des agents (ce que chacun a fait, en direct)</h3>
         <div class="handoff-feed" id="handoffFeed"></div>
       </section>
 
@@ -437,10 +492,10 @@
           <div class="lane-head">
             <span class="dot"></span>
             <h2>Claude Code</h2>
-            <span class="lane-role" id="role-claude">maitre</span>
-            <span class="lane-state badge" id="state-claude">au repos</span>
+            <span class="lane-role" id="role-claude" data-i18n="runs.master">maitre</span>
+            <span class="lane-state badge" id="state-claude" data-i18n="status.idle">au repos</span>
             <button type="button" class="btn-ghost btn-small copy-console-btn" data-agent="claude">
-              <span class="icon" data-icon="copy"></span>Copier
+              <span class="icon" data-icon="copy"></span><span class="copy-console-btn-label" data-i18n="common.copy">Copier</span>
             </button>
           </div>
           <pre class="console" id="console-claude"></pre>
@@ -450,10 +505,10 @@
           <div class="lane-head">
             <span class="dot"></span>
             <h2>Codex CLI</h2>
-            <span class="lane-role" id="role-codex">esclave</span>
-            <span class="lane-state badge" id="state-codex">au repos</span>
+            <span class="lane-role" id="role-codex" data-i18n="runs.slave">esclave</span>
+            <span class="lane-state badge" id="state-codex" data-i18n="status.idle">au repos</span>
             <button type="button" class="btn-ghost btn-small copy-console-btn" data-agent="codex">
-              <span class="icon" data-icon="copy"></span>Copier
+              <span class="icon" data-icon="copy"></span><span class="copy-console-btn-label" data-i18n="common.copy">Copier</span>
             </button>
           </div>
           <pre class="console" id="console-codex"></pre>
@@ -461,17 +516,17 @@
       </section>
 
       <section class="review panel-card" id="reviewSection" hidden>
-        <h3>Compte-rendu du maitre</h3>
+        <h3 data-i18n="runs.masterReport">Compte-rendu du maitre</h3>
         <p class="review-text" id="reviewText"></p>
       </section>
     </div>
 
     <!-- CHAT — ancien #modeChat. -->
     <div class="mode-view view-page" id="modeChat" role="tabpanel" aria-labelledby="modeTabChat" hidden>
-      <div class="view-page-header"><div><h2>Chat</h2><p>Discussion directe avec Claude ou Codex</p></div></div>
+      <div class="view-page-header"><div><h2 data-i18n="nav.chat">Chat</h2><p data-i18n="chat.subtitle">Discussion directe avec Claude ou Codex</p></div></div>
       <section class="chat-panel panel-card">
         <div class="chat-head">
-          <div class="target-pills" role="radiogroup" aria-label="Agent avec qui discuter">
+          <div class="target-pills" role="radiogroup" data-i18n-aria-label="aria.chatAgentChoice">
             <button type="button" class="pill pill-claude active" data-chat-agent="claude">Claude</button>
             <button type="button" class="pill pill-codex" data-chat-agent="codex">Codex</button>
           </div>
@@ -480,44 +535,44 @@
         <div class="chat-messages" id="chatMessages">
           <div class="chat-empty" id="chatEmpty">
             <span class="icon icon-lg" data-icon="message-square"></span>
-            <p>Ecris un message ci-dessous pour commencer a discuter.</p>
+            <p data-i18n="chat.emptyText">Ecris un message ci-dessous pour commencer a discuter.</p>
           </div>
         </div>
         <div class="chat-input-row">
-          <textarea id="chatInput" rows="2" placeholder="Ecris ton message... (Entree pour envoyer, Maj+Entree pour un saut de ligne)"></textarea>
-          <button id="chatSend" class="btn-primary"><span class="icon icon-sm" data-icon="send"></span>Envoyer</button>
+          <textarea id="chatInput" rows="2" data-i18n-placeholder="chat.placeholder" placeholder="Ecris ton message... (Entree pour envoyer, Maj+Entree pour un saut de ligne)"></textarea>
+          <button id="chatSend" class="btn-primary"><span class="icon icon-sm" data-icon="send"></span><span data-i18n="common.send">Envoyer</span></button>
         </div>
       </section>
     </div>
 
     <!-- ACTIVITY — evenements d'equipe (timeline) + fichiers touches + debogage. -->
     <section class="view-page" id="view-activity" hidden>
-      <div class="view-page-header"><div><h2>Activity</h2><p>Tout ce qui s'est reellement passe, en un coup d'oeil</p></div></div>
+      <div class="view-page-header"><div><h2 data-i18n="nav.activity">Activity</h2><p data-i18n="activity.subtitle">Tout ce qui s'est reellement passe, en un coup d'oeil</p></div></div>
 
       <section class="panel-card">
-        <h3>Evenements de l'equipe</h3>
+        <h3 data-i18n="activity.teamEvents">Evenements de l'equipe</h3>
         <div class="timeline" id="activityTeamTimeline">
-          <p class="timeline-empty">Aucun run Team pour l'instant.</p>
+          <p class="timeline-empty" data-i18n="activity.noTeamRuns">Aucun run Team pour l'instant.</p>
         </div>
       </section>
 
       <section class="activity panel-card">
-        <h3>Fichiers touches dans le dossier</h3>
+        <h3 data-i18n="activity.filesTouched">Fichiers touches dans le dossier</h3>
         <div class="activity-feed" id="activityFeed">
-          <p class="activity-empty">Aucune activite pour l'instant.</p>
+          <p class="activity-empty" data-i18n="activity.none">Aucune activite pour l'instant.</p>
         </div>
       </section>
       <section class="debugpanel panel-card">
-        <h3>Debogage (pourquoi une erreur est arrivee, arrets/pauses...)</h3>
+        <h3 data-i18n="activity.debugTitle">Debogage (pourquoi une erreur est arrivee, arrets/pauses...)</h3>
         <div class="debug-feed" id="debugFeed">
-          <p class="debug-empty" id="debugEmpty">Rien a signaler pour l'instant.</p>
+          <p class="debug-empty" id="debugEmpty" data-i18n="activity.debugEmpty">Rien a signaler pour l'instant.</p>
         </div>
       </section>
     </section>
 
     <!-- HISTORY — historique des runs Team (P1.3, read-only). -->
     <section class="view-page" id="view-history" hidden>
-      <div class="view-page-header"><div><h2>History</h2><p>Runs Team termines ou interrompus — lecture seule</p></div></div>
+      <div class="view-page-header"><div><h2 data-i18n="nav.history">History</h2><p data-i18n="history.subtitle">Runs Team termines ou interrompus — lecture seule</p></div></div>
       <section class="team-history panel-card" id="teamHistorySection" hidden>
         <div class="team-history-list" id="teamHistoryList"></div>
         <div class="team-history-detail" id="teamHistoryDetail" hidden></div>
@@ -526,10 +581,10 @@
 
     <!-- PROVIDERS — connexion Claude/Codex, pause/stop. -->
     <section class="view-page" id="view-providers" hidden>
-      <div class="view-page-header"><div><h2>Providers</h2><p>Claude et Codex — les deux seuls providers supportes</p></div></div>
+      <div class="view-page-header"><div><h2 data-i18n="nav.providers">Providers</h2><p data-i18n="providers.subtitle">Claude et Codex — les deux seuls providers supportes</p></div></div>
       <div class="accounts-bar">
-        <button type="button" class="stop-all-btn" id="stopAllBtn" title="Arrete le chat, l'orchestration classique et toute equipe en cours">
-          <span class="icon icon-sm" data-icon="stop-circle"></span>STOP ALL
+        <button type="button" class="stop-all-btn" id="stopAllBtn" data-i18n-title="providers.stopAllTitle">
+          <span class="icon icon-sm" data-icon="stop-circle"></span><span data-i18n="providers.stopAll">STOP ALL</span>
         </button>
 
         <div class="provider-card panel-card">
@@ -537,13 +592,13 @@
             <span class="team-agent-avatar" aria-hidden="true">CL</span>
             <div>
               <strong>Claude</strong>
-              <span class="account-status" id="authStatus-claude">non verifie</span>
+              <span class="account-status" id="authStatus-claude" data-i18n="providers.unverified">non verifie</span>
             </div>
           </div>
           <div class="provider-card-actions">
-            <button type="button" class="btn-ghost btn-small" id="authBtn-claude">Se connecter</button>
-            <button type="button" class="btn-ghost btn-small pause-btn" id="pauseBtn-claude" data-agent="claude" data-paused="false">Pause</button>
-            <button type="button" class="btn-ghost btn-small stop-btn" id="stopBtn-claude" data-agent="claude">Stop</button>
+            <button type="button" class="btn-ghost btn-small" id="authBtn-claude" data-i18n="providers.connect">Se connecter</button>
+            <button type="button" class="btn-ghost btn-small pause-btn" id="pauseBtn-claude" data-agent="claude" data-paused="false" data-i18n="common.pause">Pause</button>
+            <button type="button" class="btn-ghost btn-small stop-btn" id="stopBtn-claude" data-agent="claude" data-i18n="common.stop">Stop</button>
           </div>
         </div>
 
@@ -552,43 +607,84 @@
             <span class="team-agent-avatar provider-avatar-codex" aria-hidden="true">CX</span>
             <div>
               <strong>Codex</strong>
-              <span class="account-status" id="authStatus-codex">non verifie</span>
+              <span class="account-status" id="authStatus-codex" data-i18n="providers.unverified">non verifie</span>
             </div>
           </div>
           <div class="provider-card-actions">
-            <button type="button" class="btn-ghost btn-small" id="authBtn-codex">Se connecter</button>
-            <button type="button" class="btn-ghost btn-small pause-btn" id="pauseBtn-codex" data-agent="codex" data-paused="false">Pause</button>
-            <button type="button" class="btn-ghost btn-small stop-btn" id="stopBtn-codex" data-agent="codex">Stop</button>
+            <button type="button" class="btn-ghost btn-small" id="authBtn-codex" data-i18n="providers.connect">Se connecter</button>
+            <button type="button" class="btn-ghost btn-small pause-btn" id="pauseBtn-codex" data-agent="codex" data-paused="false" data-i18n="common.pause">Pause</button>
+            <button type="button" class="btn-ghost btn-small stop-btn" id="stopBtn-codex" data-agent="codex" data-i18n="common.stop">Stop</button>
           </div>
         </div>
 
         <pre class="auth-log" id="authLog" hidden></pre>
-        <p class="account-hint">"Connecte" ici veut dire que ce dashboard peut lancer Claude/Codex pour toi — ca n'affiche rien de special sur claude.ai ou chatgpt.com, c'est normal.</p>
+        <p class="account-hint" data-i18n="providers.hint">"Connecte" ici veut dire que ce dashboard peut lancer Claude/Codex pour toi — ca n'affiche rien de special sur claude.ai ou chatgpt.com, c'est normal.</p>
       </div>
     </section>
 
-    <!-- SETTINGS — dossier de projet + consommation de tokens. -->
+    <!-- SETTINGS — dossier de projet + consommation de tokens + interface. -->
     <section class="view-page" id="view-settings" hidden>
-      <div class="view-page-header"><div><h2>Settings</h2><p>Reglages reellement presents dans l'application</p></div></div>
+      <div class="view-page-header"><div><h2 data-i18n="nav.settings">Settings</h2><p data-i18n="settings.subtitle">Reglages reellement presents dans l'application</p></div></div>
+
+      <div class="settings-block panel-card lang-picker-card">
+        <h4 data-i18n="settings.interface">Interface</h4>
+        <div class="lang-picker">
+          <div class="lang-picker-heading">
+            <span class="lang-picker-icon-box" aria-hidden="true">🌐</span>
+            <div class="lang-picker-heading-text">
+              <span class="lang-picker-label" id="langPickerLabelText" data-i18n="settings.language">Langue</span>
+              <p class="lang-picker-desc" data-i18n="settings.languageDesc">Choisis la langue de l'interface</p>
+            </div>
+          </div>
+          <!-- Combobox accessible (WAI-ARIA listbox pattern) : remplace visuellement
+               le <select> natif, mais appelle exactement setLang() (voir
+               initLanguagePicker dans app.js) — aucune seconde source de verite,
+               aucun etat de langue duplique. -->
+          <div class="lang-picker-field">
+            <button type="button" class="lang-picker-trigger" id="langPickerTrigger" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="langPickerLabelText langPickerCurrent">
+              <span class="lang-picker-flag" id="langPickerFlag" aria-hidden="true">FR</span>
+              <span class="lang-picker-current" id="langPickerCurrent">Français</span>
+              <span class="lang-picker-chevron icon icon-sm" data-icon="chevron-down" aria-hidden="true"></span>
+            </button>
+            <ul class="lang-picker-menu" id="langPickerMenu" role="listbox" aria-labelledby="langPickerLabelText" hidden>
+              <li class="lang-picker-option" role="option" data-lang="fr" aria-selected="true" tabindex="-1">
+                <span class="lang-picker-flag" aria-hidden="true">FR</span>
+                <span class="lang-picker-option-label" data-i18n="settings.langFrench">Français</span>
+                <span class="lang-picker-check icon icon-sm" data-icon="check-circle" aria-hidden="true"></span>
+              </li>
+              <li class="lang-picker-option" role="option" data-lang="en" aria-selected="false" tabindex="-1">
+                <span class="lang-picker-flag" aria-hidden="true">EN</span>
+                <span class="lang-picker-option-label" data-i18n="settings.langEnglish">English</span>
+                <span class="lang-picker-check icon icon-sm" data-icon="check-circle" aria-hidden="true"></span>
+              </li>
+              <li class="lang-picker-option" role="option" data-lang="he" aria-selected="false" tabindex="-1">
+                <span class="lang-picker-flag" aria-hidden="true">HE</span>
+                <span class="lang-picker-option-label" data-i18n="settings.langHebrew">עברית</span>
+                <span class="lang-picker-check icon icon-sm" data-icon="check-circle" aria-hidden="true"></span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
 
       <div class="settings-block dir-config panel-card">
-        <h4>Dossier de projet</h4>
-        <label for="dirInput">Chemin actif</label>
+        <h4 data-i18n="settings.projectFolder">Dossier de projet</h4>
+        <label for="dirInput" data-i18n="settings.activePath">Chemin actif</label>
         <div class="dir-row">
-          <input id="dirInput" type="text" placeholder="/chemin/vers/mon-projet" />
-          <button id="dirSave" class="btn-ghost">Utiliser</button>
+          <input id="dirInput" type="text" data-i18n-placeholder="settings.pathPlaceholder" placeholder="/chemin/vers/mon-projet" />
+          <button id="dirSave" class="btn-ghost" data-i18n="common.use">Utiliser</button>
         </div>
         <p id="dirStatus" class="dir-status"></p>
       </div>
 
       <div class="settings-block panel-card">
-        <h4>Consommation de tokens</h4>
+        <h4 data-i18n="settings.tokenUsage">Consommation de tokens</h4>
         <div class="usage-panel">
           <div class="usage-head">
-            <h3>Total cumule</h3>
-            <button id="usageReset" class="btn-ghost btn-small">Reinitialiser</button>
+            <h3 data-i18n="settings.totalCumulative">Total cumule</h3>
+            <button id="usageReset" class="btn-ghost btn-small" data-i18n="common.reset">Reinitialiser</button>
           </div>
-          <p class="usage-hint">Persiste entre les redemarrages, lu en direct dans les journaux locaux des deux CLI.</p>
+          <p class="usage-hint" data-i18n="settings.usageHint">Persiste entre les redemarrages, lu en direct dans les journaux locaux des deux CLI.</p>
 
           <div class="usage-card usage-claude">
             <div class="usage-card-head">
@@ -597,10 +693,10 @@
             </div>
             <div class="usage-total" id="usage-claude-total">0</div>
             <div class="usage-breakdown">
-              <span>entree <b id="usage-claude-input">0</b></span>
-              <span>sortie <b id="usage-claude-output">0</b></span>
-              <span>cache lu <b id="usage-claude-cacheRead">0</b></span>
-              <span>cache ecrit <b id="usage-claude-cacheWrite">0</b></span>
+              <span><span data-i18n="settings.tokenInput">entree</span> <b id="usage-claude-input">0</b></span>
+              <span><span data-i18n="settings.tokenOutput">sortie</span> <b id="usage-claude-output">0</b></span>
+              <span><span data-i18n="settings.tokenCacheRead">cache lu</span> <b id="usage-claude-cacheRead">0</b></span>
+              <span><span data-i18n="settings.tokenCacheWrite">cache ecrit</span> <b id="usage-claude-cacheWrite">0</b></span>
             </div>
           </div>
 
@@ -611,10 +707,10 @@
             </div>
             <div class="usage-total" id="usage-codex-total">0</div>
             <div class="usage-breakdown">
-              <span>entree <b id="usage-codex-input">0</b></span>
-              <span>sortie <b id="usage-codex-output">0</b></span>
-              <span>cache <b id="usage-codex-cached">0</b></span>
-              <span>raisonnement <b id="usage-codex-reasoning">0</b></span>
+              <span><span data-i18n="settings.tokenInput">entree</span> <b id="usage-codex-input">0</b></span>
+              <span><span data-i18n="settings.tokenOutput">sortie</span> <b id="usage-codex-output">0</b></span>
+              <span><span data-i18n="settings.tokenCache">cache</span> <b id="usage-codex-cached">0</b></span>
+              <span><span data-i18n="settings.tokenReasoning">raisonnement</span> <b id="usage-codex-reasoning">0</b></span>
             </div>
           </div>
         </div>
@@ -632,7 +728,7 @@
          run), Objective + action reelle dans un second bloc distinct. -->
     <section class="run-panel-section">
       <div class="run-panel-section-head">
-        <h3>Current Run</h3>
+        <h3 data-i18n="run.current">Current Run</h3>
         <span class="team-run-status" id="runPanelStatus"></span>
       </div>
       <p class="run-panel-meta" id="runPanelMeta"></p>
@@ -643,10 +739,10 @@
     </section>
 
     <section class="run-panel-section">
-      <span class="run-panel-goal-label">Objective</span>
+      <span class="run-panel-goal-label" data-i18n="run.objective">Objective</span>
       <p class="run-panel-goal" id="runPanelGoal"></p>
       <div class="run-panel-actions" id="runPanelActions">
-        <button id="teamStopBtn" class="btn-ghost btn-small">Arreter l'equipe</button>
+        <button id="teamStopBtn" class="btn-ghost btn-small" data-i18n="run.stopTeam">Arreter l'equipe</button>
       </div>
     </section>
 
@@ -656,14 +752,14 @@
          criteres reels. -->
     <section class="run-panel-section" id="runPanelAcceptance" hidden>
       <div class="run-panel-section-head">
-        <h3>Acceptance Criteria <span class="run-panel-subtle">(QA Guard)</span></h3>
+        <h3><span data-i18n="run.acceptanceCriteria">Acceptance Criteria</span> <span class="run-panel-subtle" data-i18n="run.qaGuard">(QA Guard)</span></h3>
         <span class="run-panel-acceptance-count" id="runPanelAcceptanceCount"></span>
       </div>
       <ul class="acceptance-list" id="runPanelAcceptanceList"></ul>
     </section>
 
     <section class="run-panel-section">
-      <h3>Activity Feed</h3>
+      <h3 data-i18n="run.activityFeed">Activity Feed</h3>
       <div class="timeline" id="runPanelActivityList"></div>
     </section>
 
@@ -674,17 +770,18 @@
       <div class="team-review-banner-text">
         <span class="icon" data-icon="alert-triangle"></span>
         <div>
-          <strong>Revue humaine requise</strong>
+          <strong data-i18n="run.humanReviewRequired">Revue humaine requise</strong>
           <p id="teamReviewBannerReason"></p>
           <ul class="team-review-banner-tasks" id="teamReviewBannerTasks" hidden></ul>
         </div>
       </div>
-      <button id="teamResumeBtn" class="btn-primary btn-small">Reprendre</button>
+      <button id="teamResumeBtn" class="btn-primary btn-small" data-i18n="common.resume">Reprendre</button>
     </div>
   </aside>
 
 </div>
 
+<script src="i18n.js"></script>
 <script src="icons.js"></script>
 <script src="app.js"></script>
 </body>

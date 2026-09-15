@@ -43,6 +43,148 @@ modeTabs.team.addEventListener("click", () => {
 // --- Icones locales (public/icons.js, charge avant ce script) --------------
 applyStaticIcons();
 
+// --- i18n (public/i18n.js, charge avant ce script) --------------------------
+applyTranslations();
+document.title = `Agent Dashboard — ${t("app.tagline")}`;
+
+// Rejoue le rendu des vues dynamiques deja affichees a partir de l'etat deja
+// en memoire (latestTeamState/latestHistory/currentProjectDir/lastUsage...) —
+// jamais un nouvel appel reseau juste pour changer de langue.
+function refreshDynamicTranslations() {
+  document.title = `Agent Dashboard — ${t("app.tagline")}`;
+  applyRoleLabels();
+  updateTopbarProviderStatus();
+  updateSidebarProviderSummary();
+  updateTopbarProject();
+  // applyTranslations() vient de reposer le libelle STATIQUE "Pause" via
+  // data-i18n sur ces boutons — corrige immediatement les deux qui sont
+  // reellement en pause (dataset.paused), sinon leur etat visuel mentirait.
+  document.querySelectorAll(".pause-btn").forEach((btn) => {
+    setPauseState(btn.dataset.agent, btn.dataset.paused === "true");
+  });
+  // dirStatus (voir loadConfig/dirSave) n'est pas re-rendu par un des appels
+  // ci-dessous : le recalculer directement depuis currentProjectDir evite
+  // qu'il reste fige dans l'ancienne langue apres un changement.
+  if (currentProjectDir) {
+    document.getElementById("dirStatus").textContent = t("settings.activeFolderPrefix", { dir: currentProjectDir });
+  }
+  if (lastUsagePayload) renderUsage(lastUsagePayload);
+  if (latestTeamState) renderTeamState(latestTeamState);
+  renderTeamHistory(latestHistory);
+  if (teamHistoryDetail && !teamHistoryDetail.hidden && lastHistoryDetailData) {
+    renderTeamHistoryDetail(lastHistoryDetailData);
+  }
+  if (currentView === "overview") renderOverview();
+  renderChatThread();
+}
+onLanguageChange(refreshDynamicTranslations);
+
+// --- Language Picker (Settings > Interface) ---------------------------------
+// Combobox accessible (WAI-ARIA "collapsible listbox" pattern) qui remplace
+// visuellement le <select> natif — mais appelle exactement le meme mecanisme
+// canonique (setLang) que n'importe quel autre appelant : aucune seconde
+// source de verite sur la langue active, juste une autre presentation.
+// Badges code-langue (pas des emoji drapeau : sur ce Windows/Chromium, les
+// sequences "regional indicator" retombent en repli texte brut "FR"/"EN"/"HE"
+// en gras plutot qu'en drapeau colore — voir QA visuelle. Le badge stylise
+// (voir .lang-picker-flag) assume ce texte au lieu de simuler un drapeau
+// casse.
+const LANG_FLAGS = { fr: "FR", en: "EN", he: "HE" };
+
+function initLanguagePicker() {
+  const trigger = document.getElementById("langPickerTrigger");
+  const menu = document.getElementById("langPickerMenu");
+  const flagEl = document.getElementById("langPickerFlag");
+  const currentEl = document.getElementById("langPickerCurrent");
+  if (!trigger || !menu) return;
+  const options = Array.from(menu.querySelectorAll(".lang-picker-option"));
+
+  // Reflete l'etat i18n reel (getLang()) sur le trigger + les options —
+  // rejoue a chaque changement de langue (voir onLanguageChange plus bas),
+  // apres que applyTranslations() ait deja repose les libelles traduits.
+  function syncDisplay() {
+    const lang = getLang();
+    flagEl.textContent = LANG_FLAGS[lang] || "";
+    options.forEach((opt) => {
+      const isActive = opt.dataset.lang === lang;
+      opt.setAttribute("aria-selected", String(isActive));
+      opt.classList.toggle("is-active", isActive);
+      if (isActive) {
+        const label = opt.querySelector(".lang-picker-option-label");
+        currentEl.textContent = label ? label.textContent : "";
+      }
+    });
+  }
+
+  function openMenu() {
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.classList.add("is-open");
+    const active = options.find((o) => o.dataset.lang === getLang()) || options[0];
+    active.focus();
+    document.addEventListener("click", onOutsideClick, true);
+  }
+  function closeMenu(refocusTrigger) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.classList.remove("is-open");
+    document.removeEventListener("click", onOutsideClick, true);
+    if (refocusTrigger) trigger.focus();
+  }
+  function onOutsideClick(evt) {
+    if (!menu.contains(evt.target) && evt.target !== trigger) closeMenu(false);
+  }
+
+  trigger.addEventListener("click", () => {
+    if (menu.hidden) openMenu();
+    else closeMenu(false);
+  });
+  trigger.addEventListener("keydown", (evt) => {
+    if (evt.key === "ArrowDown" || evt.key === "ArrowUp" || evt.key === "Enter" || evt.key === " ") {
+      evt.preventDefault();
+      openMenu();
+    } else if (evt.key === "Escape") {
+      closeMenu(false);
+    }
+  });
+
+  options.forEach((opt, index) => {
+    opt.addEventListener("click", () => {
+      setLang(opt.dataset.lang);
+      closeMenu(true);
+    });
+    opt.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter" || evt.key === " ") {
+        evt.preventDefault();
+        setLang(opt.dataset.lang);
+        closeMenu(true);
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        closeMenu(true);
+      } else if (evt.key === "ArrowDown") {
+        evt.preventDefault();
+        (options[index + 1] || options[0]).focus();
+      } else if (evt.key === "ArrowUp") {
+        evt.preventDefault();
+        (options[index - 1] || options[options.length - 1]).focus();
+      } else if (evt.key === "Home") {
+        evt.preventDefault();
+        options[0].focus();
+      } else if (evt.key === "End") {
+        evt.preventDefault();
+        options[options.length - 1].focus();
+      } else if (evt.key === "Tab") {
+        closeMenu(false);
+      }
+    });
+  });
+
+  onLanguageChange(syncDisplay);
+  syncDisplay();
+}
+initLanguagePicker();
+
 // --- Navigation sidebar (etape 3) -------------------------------------------
 // N'ecrase pas l'ancien mecanisme ci-dessus (setMode/modeViews/modeTabs,
 // toujours utilise pour Team/Runs(classique)/Chat) : setView() l'appelle
@@ -155,8 +297,8 @@ let master = "claude";
 
 function applyRoleLabels() {
   const slave = master === "claude" ? "codex" : "claude";
-  roleLabels[master].textContent = "maitre";
-  roleLabels[slave].textContent = "esclave";
+  roleLabels[master].textContent = t("runs.master");
+  roleLabels[slave].textContent = t("runs.slave");
   roleLabels[master].classList.add("is-master");
   roleLabels[slave].classList.remove("is-master");
 }
@@ -191,17 +333,17 @@ function setState(agent, status) {
   if (!el || !lane) return;
   lane.classList.remove("busy", "error");
   if (status === "running") {
-    el.textContent = "en cours...";
+    el.textContent = t("status.running");
     lane.classList.add("busy");
   } else if (status === "done") {
-    el.textContent = "termine";
+    el.textContent = t("status.done");
   } else if (status === "error") {
-    el.textContent = "erreur";
+    el.textContent = t("status.error");
     lane.classList.add("error");
   } else if (status === "") {
-    el.textContent = "en attente";
+    el.textContent = t("status.waiting");
   } else {
-    el.textContent = "au repos";
+    el.textContent = t("status.idle");
   }
 }
 
@@ -210,7 +352,7 @@ function addActivity(event, file) {
   if (feed.querySelector(".activity-empty")) feed.innerHTML = "";
   const row = document.createElement("div");
   row.className = "activity-item";
-  const time = new Date().toLocaleTimeString();
+  const time = new Date().toLocaleTimeString(currentLocale());
   row.innerHTML = `<span>${time}</span><span class="ev">${event}</span><span>${file}</span>`;
   feed.prepend(row);
   while (feed.children.length > 40) feed.removeChild(feed.lastChild);
@@ -229,7 +371,7 @@ function renderPlan(subtasks) {
     li.dataset.assignee = s.assignee;
     const tag = document.createElement("span");
     tag.className = `subtask-tag subtask-tag-${s.assignee}`;
-    tag.textContent = s.assignee === "master" ? "Maitre" : "Esclave";
+    tag.textContent = s.assignee === "master" ? t("runs.master") : t("runs.slave");
     li.appendChild(tag);
     li.appendChild(document.createTextNode(s.task));
     planList.appendChild(li);
@@ -254,7 +396,7 @@ function addHandoffEntry(entry) {
   row.className = "handoff-item";
   const tag = document.createElement("span");
   tag.className = `subtask-tag subtask-tag-${entry.assignee}`;
-  tag.textContent = entry.assignee === "master" ? "Maitre" : "Esclave";
+  tag.textContent = entry.assignee === "master" ? t("runs.master") : t("runs.slave");
   row.appendChild(tag);
   const body = document.createElement("div");
   body.className = "handoff-body";
@@ -324,18 +466,18 @@ async function copyText(text) {
 }
 
 document.querySelectorAll(".copy-console-btn").forEach((btn) => {
+  const label = btn.querySelector(".copy-console-btn-label");
   btn.addEventListener("click", async () => {
     const agent = btn.dataset.agent;
     const el = consoles[agent];
-    if (!el) return;
+    if (!el || !label) return;
     const text = el.textContent || "";
-    const original = btn.textContent;
     if (!text) {
-      btn.textContent = "Rien a copier";
+      label.textContent = t("runs.nothingToCopy");
     } else {
-      btn.textContent = (await copyText(text)) ? "Copie !" : "Echec de la copie";
+      label.textContent = (await copyText(text)) ? t("runs.copied") : t("runs.copyFailed");
     }
-    setTimeout(() => { btn.textContent = original; }, 1500);
+    setTimeout(() => { label.textContent = t("common.copy"); }, 1500);
   });
 });
 
@@ -361,14 +503,14 @@ function connect() {
         handleOrchestrationStatus(msg);
         break;
       case "review":
-        reviewText.textContent = msg.text || "(pas de reponse du maitre)";
+        reviewText.textContent = msg.text || t("runs.noMasterResponse");
         reviewSection.hidden = false;
         break;
       case "file":
         addActivity(msg.event, msg.file);
         break;
       case "config":
-        document.getElementById("dirStatus").textContent = `Dossier actif : ${msg.projectDir}`;
+        document.getElementById("dirStatus").textContent = t("settings.activeFolderPrefix", { dir: msg.projectDir });
         currentProjectDir = msg.projectDir || "";
         updateTopbarProject();
         if (currentView === "overview") renderOverview();
@@ -382,7 +524,7 @@ function connect() {
       case "chat-status":
         chatThinking[msg.agent] = msg.status === "thinking";
         if (msg.agent === chatAgent) {
-          chatStatus.textContent = chatThinking[msg.agent] ? "en train d'ecrire..." : "";
+          chatStatus.textContent = chatThinking[msg.agent] ? t("chat.thinking") : "";
           chatStatus.classList.toggle("is-thinking", chatThinking[msg.agent]);
         }
         break;
@@ -427,10 +569,10 @@ const authLog = document.getElementById("authLog");
 // s'afficher de facon compacte (pied de sidebar, top bar) — une seule
 // formulation, jamais deux qui pourraient diverger.
 function providerStatusLabel(status) {
-  return status === "connected" ? "connecte"
-    : status === "connecting" ? "connexion..."
-    : status === "error" ? "erreur"
-    : "non verifie";
+  return status === "connected" ? t("providers.connected")
+    : status === "connecting" ? t("providers.connecting")
+    : status === "error" ? t("providers.error")
+    : t("providers.unverified");
 }
 
 // Dernier statut reel connu par provider (mis a jour uniquement par
@@ -444,9 +586,9 @@ const authState = { claude: "unverified", codex: "unverified" };
 // compte honnete (1/2) ou un intitule neutre, jamais un mensonge.
 function providerStatusSummary() {
   const connectedCount = ["claude", "codex"].filter((p) => authState[p] === "connected").length;
-  if (connectedCount === 2) return { text: "All Providers Online", tone: "online" };
-  if (connectedCount === 1) return { text: "1/2 Providers Online", tone: "partial" };
-  return { text: "Providers Status", tone: "offline" };
+  if (connectedCount === 2) return { text: t("providers.allOnline"), tone: "online" };
+  if (connectedCount === 1) return { text: t("providers.halfOnline"), tone: "partial" };
+  return { text: t("providers.statusUnknown"), tone: "offline" };
 }
 
 function applyProviderSummaryTone(dotEl, tone) {
@@ -482,20 +624,20 @@ function setAuthStatus(agent, status, error, email) {
   if (!el) return;
   el.classList.remove("connecting", "connected", "error");
   if (status === "connecting") {
-    el.textContent = "connexion en cours (regarde ton navigateur)...";
+    el.textContent = t("providers.connectingHint");
     el.classList.add("connecting");
   } else if (status === "connected") {
-    el.textContent = email ? `connecte — ${email}` : "connecte";
+    el.textContent = email ? t("providers.connectedWithEmail", { email }) : t("providers.connectedPlain");
     el.classList.add("connected");
     if (btn) btn.disabled = false;
     stopCredentialsPoll(agent);
   } else if (status === "error") {
-    el.textContent = error || "echec de connexion";
+    el.textContent = error || t("providers.connectionFailed");
     el.classList.add("error");
     if (btn) btn.disabled = false;
     stopCredentialsPoll(agent);
   } else {
-    el.textContent = "non verifie";
+    el.textContent = t("providers.unverified");
   }
 
   // Miroir dans le pied de sidebar (etape 3) : meme information, forme
@@ -535,7 +677,7 @@ function setAuthStatus(agent, status, error, email) {
         btn.disabled = false;
       }
     } catch {
-      setAuthStatus(agent, "error", "Erreur de connexion au serveur.");
+      setAuthStatus(agent, "error", t("errors.serverConnection"));
       btn.disabled = false;
     }
   });
@@ -589,7 +731,7 @@ function setPauseState(agent, paused) {
   const btn = document.getElementById(`pauseBtn-${agent}`);
   if (!btn) return;
   btn.dataset.paused = paused ? "true" : "false";
-  btn.textContent = paused ? "Reprendre" : "Pause";
+  btn.textContent = paused ? t("common.resume") : t("common.pause");
   btn.classList.toggle("is-paused", paused);
 }
 
@@ -605,9 +747,9 @@ document.querySelectorAll(".pause-btn").forEach((btn) => {
       });
       const data = await res.json();
       if (data.ok) setPauseState(agent, data.paused);
-      else showError(data.error || "Echec.");
+      else showError(data.error || t("errors.genericFailed"));
     } catch {
-      showError("Erreur de connexion au serveur.");
+      showError(t("errors.serverConnection"));
     }
   });
 });
@@ -622,9 +764,9 @@ document.querySelectorAll(".stop-btn").forEach((btn) => {
         body: JSON.stringify({ agent }),
       });
       const data = await res.json();
-      if (!data.ok) showError(data.error || "Rien a arreter.");
+      if (!data.ok) showError(data.error || t("errors.nothingToStop"));
     } catch {
-      showError("Erreur de connexion au serveur.");
+      showError(t("errors.serverConnection"));
     }
   });
 });
@@ -639,7 +781,7 @@ function addDebugEntry(entry) {
   row.className = `debug-item debug-${entry.level}`;
   const time = document.createElement("span");
   time.className = "debug-time";
-  time.textContent = new Date(entry.time).toLocaleTimeString();
+  time.textContent = new Date(entry.time).toLocaleTimeString(currentLocale());
   const msg = document.createElement("span");
   msg.className = "debug-msg";
   msg.textContent = entry.message;
@@ -682,7 +824,7 @@ function renderChatThread() {
     turns.forEach((t) => chatMessagesEl.appendChild(buildBubble(t)));
   }
   chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
-  chatStatus.textContent = chatThinking[chatAgent] ? "en train d'ecrire..." : "";
+  chatStatus.textContent = chatThinking[chatAgent] ? t("chat.thinking") : "";
   chatStatus.classList.toggle("is-thinking", chatThinking[chatAgent]);
 }
 
@@ -726,9 +868,9 @@ function sendChatMessage() {
   })
     .then((r) => r.json())
     .then((data) => {
-      if (!data.ok) showError(data.error || "Echec de l'envoi.");
+      if (!data.ok) showError(data.error || t("errors.chatSendFailed"));
     })
-    .catch(() => showError("Erreur de connexion au serveur."))
+    .catch(() => showError(t("errors.serverConnection")))
     .finally(() => { chatSend.disabled = false; });
 }
 
@@ -757,7 +899,7 @@ renderChatThread();
 
 // --- Consommation de tokens en direct ---------------------------------------
 function fmt(n) {
-  return (n || 0).toLocaleString("fr-FR");
+  return (n || 0).toLocaleString(currentLocale());
 }
 
 // Format compact (1.15B / 128.5K...) pour le pied de sidebar (v2.2) — la
@@ -783,8 +925,14 @@ function formatCompactNumber(n) {
   return fmt(value);
 }
 
+// Dernier payload reel recu (voir /api/usage et l'evenement WS "usage") :
+// permet de re-rendre exactement les memes nombres avec les libelles/le
+// formatage de la nouvelle langue au changement, sans nouvel appel reseau.
+let lastUsagePayload = null;
+
 function renderUsage(usage) {
   if (!usage) return;
+  lastUsagePayload = usage;
   const c = usage.claude || {};
   const x = usage.codex || {};
   const claudeTotal = (c.input || 0) + (c.output || 0) + (c.cacheRead || 0) + (c.cacheWrite || 0);
@@ -841,7 +989,7 @@ function handleOrchestrationStatus(msg) {
     setState("claude", "error");
     setState("codex", "error");
     btn.disabled = false;
-    showError(msg.error || "L'orchestration a echoue.");
+    showError(msg.error || t("errors.orchestrationFailed"));
   }
 }
 
@@ -864,11 +1012,11 @@ document.getElementById("sendTask").addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.error || "Echec du lancement.");
+      showError(data.error || t("errors.launchFailed"));
       btn.disabled = false;
     }
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
     btn.disabled = false;
   }
 });
@@ -885,7 +1033,7 @@ function updateTopbarProject() {
   if (!nameEl) return;
   const dir = currentProjectDir || "";
   const segments = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
-  nameEl.textContent = segments[segments.length - 1] || "Projet";
+  nameEl.textContent = segments[segments.length - 1] || t("topbar.defaultProjectName");
   if (pathEl) pathEl.textContent = dir;
 }
 
@@ -893,7 +1041,7 @@ async function loadConfig() {
   const res = await fetch("/api/config");
   const data = await res.json();
   document.getElementById("dirInput").value = data.projectDir;
-  document.getElementById("dirStatus").textContent = `Dossier actif : ${data.projectDir}`;
+  document.getElementById("dirStatus").textContent = t("settings.activeFolderPrefix", { dir: data.projectDir });
   currentProjectDir = data.projectDir || "";
   updateTopbarProject();
   if (currentView === "overview") renderOverview();
@@ -910,8 +1058,8 @@ document.getElementById("dirSave").addEventListener("click", async () => {
   });
   const data = await res.json();
   document.getElementById("dirStatus").textContent = data.ok
-    ? `Dossier actif : ${data.projectDir}`
-    : `Erreur : ${data.error}`;
+    ? t("settings.activeFolderPrefix", { dir: data.projectDir })
+    : `${t("providers.error")} : ${data.error}`;
   if (data.ok) {
     currentProjectDir = data.projectDir || "";
     updateTopbarProject();
@@ -995,6 +1143,8 @@ const teamStatGrid = document.getElementById("teamStatGrid");
 
 // --- Densification Team v2 (composer unique deplace, etat EMPTY) -----------
 const teamNewObjectiveBtn = document.getElementById("teamNewObjectiveBtn");
+const teamEditTeamBtn = document.getElementById("teamEditTeamBtn");
+const teamAutoTeamBtn = document.getElementById("teamAutoTeamBtn");
 const teamEmptyHero = document.getElementById("teamEmptyHero");
 const teamEmptyRecent = document.getElementById("teamEmptyRecent");
 const teamEmptyRecentRuns = document.getElementById("teamEmptyRecentRuns");
@@ -1053,46 +1203,39 @@ const overviewHistoryList = document.getElementById("overviewHistoryList");
 // sur la carte (voir renderTaskBoard) pour que le vrai statut reste visible.
 // Chaque statut reel appartient a EXACTEMENT une colonne : aucune tache ne
 // peut disparaitre du board.
+// label = cle i18n (tasks.todo/working/...), resolue au rendu (voir
+// renderTaskBoardBoard) — jamais figee dans la langue active au chargement.
 const BOARD_COLUMNS = [
-  { key: "todo", label: "A faire", icon: "clock", statuses: ["pending", "ready"] },
-  { key: "working", label: "En cours", icon: "activity", statuses: ["working", "review"] },
-  { key: "completed", label: "Termine", icon: "check-circle", statuses: ["completed"] },
-  { key: "failed", label: "Echec", icon: "x-circle", statuses: ["failed"] },
-  { key: "blocked", label: "Bloque", icon: "pause-circle", statuses: ["blocked"] },
+  { key: "todo", labelKey: "tasks.todo", icon: "clock", statuses: ["pending", "ready"] },
+  { key: "working", labelKey: "tasks.working", icon: "activity", statuses: ["working", "review"] },
+  { key: "completed", labelKey: "tasks.completed", icon: "check-circle", statuses: ["completed"] },
+  { key: "failed", labelKey: "tasks.failed", icon: "x-circle", statuses: ["failed"] },
+  { key: "blocked", labelKey: "tasks.blocked", icon: "pause-circle", statuses: ["blocked"] },
 ];
 // Libelle du badge affiche sur une carte dont le VRAI statut differe de
 // l'intitule de la colonne qui l'accueille visuellement (aujourd'hui : le
-// seul cas est "review" regroupe dans "Working").
-const TASK_STATUS_BADGE_LABELS = { review: "Review" };
+// seul cas est "review" regroupe dans "Working") — meme cle status.* que
+// partout ailleurs (statusLabel), une seule source de verite.
+const TASK_STATUS_BADGE_LABELS = { review: "status.review" };
 // task.taskType reel (voir taskManager.TASK_TYPES) : jamais de "priorite"
 // ici, ce champ n'existe pas cote serveur (voir diagnostic Task Board).
-const TASK_TYPE_LABELS = { create: "Creation", modify: "Modification", verify: "Verification", command: "Commande" };
+const TASK_TYPE_LABELS = { create: "taskType.create", modify: "taskType.modify", verify: "taskType.verify", command: "taskType.command" };
 // Etat vide REEL par colonne (0 tache reelle dans ce statut pour ce run) —
 // pas une colonne fantome : juste un message honnete a la place d'un espace
 // blanc, meme esprit que la maquette ("No failed tasks — All good so far!").
 const TASK_COLUMN_EMPTY = {
-  todo: { icon: "check-circle", title: "Rien en attente", sub: "Aucune tache a demarrer." },
-  working: { icon: "pause-circle", title: "Aucune tache en cours", sub: "Personne ne travaille dessus pour l'instant." },
-  completed: { icon: "clock", title: "Rien de termine pour l'instant", sub: "Les taches terminees apparaitront ici." },
-  failed: { icon: "check-circle", title: "Aucun echec", sub: "Tout va bien." },
-  blocked: { icon: "check-circle", title: "Aucune tache bloquee", sub: "Tout progresse normalement." },
+  todo: { icon: "check-circle", titleKey: "board.emptyTodoTitle", subKey: "board.emptyTodoSub" },
+  working: { icon: "pause-circle", titleKey: "board.emptyWorkingTitle", subKey: "board.emptyWorkingSub" },
+  completed: { icon: "clock", titleKey: "board.emptyCompletedTitle", subKey: "board.emptyCompletedSub" },
+  failed: { icon: "check-circle", titleKey: "board.emptyFailedTitle", subKey: "board.emptyFailedSub" },
+  blocked: { icon: "check-circle", titleKey: "board.emptyBlockedTitle", subKey: "board.emptyBlockedSub" },
 };
-const TEAM_EVENT_LABELS = {
-  agent_created: "Agent cree",
-  agent_request_approved: "Sous-agent approuve",
-  agent_request_denied: "Sous-agent refuse",
-  task_queued: "Tache mise en file",
-  task_started: "Tache demarree",
-  task_completed: "Tache terminee",
-  task_failed: "Tache en echec",
-  task_retry: "Tache reprise manuellement",
-  run_interrupted: "Run interrompu",
-  run_needs_human_review: "Revue humaine requise",
-  run_resumed: "Reprise manuelle",
-  stop_requested: "Arret demande",
-  plan_rejected: "Plan rejete",
-  state_corrupted: "Etat corrompu recupere",
-};
+// Libelle d'un type d'evenement reel (voir decisions.getEvents cote serveur)
+// : cle i18n events.<type>, jamais de cle brute affichee (repli sur le type
+// technique lui-meme si un futur type n'est pas encore couvert ici).
+function teamEventLabel(type) {
+  return t(`events.${type}`, null, type);
+}
 // Icone par type d'evenement pour la timeline compacte du Run Panel (etape 5)
 // et d'Overview (etape 6) — purement decoratif, ne change aucun libelle.
 const ACTIVITY_ICONS = {
@@ -1122,20 +1265,11 @@ const ACTIVITY_ICONS = {
 // decisions.logDecision(..., "categorie") dans orchestrator/teamService.js —
 // meme principe que TEAM_EVENT_LABELS, pour l'autre champ reel (category,
 // pas type).
-const DECISION_CATEGORY_LABELS = {
-  team_analysis: "Analyse de l'objectif",
-  team_proposal_edit: "Proposition modifiee",
-  team_start: "Equipe lancee",
-  provider_failover: "Bascule provider",
-  run_failed: "Run en echec",
-  run_done: "Run termine",
-  run_needs_human_review: "Revue humaine requise",
-  remediation_cycle_started: "Cycle de remediation",
-  run_resumed: "Reprise manuelle",
-  task_retry: "Tache reprise",
-  agent_request_denied: "Sous-agent refuse",
-  agent_request_approved: "Sous-agent approuve",
-};
+// Meme principe que teamEventLabel() ci-dessus, pour l'autre champ reel
+// (decision.payload.category, voir decisions.logDecision cote serveur).
+function decisionCategoryLabel(category) {
+  return t(`decisions.${category}`, null, category || t("decisions.fallback"));
+}
 const DECISION_CATEGORY_SEVERITY = {
   team_analysis: "info",
   team_proposal_edit: "info",
@@ -1205,12 +1339,12 @@ teamAnalyzeBtn.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || "Echec de l'analyse.");
+      showError(data.message || t("errors.analyzeFailed"));
     } else {
       renderTeamProposal(data.proposalId, data.proposal);
     }
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   } finally {
     // Ne reactive jamais un envoi qui doit rester bloque (run devenu actif
     // entre-temps) — voir isComposerLocked().
@@ -1223,28 +1357,30 @@ teamAnalyzeBtn.addEventListener("click", async () => {
 // l'utilisateur — le meme pipeline reel (/api/team/analyze -> proposition ->
 // /api/team/start) reste declenche uniquement par "Envoyer", relu/editable
 // avant depart.
+// Valeurs = cles i18n (composer.presetXxxText), resolues au moment du clic —
+// jamais figees dans la langue active au chargement de la page.
 const GOAL_PRESETS = {
-  feature: "Planifie et implemente une nouvelle fonctionnalite pour ce projet.",
-  fix: "Corrige le probleme ou le bug rencontre dans ce projet.",
-  tests: "Lance la suite de tests du projet et corrige ce qui echoue.",
-  improve: "Ameliore la qualite et la structure du code existant, sans changer son comportement.",
-  security: "Revois la securite du code et corrige les failles trouvees.",
-  docs: "Met a jour la documentation du projet pour refleter l'etat actuel du code.",
+  feature: "composer.presetFeatureText",
+  fix: "composer.presetFixText",
+  tests: "composer.presetTestsText",
+  improve: "composer.presetImproveText",
+  security: "composer.presetSecurityText",
+  docs: "composer.presetDocsText",
 };
 document.querySelectorAll(".quick-action-chip[data-goal-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const preset = GOAL_PRESETS[btn.dataset.goalPreset];
-    if (!preset) return;
-    teamGoalInputEl.value = preset;
+    const presetKey = GOAL_PRESETS[btn.dataset.goalPreset];
+    if (!presetKey) return;
+    teamGoalInputEl.value = t(presetKey);
     teamGoalInputEl.focus();
   });
 });
 
 function renderTeamProposal(proposalId, proposal) {
   currentProposal = { proposalId, proposal };
-  const complexityLabel = proposal.complexity === "complex" ? "Complexe" : "Simple";
+  const complexityLabel = t(proposal.complexity === "complex" ? "team.complex" : "team.simple");
   teamProposalSummary.textContent =
-    `${complexityLabel} — ${proposal.agents.length} agent(s), ${proposal.tasks.length} tache(s).` +
+    t("team.proposalSummary", { complexity: complexityLabel, agents: proposal.agents.length, tasks: proposal.tasks.length }) +
     (proposal.reason ? ` ${proposal.reason}` : "");
   teamProposalAgents.innerHTML = "";
   const canRemove = proposal.agents.length > 1;
@@ -1281,17 +1417,17 @@ function renderTeamProposal(proposalId, proposal) {
       providers.appendChild(btn);
     });
 
-    const taskCount = proposal.tasks.filter((t) => t.assignedAgentId === agent.id).length;
+    const taskCount = proposal.tasks.filter((tk) => tk.assignedAgentId === agent.id).length;
     const tasksLabel = document.createElement("span");
     tasksLabel.className = "team-proposal-agent-tasks";
-    tasksLabel.textContent = `${taskCount} tache(s)`;
+    tasksLabel.textContent = t("team.taskCount", { n: taskCount });
 
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.className = "btn-ghost btn-small team-proposal-agent-remove";
-    removeBtn.textContent = "Retirer";
+    removeBtn.textContent = t("common.remove");
     removeBtn.disabled = !canRemove;
-    removeBtn.title = canRemove ? "" : "Impossible de retirer le dernier agent.";
+    removeBtn.title = canRemove ? "" : t("team.cannotRemoveLastAgent");
     removeBtn.addEventListener("click", () => {
       editProposalRequest(agent.id, { remove: true });
     });
@@ -1312,12 +1448,12 @@ async function editProposalRequest(agentId, patch) {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || "Echec de la modification de la proposition.");
+      showError(data.message || t("errors.proposalEditFailed"));
       return;
     }
     renderTeamProposal(data.proposalId, data.proposal);
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   }
 }
 
@@ -1338,14 +1474,14 @@ document.getElementById("teamLaunchBtn").addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || "Echec du lancement.");
+      showError(data.message || t("errors.launchFailed"));
     } else {
       teamProposalSection.hidden = true;
       currentProposal = null;
       refreshTeamState();
     }
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   } finally {
     btn.disabled = false;
   }
@@ -1355,7 +1491,7 @@ teamStopBtn.addEventListener("click", async () => {
   try {
     await fetch("/api/team/stop", { method: "POST" });
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   }
   refreshTeamState();
 });
@@ -1365,9 +1501,9 @@ teamResumeBtn.addEventListener("click", async () => {
   try {
     const res = await fetch("/api/team/resume", { method: "POST" });
     const data = await res.json();
-    if (!data.ok || data.resumed === false) showError(data.reason || "Rien a reprendre.");
+    if (!data.ok || data.resumed === false) showError(data.reason || t("errors.nothingToResume"));
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   } finally {
     teamResumeBtn.disabled = false;
   }
@@ -1378,7 +1514,7 @@ document.getElementById("stopAllBtn").addEventListener("click", async () => {
   try {
     await fetch("/api/stop-all", { method: "POST" });
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   }
   refreshTeamState();
 });
@@ -1430,16 +1566,16 @@ function renderTeamHistory(history) {
 
     const status = document.createElement("span");
     status.className = `team-history-cell team-history-status status-${run.status}`;
-    status.textContent = run.status;
+    status.textContent = statusLabel(run.status);
 
     const goal = document.createElement("span");
     goal.className = "team-history-cell team-history-goal";
-    goal.textContent = run.goal || "(sans objectif)";
+    goal.textContent = run.goal || t("history.noObjective");
     goal.title = run.goal || "";
 
     const date = document.createElement("span");
     date.className = "team-history-cell team-history-date";
-    date.textContent = run.completedAt ? new Date(run.completedAt).toLocaleString() : "—";
+    date.textContent = run.completedAt ? new Date(run.completedAt).toLocaleString(currentLocale()) : "—";
 
     const totalTokens =
       (run.usage.claude.input || 0) +
@@ -1451,7 +1587,7 @@ function renderTeamHistory(history) {
       (run.usage.codex.cached || 0) +
       (run.usage.codex.reasoning || 0);
     const metaParts = [
-      `${run.agentCount} agent(s)`,
+      t("history.agentCount", { n: run.agentCount }),
       run.providers.join(", ") || "—",
       totalTokens ? `${fmt(totalTokens)} tokens` : "0 tokens",
       run.duration !== null ? formatDuration(run.duration) : "—",
@@ -1468,22 +1604,31 @@ function renderTeamHistory(history) {
 
 function formatDuration(ms) {
   const totalSeconds = Math.round(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
-  return minutes ? `${minutes} min ${seconds}s` : `${seconds}s`;
+  if (hours) return t("duration.hoursMinutes", { h: hours, m: minutes });
+  if (minutes) return t("duration.minutesSeconds", { m: minutes, s: seconds });
+  return t("duration.seconds", { s: seconds });
 }
+
+// Dernieres donnees reelles affichees (voir /api/team/history/:runId) :
+// permet de re-rendre ce meme detail dans la nouvelle langue au changement,
+// sans nouvel appel reseau (voir refreshDynamicTranslations plus haut).
+let lastHistoryDetailData = null;
 
 async function showTeamHistoryDetail(runId) {
   try {
     const res = await fetch(`/api/team/history/${runId}`);
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || "Impossible de charger le detail de ce run.");
+      showError(data.message || t("errors.historyDetailFailed"));
       return;
     }
+    lastHistoryDetailData = data;
     renderTeamHistoryDetail(data);
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
   }
 }
 
@@ -1491,12 +1636,16 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
   teamHistoryDetail.innerHTML = "";
 
   const header = document.createElement("h4");
-  header.textContent = `${run.goal || "(sans objectif)"} — ${run.status}`;
+  header.textContent = `${run.goal || t("history.noObjective")} — ${statusLabel(run.status)}`;
   teamHistoryDetail.appendChild(header);
 
   const meta = document.createElement("p");
   meta.className = "team-history-detail-meta";
-  meta.textContent = `remediationCycles : ${remediationCycles === null ? "—" : remediationCycles} · demarre : ${run.startedAt ? new Date(run.startedAt).toLocaleString() : "—"} · termine : ${run.completedAt ? new Date(run.completedAt).toLocaleString() : "—"}`;
+  meta.textContent = t("history.detailMeta", {
+    cycles: remediationCycles === null ? "—" : remediationCycles,
+    started: run.startedAt ? new Date(run.startedAt).toLocaleString(currentLocale()) : "—",
+    completed: run.completedAt ? new Date(run.completedAt).toLocaleString(currentLocale()) : "—",
+  });
   teamHistoryDetail.appendChild(meta);
 
   const agentsList = document.createElement("ul");
@@ -1510,14 +1659,14 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
 
   const tasksList = document.createElement("ul");
   tasksList.className = "team-history-detail-tasks";
-  for (const task of tasks) {
+  for (const historyTask of tasks) {
     const li = document.createElement("li");
-    const depsText = task.dependencies.length ? ` (depend de ${task.dependencies.length} tache(s))` : "";
-    li.textContent = `${task.title} — ${task.status}${depsText}`;
-    if (task.result) {
+    const depsText = historyTask.dependencies.length ? t("history.dependsOnCount", { n: historyTask.dependencies.length }) : "";
+    li.textContent = `${historyTask.title} — ${statusLabel(historyTask.status)}${depsText}`;
+    if (historyTask.result) {
       const resultLine = document.createElement("div");
       resultLine.className = "team-history-detail-task-result";
-      resultLine.textContent = task.result.agentNotes || "";
+      resultLine.textContent = historyTask.result.agentNotes || "";
       li.appendChild(resultLine);
     }
     tasksList.appendChild(li);
@@ -1528,8 +1677,8 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
   decisionsList.className = "team-history-detail-decisions";
   for (const entry of decisions) {
     const li = document.createElement("li");
-    const text = entry.type === "decision" ? entry.payload.message : TEAM_EVENT_LABELS[entry.type] || entry.type;
-    li.textContent = `${new Date(entry.time).toLocaleTimeString()} — ${text}`;
+    const text = entry.type === "decision" ? entry.payload.message : (t(`events.${entry.type}`, null, entry.type));
+    li.textContent = `${new Date(entry.time).toLocaleTimeString(currentLocale())} — ${text}`;
     decisionsList.appendChild(li);
   }
   teamHistoryDetail.appendChild(decisionsList);
@@ -1544,7 +1693,7 @@ function renderTeamState(state) {
   taskBoardSection.hidden = !hasRun;
 
   if (hasRun) {
-    teamRunStatus.textContent = run.status;
+    teamRunStatus.textContent = statusLabel(run.status);
     teamRunStatus.className = `team-run-status status-${run.status}`;
   }
 
@@ -1556,7 +1705,7 @@ function renderTeamState(state) {
       .find((entry) => entry.type === "decision" && entry.payload.category === "run_needs_human_review");
     teamReviewBannerReason.textContent = lastReviewDecision
       ? lastReviewDecision.payload.message.replace(/^Revue humaine requise\s*:\s*/, "")
-      : "Aucun agent ne peut plus faire progresser ce run automatiquement.";
+      : t("run.reviewFallbackReason");
 
     // Tache(s) affectee(s), si identifiable : les taches "blocked" reelles de
     // ce run sont la cause la plus frequente d'une revue humaine (voir
@@ -1579,6 +1728,8 @@ function renderTeamState(state) {
   teamEmptyHero.hidden = !isEmpty;
   teamEmptyRecent.hidden = !isEmpty;
   teamNewObjectiveBtn.hidden = isEmpty;
+  teamEditTeamBtn.hidden = isEmpty;
+  teamAutoTeamBtn.hidden = isEmpty;
   placeComposer(isEmpty);
   if (isEmpty) renderTeamEmptyRecent(state);
 
@@ -1631,7 +1782,7 @@ function renderTeamEmptyRecent(state) {
   if (!recentRuns.length) {
     const empty = document.createElement("p");
     empty.className = "run-panel-empty";
-    empty.textContent = "Aucun run pour l'instant.";
+    empty.textContent = t("team.noRunsYet");
     teamEmptyRecentRuns.appendChild(empty);
   } else {
     recentRuns.forEach((historyRun) => {
@@ -1639,14 +1790,14 @@ function renderTeamEmptyRecent(state) {
       row.className = "overview-history-row";
       const goal = document.createElement("span");
       goal.className = "overview-history-goal";
-      goal.textContent = historyRun.goal || "(sans objectif)";
+      goal.textContent = historyRun.goal || t("history.noObjective");
       goal.title = historyRun.goal || "";
       const status = document.createElement("span");
       status.className = `badge ${badgeToneForStatus(historyRun.status)}`;
-      status.textContent = historyRun.status;
+      status.textContent = statusLabel(historyRun.status);
       const date = document.createElement("span");
       date.className = "overview-history-date";
-      date.textContent = historyRun.completedAt ? new Date(historyRun.completedAt).toLocaleDateString() : "—";
+      date.textContent = historyRun.completedAt ? new Date(historyRun.completedAt).toLocaleDateString(currentLocale()) : "—";
       row.append(goal, status, date);
       teamEmptyRecentRuns.appendChild(row);
     });
@@ -1657,7 +1808,7 @@ function renderTeamEmptyRecent(state) {
   if (!recentDecisions.length) {
     const empty = document.createElement("p");
     empty.className = "run-panel-empty";
-    empty.textContent = "Aucun evenement pour l'instant.";
+    empty.textContent = t("team.noEventsYet");
     teamEmptyRecentActivity.appendChild(empty);
   } else {
     recentDecisions.forEach((entry) => {
@@ -1667,10 +1818,10 @@ function renderTeamEmptyRecent(state) {
       const body = document.createElement("div");
       const text = document.createElement("div");
       text.className = "run-panel-activity-text";
-      text.textContent = entry.type === "decision" ? entry.payload.message : (TEAM_EVENT_LABELS[entry.type] || entry.type);
+      text.textContent = entry.type === "decision" ? entry.payload.message : teamEventLabel(entry.type);
       const time = document.createElement("div");
       time.className = "run-panel-activity-time";
-      time.textContent = new Date(entry.time).toLocaleTimeString();
+      time.textContent = new Date(entry.time).toLocaleTimeString(currentLocale());
       body.append(text, time);
       row.appendChild(body);
       teamEmptyRecentActivity.appendChild(row);
@@ -1697,7 +1848,7 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
   if (!list.length) {
     const empty = document.createElement("p");
     empty.className = "timeline-empty";
-    empty.textContent = emptyText || "Aucun evenement pour l'instant.";
+    empty.textContent = emptyText || t("team.noEventsYet");
     container.appendChild(empty);
     return;
   }
@@ -1716,10 +1867,10 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
     top.className = "timeline-top";
     const label = document.createElement("span");
     label.className = "timeline-label";
-    label.textContent = entry.type === "decision" ? (DECISION_CATEGORY_LABELS[entry.payload.category] || entry.payload.category || "Decision") : (TEAM_EVENT_LABELS[entry.type] || entry.type);
+    label.textContent = entry.type === "decision" ? decisionCategoryLabel(entry.payload.category) : teamEventLabel(entry.type);
     const time = document.createElement("span");
     time.className = "timeline-time";
-    time.textContent = new Date(entry.time).toLocaleString();
+    time.textContent = new Date(entry.time).toLocaleString(currentLocale());
     top.append(label, time);
     body.appendChild(top);
 
@@ -1731,7 +1882,7 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
     if (showTag) {
       const tag = document.createElement("span");
       tag.className = "timeline-tag";
-      tag.textContent = severity.replace("-", " ");
+      tag.textContent = t(`severity.${severity}`, null, severity.replace("-", " "));
       body.appendChild(tag);
     }
 
@@ -1741,7 +1892,7 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
 }
 
 function renderActivityTeamTimeline(decisions) {
-  buildTimelineItems(activityTeamTimeline, decisions, { emptyText: "Aucun run Team pour l'instant.", showTag: true });
+  buildTimelineItems(activityTeamTimeline, decisions, { emptyText: t("activity.noTeamRuns"), showTag: true });
 }
 
 // --- Run Panel : Current Run (etape 5) --------------------------------------
@@ -1751,17 +1902,17 @@ function renderActivityTeamTimeline(decisions) {
 // logique de disabled reste celle deja posee dans renderTeamState ci-dessus.
 function renderRunPanelCurrentRun(run, tasks) {
   if (!run) return;
-  runPanelGoal.textContent = run.goal || "(sans objectif)";
-  runPanelStatus.textContent = run.status;
+  runPanelGoal.textContent = run.goal || t("run.noGoal");
+  runPanelStatus.textContent = statusLabel(run.status);
   runPanelStatus.className = `team-run-status status-${run.status}`;
 
   const { completed, total } = computeRunProgress(tasks);
   runPanelProgressFill.style.width = total ? `${Math.round((completed / total) * 100)}%` : "0%";
-  runPanelProgressLabel.textContent = total ? `${completed} / ${total} taches terminees` : "Aucune tache";
+  runPanelProgressLabel.textContent = total ? t("run.tasksCompletedProgress", { completed, total }) : t("run.noTasks");
 
   const metaParts = [];
-  if (run.startedAt) metaParts.push(`Demarre : ${new Date(run.startedAt).toLocaleString()}`);
-  if (run.completedAt) metaParts.push(`Termine : ${new Date(run.completedAt).toLocaleString()}`);
+  if (run.startedAt) metaParts.push(t("run.startedPrefix", { date: new Date(run.startedAt).toLocaleString(currentLocale()) }));
+  if (run.completedAt) metaParts.push(t("run.completedPrefix", { date: new Date(run.completedAt).toLocaleString(currentLocale()) }));
   runPanelMeta.textContent = metaParts.join(" · ");
 
   // Le bouton Stop ne s'affiche que pour un run reellement arretable — pas
@@ -1825,7 +1976,7 @@ function renderAcceptanceCriteria(tasks) {
     runPanelAcceptanceList.appendChild(li);
   });
 
-  runPanelAcceptanceCount.textContent = `${passedCount} / ${task.acceptanceCriteria.length} passed`;
+  runPanelAcceptanceCount.textContent = t("run.passedCount", { passed: passedCount, total: task.acceptanceCriteria.length });
   runPanelAcceptance.hidden = false;
 }
 
@@ -1845,6 +1996,10 @@ function computeTeamStats(state) {
   const { run, agents, tasks, usage } = state;
   const workingCount = agents.filter((a) => a.status === "working").length;
   const completedCount = tasks.filter((t) => t.status === "completed").length;
+  // "working"/"review" : memes deux statuts reels regroupes dans la colonne
+  // visuelle "Working" du Task Board (voir BOARD_COLUMNS) — coherence entre
+  // les deux affichages, jamais un second calcul divergent.
+  const workingTasksCount = tasks.filter((t) => t.status === "working" || t.status === "review").length;
   const c = (usage && usage.claude) || {};
   const x = (usage && usage.codex) || {};
   const totalTokens =
@@ -1855,6 +2010,7 @@ function computeTeamStats(state) {
     workingCount,
     tasksCount: tasks.length,
     completedCount,
+    workingTasksCount,
     runStatus: run ? run.status : null,
     totalTokens,
   };
@@ -1875,13 +2031,18 @@ function renderTeamMetrics(state) {
   teamStatGrid.hidden = false;
 
   teamStatAgentsValue.textContent = String(stats.agentsCount);
-  teamStatAgentsSub.textContent = stats.agentsCount ? `${stats.workingCount} en cours` : "";
+  teamStatAgentsSub.textContent = stats.agentsCount ? t("team.agentsWorkingSub", { n: stats.workingCount }) : "";
 
   teamStatTasksValue.textContent = String(stats.tasksCount);
-  teamStatTasksSub.textContent = stats.tasksCount ? `${stats.completedCount} termine(s)` : "";
+  teamStatTasksSub.textContent = stats.tasksCount
+    ? t("team.tasksSummarySub", { completed: stats.completedCount, working: stats.workingTasksCount })
+    : "";
 
-  teamStatRunValue.textContent = stats.runStatus || "—";
-  teamStatRunSub.textContent = run && run.startedAt ? `depuis ${new Date(run.startedAt).toLocaleTimeString()}` : "";
+  teamStatRunValue.textContent = statusLabel(stats.runStatus) || "—";
+  // Duree reelle ecoulee depuis startedAt (jamais un ETA/pourcentage
+  // invente) — meme formatDuration() que le Task Board, une seule source.
+  teamStatRunSub.textContent =
+    run && run.startedAt ? t("team.startedSince", { duration: formatDuration(Date.now() - new Date(run.startedAt)) }) : "";
 
   teamStatTokensValue.textContent = fmt(stats.totalTokens);
 }
@@ -1891,8 +2052,9 @@ function renderTeamMetrics(state) {
 // Codex lance EN DEHORS de cette app (autre terminal, autre instance...)
 // ecrit dans ses journaux locaux pendant ce court intervalle, ces tokens-la
 // sont comptes ici par erreur — busy.<provider> ne protege que cette app.
-const TEAM_USAGE_CAVEAT =
-  "Mesure entre le debut et la fin de chaque appel CLI de ce run. Peut inclure des tokens d'un Claude/Codex lance ailleurs sur la machine pendant cet intervalle : a lire comme une attribution, pas un total exact.";
+function teamUsageCaveat() {
+  return t("team.usageCaveat");
+}
 
 function renderTeamUsageSummary(usage) {
   if (!usage) {
@@ -1908,23 +2070,33 @@ function renderTeamUsageSummary(usage) {
     return;
   }
   teamUsageSummary.innerHTML = "";
-  teamUsageSummary.title = TEAM_USAGE_CAVEAT;
+  teamUsageSummary.title = teamUsageCaveat();
 
   const label = document.createElement("span");
   label.className = "team-usage-label";
-  label.textContent = "Tokens attribues au run :";
+  label.textContent = t("team.tokensAttributed");
   teamUsageSummary.appendChild(label);
 
   if (claudeTotal) {
     const span = document.createElement("span");
     span.className = "team-usage-item team-usage-claude";
-    span.textContent = `Claude : ${fmt(claudeTotal)} tokens (${fmt(c.input)} entree, ${fmt(c.output)} sortie, ${fmt((c.cacheRead || 0) + (c.cacheWrite || 0))} cache)`;
+    span.textContent = t("team.usageClaudeLine", {
+      total: fmt(claudeTotal),
+      input: fmt(c.input),
+      output: fmt(c.output),
+      cache: fmt((c.cacheRead || 0) + (c.cacheWrite || 0)),
+    });
     teamUsageSummary.appendChild(span);
   }
   if (codexTotal) {
     const span = document.createElement("span");
     span.className = "team-usage-item team-usage-codex";
-    span.textContent = `Codex : ${fmt(codexTotal)} tokens (${fmt(x.input)} entree, ${fmt(x.output)} sortie, ${fmt(x.cached)} cache)`;
+    span.textContent = t("team.usageCodexLine", {
+      total: fmt(codexTotal),
+      input: fmt(x.input),
+      output: fmt(x.output),
+      cache: fmt(x.cached),
+    });
     teamUsageSummary.appendChild(span);
   }
   teamUsageSummary.hidden = false;
@@ -1969,7 +2141,7 @@ function renderTeamAgents(agents, tasks) {
 
     const status = document.createElement("span");
     status.className = `team-agent-status badge status-${agent.status}`;
-    status.textContent = agent.status;
+    status.textContent = statusLabel(agent.status);
 
     head.append(avatar, heading, status);
 
@@ -1977,7 +2149,7 @@ function renderTeamAgents(agents, tasks) {
     taskLine.className = "team-agent-task";
     const taskLabel = document.createElement("span");
     taskLabel.className = "team-agent-task-label";
-    taskLabel.textContent = "Tache en cours";
+    taskLabel.textContent = t("team.currentTask");
     const currentTask = tasks.find((t) => t.id === agent.currentTaskId);
     taskLine.append(taskLabel, document.createTextNode(currentTask ? currentTask.title : "—"));
 
@@ -1992,12 +2164,12 @@ function renderTeamAgents(agents, tasks) {
     if (agentTokens) {
       const footer = document.createElement("div");
       footer.className = "team-agent-footer";
-      footer.title = TEAM_USAGE_CAVEAT;
+      footer.title = teamUsageCaveat();
       const stat = document.createElement("div");
       stat.className = "team-agent-stat";
       const statLabel = document.createElement("span");
       statLabel.className = "team-agent-stat-label";
-      statLabel.textContent = "Tokens utilises";
+      statLabel.textContent = t("team.tokensUsed");
       const statValue = document.createElement("span");
       statValue.className = "team-agent-stat-value";
       statValue.textContent = fmt(agentTokens);
@@ -2008,6 +2180,25 @@ function renderTeamAgents(agents, tasks) {
 
     teamAgentsGrid.appendChild(card);
   });
+
+  // Aucune API n'ajoute reellement un agent a un run DEJA lance (voir
+  // diagnostic Task Board — editProposal ne touche qu'une proposition avant
+  // start()) : carte visuelle desactivee, jamais un faux "+" fonctionnel.
+  const addCard = document.createElement("div");
+  addCard.className = "team-agent-card team-agent-add";
+  addCard.setAttribute("aria-disabled", "true");
+  addCard.title = t("common.comingSoon");
+  const addIcon = document.createElement("div");
+  addIcon.className = "team-agent-add-icon";
+  addIcon.textContent = "+";
+  const addLabel = document.createElement("div");
+  addLabel.className = "team-agent-add-label";
+  addLabel.textContent = t("team.addAgent");
+  const addSoon = document.createElement("div");
+  addSoon.className = "team-agent-add-soon";
+  addSoon.textContent = t("common.comingSoon");
+  addCard.append(addIcon, addLabel, addSoon);
+  teamAgentsGrid.appendChild(addCard);
 }
 
 // Duree reelle uniquement si startedAt existe (jamais une estimation) : une
@@ -2030,7 +2221,7 @@ function renderTaskBoard(tasks, agents) {
   latestTaskBoardAgents = agents;
   const totalDeps = tasks.reduce((sum, t) => sum + t.dependencies.length, 0);
   taskBoardCount.textContent = tasks.length
-    ? `${tasks.length} tache${tasks.length > 1 ? "s" : ""} · ${totalDeps} dependance${totalDeps > 1 ? "s" : ""}`
+    ? t("board.countSummary", { tasks: tasks.length, deps: totalDeps })
     : "";
   renderTaskBoardView();
 }
@@ -2057,7 +2248,7 @@ function renderTaskBoardBoard(tasks, agents) {
     const label = document.createElement("span");
     label.className = "task-column-label";
     label.innerHTML = icon(col.icon, "icon-sm");
-    label.appendChild(document.createTextNode(col.label));
+    label.appendChild(document.createTextNode(t(col.labelKey)));
     const count = document.createElement("span");
     count.className = "task-count";
     count.textContent = String(columnTasks.length);
@@ -2074,10 +2265,10 @@ function renderTaskBoardBoard(tasks, agents) {
       emptyBox.innerHTML = icon(empty.icon, "icon-lg");
       const emptyTitle = document.createElement("div");
       emptyTitle.className = "task-column-empty-title";
-      emptyTitle.textContent = empty.title;
+      emptyTitle.textContent = t(empty.titleKey);
       const emptySub = document.createElement("div");
       emptySub.className = "task-column-empty-sub";
-      emptySub.textContent = empty.sub;
+      emptySub.textContent = t(empty.subKey);
       emptyBox.append(emptyTitle, emptySub);
       column.appendChild(emptyBox);
     }
@@ -2097,7 +2288,7 @@ function renderTaskBoardBoard(tasks, agents) {
       if (TASK_TYPE_LABELS[task.taskType]) {
         const typeTag = document.createElement("span");
         typeTag.className = "task-card-type-badge";
-        typeTag.textContent = TASK_TYPE_LABELS[task.taskType];
+        typeTag.textContent = t(TASK_TYPE_LABELS[task.taskType]);
         tags.appendChild(typeTag);
       }
       if (tags.childNodes.length) card.appendChild(tags);
@@ -2123,13 +2314,13 @@ function renderTaskBoardBoard(tasks, agents) {
       if (task.dependencies.length) {
         const deps = document.createElement("div");
         deps.className = "task-card-deps";
-        deps.textContent = `${task.dependencies.length} dependance(s)`;
+        deps.textContent = t("board.dependencyCount", { n: task.dependencies.length });
         card.appendChild(deps);
       }
       if (task.reviewCount) {
         const reviews = document.createElement("div");
         reviews.className = "task-card-reviews";
-        reviews.textContent = `${task.reviewCount} revue(s)`;
+        reviews.textContent = t("board.reviewCount", { n: task.reviewCount });
         card.appendChild(reviews);
       }
       // Le vrai task.status ("review") reste affiche via ce badge, meme
@@ -2138,7 +2329,7 @@ function renderTaskBoardBoard(tasks, agents) {
       if (TASK_STATUS_BADGE_LABELS[task.status]) {
         const statusBadge = document.createElement("span");
         statusBadge.className = "task-card-status-badge";
-        statusBadge.textContent = TASK_STATUS_BADGE_LABELS[task.status];
+        statusBadge.textContent = t(TASK_STATUS_BADGE_LABELS[task.status]);
         card.appendChild(statusBadge);
       }
       // Le bouton Reprendre se base sur le VRAI statut (failed/blocked),
@@ -2148,7 +2339,7 @@ function renderTaskBoardBoard(tasks, agents) {
         retryBtn.type = "button";
         retryBtn.className = "btn-ghost btn-small task-card-retry";
         retryBtn.innerHTML = icon("refresh-cw", "icon-sm");
-        retryBtn.appendChild(document.createTextNode("Reprendre"));
+        retryBtn.appendChild(document.createTextNode(t("common.retry")));
         retryBtn.addEventListener("click", () => retryTaskRequest(task.id, retryBtn));
         card.appendChild(retryBtn);
       }
@@ -2167,7 +2358,7 @@ function renderTaskBoardList(tasks, agents) {
   if (!tasks.length) {
     const empty = document.createElement("p");
     empty.className = "run-panel-empty";
-    empty.textContent = "Aucune tache pour ce run.";
+    empty.textContent = t("board.noTasksList");
     taskBoardList.appendChild(empty);
     return;
   }
@@ -2178,7 +2369,7 @@ function renderTaskBoardList(tasks, agents) {
 
     const status = document.createElement("span");
     status.className = `task-list-status task-list-status-${task.status}`;
-    status.textContent = task.status;
+    status.textContent = statusLabel(task.status);
     row.appendChild(status);
 
     const main = document.createElement("div");
@@ -2189,9 +2380,9 @@ function renderTaskBoardList(tasks, agents) {
     main.appendChild(title);
 
     const metaParts = [];
-    if (TASK_TYPE_LABELS[task.taskType]) metaParts.push(TASK_TYPE_LABELS[task.taskType]);
+    if (TASK_TYPE_LABELS[task.taskType]) metaParts.push(t(TASK_TYPE_LABELS[task.taskType]));
     if (agent) metaParts.push(`${agent.provider} · ${agent.role}`);
-    if (task.dependencies.length) metaParts.push(`${task.dependencies.length} dependance(s)`);
+    if (task.dependencies.length) metaParts.push(t("board.dependencyCount", { n: task.dependencies.length }));
     if (metaParts.length) {
       const meta = document.createElement("div");
       meta.className = "task-list-meta";
@@ -2205,7 +2396,7 @@ function renderTaskBoardList(tasks, agents) {
     if (TASK_STATUS_BADGE_LABELS[task.status]) {
       const badge = document.createElement("span");
       badge.className = "task-card-status-badge";
-      badge.textContent = TASK_STATUS_BADGE_LABELS[task.status];
+      badge.textContent = t(TASK_STATUS_BADGE_LABELS[task.status]);
       right.appendChild(badge);
     }
     const duration = taskRealDuration(task);
@@ -2221,7 +2412,7 @@ function renderTaskBoardList(tasks, agents) {
       retryBtn.type = "button";
       retryBtn.className = "btn-ghost btn-small";
       retryBtn.innerHTML = icon("refresh-cw", "icon-sm");
-      retryBtn.appendChild(document.createTextNode("Reprendre"));
+      retryBtn.appendChild(document.createTextNode(t("common.retry")));
       retryBtn.addEventListener("click", () => retryTaskRequest(task.id, retryBtn));
       right.appendChild(retryBtn);
     }
@@ -2242,7 +2433,7 @@ function renderTaskBoardDependencies(tasks) {
   if (!withDeps.length) {
     const empty = document.createElement("p");
     empty.className = "run-panel-empty";
-    empty.textContent = "Aucune dependance entre les taches de ce run.";
+    empty.textContent = t("board.noDependencies");
     taskBoardDeps.appendChild(empty);
     return;
   }
@@ -2263,12 +2454,12 @@ function renderTaskBoardDependencies(tasks) {
       const li = document.createElement("li");
       li.innerHTML = icon("chevron-right", "icon-sm");
       const text = document.createElement("span");
-      text.textContent = dep ? dep.title : "(tache inconnue)";
+      text.textContent = dep ? dep.title : t("board.unknownTask");
       li.appendChild(text);
       if (dep) {
         const depStatus = document.createElement("span");
         depStatus.className = `task-list-status task-list-status-${dep.status}`;
-        depStatus.textContent = dep.status;
+        depStatus.textContent = statusLabel(dep.status);
         li.appendChild(depStatus);
       }
       list.appendChild(li);
@@ -2288,12 +2479,12 @@ async function retryTaskRequest(taskId, btn) {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || "Impossible de reprendre cette tache.");
+      showError(data.message || t("errors.taskRetryFailed"));
       btn.disabled = false;
       return;
     }
   } catch (err) {
-    showError("Erreur de connexion au serveur.");
+    showError(t("errors.serverConnection"));
     btn.disabled = false;
     return;
   }
@@ -2312,7 +2503,7 @@ async function retryTaskRequest(taskId, btn) {
 // ETA ou compte utilisateur). Chaque bloc reste cache si sa donnee reelle
 // est absente.
 function renderOverview() {
-  overviewProjectDirEl.textContent = currentProjectDir || "—";
+  overviewProjectDirEl.textContent = t("overview.currentProject", { dir: currentProjectDir || "—" });
 
   if (!latestTeamState) return; // pas encore charge : le prochain refresh reappellera renderOverview()
 
@@ -2321,16 +2512,16 @@ function renderOverview() {
 
   overviewStatAgents.textContent = String(stats.agentsCount);
   overviewStatTasks.textContent = String(stats.tasksCount);
-  overviewStatRun.textContent = stats.runStatus || "—";
+  overviewStatRun.textContent = statusLabel(stats.runStatus) || "—";
   overviewStatTokens.textContent = fmt(stats.totalTokens);
 
   overviewCurrentRun.hidden = !run;
   if (run) {
-    overviewRunStatus.textContent = run.status;
+    overviewRunStatus.textContent = statusLabel(run.status);
     overviewRunStatus.className = `team-run-status status-${run.status}`;
-    overviewRunGoal.textContent = run.goal || "(sans objectif)";
+    overviewRunGoal.textContent = run.goal || t("run.noGoal");
     const { completed, total } = computeRunProgress(tasks);
-    overviewRunProgress.textContent = total ? `${completed} / ${total} taches terminees` : "Aucune tache";
+    overviewRunProgress.textContent = total ? t("run.tasksCompletedProgress", { completed, total }) : t("run.noTasks");
   }
 
   overviewTeamSection.hidden = !agents.length;
@@ -2346,7 +2537,7 @@ function renderOverview() {
     provider.textContent = agent.provider;
     const status = document.createElement("span");
     status.className = `badge ${badgeToneForStatus(agent.status)}`;
-    status.textContent = agent.status;
+    status.textContent = statusLabel(agent.status);
     row.append(role, provider, status);
     overviewTeamList.appendChild(row);
   });
@@ -2361,14 +2552,14 @@ function renderOverview() {
       icon: "alert-triangle",
       text: lastReviewDecision
         ? lastReviewDecision.payload.message.replace(/^Revue humaine requise\s*:\s*/, "")
-        : "Revue humaine requise.",
+        : t("overview.reviewRequired"),
     });
   }
-  tasks.filter((t) => t.status === "failed").forEach((t) => {
-    attentionItems.push({ kind: "failed", icon: "x-circle", text: `Echec : ${t.title}` });
+  tasks.filter((tsk) => tsk.status === "failed").forEach((tsk) => {
+    attentionItems.push({ kind: "failed", icon: "x-circle", text: t("overview.failedPrefix", { title: tsk.title }) });
   });
-  tasks.filter((t) => t.status === "blocked").forEach((t) => {
-    attentionItems.push({ kind: "blocked", icon: "pause-circle", text: `Bloque : ${t.title}` });
+  tasks.filter((tsk) => tsk.status === "blocked").forEach((tsk) => {
+    attentionItems.push({ kind: "blocked", icon: "pause-circle", text: t("overview.blockedPrefix", { title: tsk.title }) });
   });
 
   overviewAttentionSection.hidden = !attentionItems.length;
@@ -2389,14 +2580,14 @@ function renderOverview() {
     row.className = "overview-history-row";
     const goal = document.createElement("span");
     goal.className = "overview-history-goal";
-    goal.textContent = historyRun.goal || "(sans objectif)";
+    goal.textContent = historyRun.goal || t("history.noObjective");
     goal.title = historyRun.goal || "";
     const status = document.createElement("span");
     status.className = `badge ${badgeToneForStatus(historyRun.status)}`;
-    status.textContent = historyRun.status;
+    status.textContent = statusLabel(historyRun.status);
     const date = document.createElement("span");
     date.className = "overview-history-date";
-    date.textContent = historyRun.completedAt ? new Date(historyRun.completedAt).toLocaleDateString() : "—";
+    date.textContent = historyRun.completedAt ? new Date(historyRun.completedAt).toLocaleDateString(currentLocale()) : "—";
     row.append(goal, status, date);
     overviewHistoryList.appendChild(row);
   });
