@@ -339,16 +339,36 @@ body {
 }
 
 .app-topbar-project {
+  position: relative;
+  min-width: 0;
+  flex: 0 1 52%;
+}
+/* Le bouton reprend EXACTEMENT le rendu de l'ancienne carte statique (meme
+   fond/bordure/radius/padding) — seul un reset de bouton natif s'ajoute,
+   pour que la conversion en Project Workspace Selector (voir
+   initWorkspacePicker dans app.js) ne change rien visuellement au repos. */
+.app-topbar-project-trigger {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: var(--space-3);
   min-width: 0;
-  flex: 0 1 52%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 8px var(--space-4);
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
 }
+.app-topbar-project-trigger:hover { border-color: var(--accent); }
+.app-topbar-project-trigger:focus-visible,
+.app-topbar-project-trigger.is-open {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-subtle);
+}
+.app-topbar-project-trigger.is-open .app-topbar-chevron { transform: rotate(180deg); }
 .app-topbar-project-icon {
   width: 40px;
   height: 40px;
@@ -378,7 +398,123 @@ body {
   white-space: nowrap;
   max-width: 420px;
 }
-.app-topbar-chevron { color: var(--text-tertiary); flex-shrink: 0; margin-inline-start: auto; }
+.app-topbar-chevron { color: var(--text-tertiary); flex-shrink: 0; margin-inline-start: auto; transition: transform 0.15s ease; }
+
+/* --- Project Workspace Selector (dropdown) ---------------------------------
+   Meme famille visuelle que le Language Picker (.lang-picker-menu) : carte
+   blanche, bordure legere, radius/shadow coherents — juste plus large et
+   sectionnee (projet actuel / recents / action). Proprietes logiques
+   partout : suit le RTL global sans hack [dir=rtl] dedie. */
+.workspace-picker-menu {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 8px;
+  position: absolute;
+  inset-inline-start: 0;
+  top: 100%;
+  z-index: 30;
+  width: max(360px, 100%);
+  max-width: min(420px, calc(100vw - 32px));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+.workspace-picker-menu[hidden] { display: none; }
+
+.workspace-picker-section-label {
+  padding: 6px 10px 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-tertiary);
+}
+
+.workspace-picker-current,
+.workspace-picker-recent-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+}
+.workspace-picker-current { color: var(--accent); background: var(--accent-subtle); }
+.workspace-picker-current .icon { color: var(--accent); flex-shrink: 0; }
+.workspace-picker-check { margin-inline-start: auto; flex-shrink: 0; }
+
+.workspace-picker-item-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; gap: 1px; }
+.workspace-picker-item-text strong {
+  font-size: 0.86rem;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-picker-item-text span {
+  font-size: 0.72rem;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-picker-current .workspace-picker-item-text span { color: inherit; opacity: 0.75; }
+
+.workspace-picker-recent-item {
+  width: 100%;
+  background: none;
+  border: none;
+  font-family: inherit;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.workspace-picker-recent-item .icon { color: var(--text-tertiary); flex-shrink: 0; }
+.workspace-picker-recent-item:hover { background: var(--surface-hover); }
+.workspace-picker-recent-item:focus-visible { outline: none; background: var(--surface-hover); box-shadow: inset 0 0 0 2px var(--accent); }
+
+.workspace-picker-empty { margin: 4px 10px 6px; font-size: 0.78rem; color: var(--text-tertiary); }
+
+.workspace-picker-unavailable,
+.workspace-picker-run-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 6px 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.76rem;
+  line-height: 1.4;
+  background: var(--warning-subtle);
+  color: var(--warning);
+}
+.workspace-picker-unavailable .icon,
+.workspace-picker-run-warning .icon { flex-shrink: 0; margin-top: 1px; }
+.workspace-picker-unavailable[hidden],
+.workspace-picker-run-warning[hidden] { display: none; }
+
+.workspace-picker-divider { height: 1px; background: var(--border); margin: 6px 4px; }
+
+.workspace-picker-open-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: none;
+  border: none;
+  font-family: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+.workspace-picker-open-btn:hover { background: var(--accent-subtle); }
+.workspace-picker-open-btn:focus-visible { outline: none; background: var(--accent-subtle); box-shadow: inset 0 0 0 2px var(--accent); }
+
+@media (max-width: 767px) {
+  .workspace-picker-menu { width: max(300px, 100%); }
+}
 
 .app-topbar-status {
   display: flex;
@@ -2230,7 +2366,8 @@ html[dir="rtl"] .task-deps-list li .icon { transform: scaleX(-1); }
      icone seule) pour eviter toute surcharge sur petit ecran — memes
      donnees reelles, juste moins de texte affiche a la fois. */
   .app-topbar { min-height: 56px; padding: var(--space-3) var(--space-4); }
-  .app-topbar-project { flex-basis: auto; padding: 6px var(--space-3); }
+  .app-topbar-project { flex-basis: auto; }
+  .app-topbar-project-trigger { padding: 6px var(--space-3); }
   .app-topbar-project-icon { width: 30px; height: 30px; }
   .app-topbar-project-text strong { font-size: 0.9rem; }
   .app-topbar-status { padding: 5px 10px; font-size: 0.72rem; }

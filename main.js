@@ -3,7 +3,8 @@
 // une fenetre native qui pointe dessus. Toute la logique (orchestration,
 // consommation de tokens) est inchangee : c'est le meme server.js.
 
-const { app, BrowserWindow, shell } = require("electron");
+const { app, BrowserWindow, shell, dialog, ipcMain } = require("electron");
+const path = require("path");
 
 const PORT = process.env.PORT || 4173;
 
@@ -20,6 +21,7 @@ function createWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      preload: path.join(__dirname, "preload.js"),
     },
   });
 
@@ -32,6 +34,21 @@ function createWindow() {
     return { action: "deny" };
   });
 }
+
+// Project Workspace Selector — SEUL canal IPC de l'app : ouvre le selecteur
+// de dossier NATIF Windows (dialog.showOpenDialog, cote main process
+// uniquement — jamais expose directement au renderer, voir preload.js).
+// Le chemin renvoye n'est PAS traite comme fiable pour autant : c'est
+// POST /api/config (server.js, valide via workspaceService.validateProjectPath)
+// qui reste le seul point qui active reellement un nouveau projet — ce
+// handler ne fait que demander a l'utilisateur de choisir, rien de plus.
+ipcMain.handle("workspace:pick-folder", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ["openDirectory"],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  return result.filePaths[0];
+});
 
 app.whenReady().then(() => {
   require("./server"); // demarre le serveur local (voir server.js)

@@ -20,7 +20,8 @@ const chokidar = require("chokidar");
 const os = require("os");
 const crypto = require("crypto");
 const usageTracker = require("./usage-tracker");
-const { createTeamService } = require("./orchestrator/teamService");
+const { createTeamService, ACTIVE_RUN_STATUSES } = require("./orchestrator/teamService");
+const workspaceService = require("./orchestrator/workspaceService");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -86,13 +87,33 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 wss.on("connection", (ws) => {
-  ws.send(JSON.stringify({ type: "config", projectDir }));
+  ws.send(JSON.stringify({ type: "config", projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable }));
   ws.send(JSON.stringify({ type: "usage", ...usageTracker.state }));
   for (const entry of debugLog) ws.send(JSON.stringify({ type: "debug", entry }));
 });
 
 // --- Etat global ---------------------------------------------------------
+// Project Workspace Selector — restaure le dernier projet actif persiste
+// (voir orchestrator/workspaceService.js) au demarrage. Un chemin qui
+// n'existe plus (disque deconnecte, dossier supprime/deplace, permissions
+// perdues) n'est JAMAIS substitue silencieusement par un autre workspace :
+// `projectDir` retombe sur process.cwd() par necessite technique (jamais
+// null — tout le reste du code, y compris teamService, suppose un dossier
+// valide), mais `projectUnavailable` garde la trace du VRAI projet attendu
+// pour que le frontend l'affiche honnetement et propose "Ouvrir un
+// dossier…", au lieu de laisser croire que process.cwd() est le projet
+// choisi par l'utilisateur.
+let workspaceState = workspaceService.loadState();
+let projectUnavailable = null;
 let projectDir = process.cwd();
+if (workspaceState.activeProjectPath) {
+  const restored = workspaceService.validateProjectPath(workspaceState.activeProjectPath);
+  if (restored.ok) {
+    projectDir = restored.path;
+  } else {
+    projectUnavailable = { path: workspaceState.activeProjectPath };
+  }
+}
 let watcher = null;
 let orchestration = null; // { master, slave, goal, subtasks, currentIndex, status }
 
@@ -204,7 +225,7 @@ const AGENT_COMMANDS = {
 
 // --- Routes API ------------------------------------------------------------
 app.get("/api/config", (_req, res) => {
-  res.json({ projectDir });
+  res.json({ projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable });
 });
 
 // Verite terrain pour savoir si Claude/Codex sont vraiment connectes : on
@@ -339,19 +360,65 @@ app.get("/api/auth/status", async (_req, res) => {
   res.json({ claude: claude.connected, codex: codex.connected, claudeEmail: claude.email, codexEmail: codex.email });
 });
 
+// Messages FR pour les codes d'erreur de validation du chemin (voir
+// workspaceService.validateProjectPath) — le frontend traduit lui-meme les
+// codes qu'il connait (voir workspace.* dans i18n.js) et ne retombe sur ce
+// texte que si un jour une entree malformee produit un code inattendu.
+const CONFIG_ERROR_MESSAGES = {
+  INVALID_PATH: "Dossier introuvable.",
+  PATH_NOT_ABSOLUTE: "Le chemin doit etre absolu.",
+  NOT_FOUND: "Dossier introuvable.",
+  NOT_A_DIRECTORY: "Ce chemin n'est pas un dossier.",
+};
+
 app.post("/api/config", (req, res) => {
   const { dir } = req.body || {};
-  if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-    return res.status(400).json({ ok: false, error: "Dossier introuvable." });
+
+  // Decision complete (validation + protection run actif) deleguee a
+  // workspaceService.attemptProjectSwitch — la MEME fonction que
+  // test/workspaceService.test.js exerce directement, pour que ces tests
+  // prouvent reellement le comportement de cette route, pas une
+  // reimplementation separee qui pourrait diverger. teamService.getState()
+  // derive le run courant du projectDir ACTUEL (avant tout changement ici),
+  // donc c'est bien le run du projet qu'on s'apprete a quitter qui est
+  // verifie — jamais arrete automatiquement, seulement refuse.
+  const activeState = teamService.getState();
+  const attempt = workspaceService.attemptProjectSwitch({ dir, activeRun: activeState.run, activeStatuses: ACTIVE_RUN_STATUSES });
+  if (!attempt.ok) {
+    if (attempt.code === "PROJECT_SWITCH_BLOCKED_ACTIVE_RUN") {
+      return res.status(409).json({
+        ok: false,
+        error: "Un run est actuellement en cours. Arretez ou terminez le run avant de changer de projet.",
+        code: attempt.code,
+      });
+    }
+    return res.status(400).json({ ok: false, error: CONFIG_ERROR_MESSAGES[attempt.code] || "Dossier introuvable.", code: attempt.code });
   }
-  projectDir = path.resolve(dir);
+
+  const previousProjectDir = projectDir;
+  projectDir = attempt.path;
+  projectUnavailable = null;
   startWatcher(projectDir);
   // Cliquer sur "Utiliser" repart sur une session neuve pour ce dossier :
   // --continue / resume est scope par dossier de toute facon, et ca donne un
   // moyen simple de redemarrer volontairement une conversation.
   resetSessions();
-  broadcast({ type: "config", projectDir });
-  res.json({ ok: true, projectDir });
+  // Le projet qu'on QUITTE entre aussi dans les recents (sinon impossible
+  // d'y revenir facilement juste apres l'avoir quitte) — enregistre AVANT
+  // le nouveau projet : withRecentProject place toujours son argument en
+  // tete, donc cet ordre garantit que le NOUVEAU projet reste bien le
+  // premier de la liste.
+  if (workspaceService.normalizeProjectPath(previousProjectDir) !== workspaceService.normalizeProjectPath(projectDir)) {
+    workspaceState = workspaceService.withRecentProject(workspaceState, previousProjectDir, Date.now() - 1);
+  }
+  workspaceState = workspaceService.withRecentProject(workspaceState, projectDir);
+  try {
+    workspaceService.saveState(workspaceState);
+  } catch (err) {
+    logDebug("error", `Persistance workspace : echec d'ecriture (${err.message}).`);
+  }
+  broadcast({ type: "config", projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable });
+  res.json({ ok: true, projectDir, recentProjects: workspaceState.recentProjects });
 });
 
 // --- Arret / pause manuels d'un agent ---------------------------------------
@@ -1283,4 +1350,7 @@ app.post("/api/stop-all", (req, res) => {
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`Agent Dashboard sur http://localhost:${PORT}`);
   console.log(`Dossier de projet actuel: ${projectDir}`);
+  if (projectUnavailable) {
+    console.log(`Attention : le dernier projet actif est introuvable (${projectUnavailable.path}) — en attente d'un nouveau choix.`);
+  }
 });

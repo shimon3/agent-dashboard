@@ -161,15 +161,52 @@
          (aucune fonction reelle derriere) — voir diagnostic v2.1/v2.2/v2.3
          et README pour le detail REAL / REAL BUT NEEDS CONNECTION / VISUAL. -->
     <header class="app-topbar">
-      <div class="app-topbar-project">
-        <span class="app-topbar-project-icon icon icon-lg" data-icon="home" aria-hidden="true"></span>
-        <div class="app-topbar-project-text">
-          <strong id="topbarProjectName">—</strong>
-          <span id="topbarProjectPath"></span>
+      <div class="app-topbar-project" id="workspacePickerField">
+        <!-- Project Workspace Selector : combobox accessible (pattern menu,
+             meme esprit que #langPickerTrigger) qui appelle exclusivement
+             POST /api/config (voir initWorkspacePicker dans app.js) — aucune
+             seconde source de verite sur le projet actif. -->
+        <button type="button" class="app-topbar-project-trigger" id="workspacePickerTrigger" aria-haspopup="menu" aria-expanded="false" aria-labelledby="topbarProjectName" data-i18n-title="workspace.pickerAriaLabel">
+          <span class="app-topbar-project-icon icon icon-lg" data-icon="folder" aria-hidden="true"></span>
+          <div class="app-topbar-project-text">
+            <strong id="topbarProjectName">—</strong>
+            <span id="topbarProjectPath" dir="ltr"></span>
+          </div>
+          <span class="app-topbar-chevron icon icon-sm" data-icon="chevron-down" aria-hidden="true"></span>
+        </button>
+        <div class="workspace-picker-menu" id="workspacePickerMenu" role="menu" hidden>
+          <div class="workspace-picker-section-label" data-i18n="workspace.current">Projet actuel</div>
+          <div class="workspace-picker-current" id="workspacePickerCurrentItem">
+            <span class="icon icon-sm" data-icon="folder" aria-hidden="true"></span>
+            <div class="workspace-picker-item-text">
+              <strong id="workspacePickerCurrentName">—</strong>
+              <span id="workspacePickerCurrentPath" dir="ltr"></span>
+            </div>
+            <span class="workspace-picker-check icon icon-sm" data-icon="check-circle" aria-hidden="true"></span>
+          </div>
+          <p class="workspace-picker-unavailable" id="workspacePickerUnavailable" hidden>
+            <span class="icon icon-sm" data-icon="alert-triangle" aria-hidden="true"></span>
+            <span id="workspacePickerUnavailableText"></span>
+          </p>
+
+          <div class="workspace-picker-divider"></div>
+          <div class="workspace-picker-section-label" data-i18n="workspace.recent">Projets récents</div>
+          <div class="workspace-picker-recent-list" id="workspacePickerRecentList"></div>
+          <p class="workspace-picker-empty" id="workspacePickerEmpty" data-i18n="workspace.noRecent" hidden>Aucun projet récent</p>
+
+          <p class="workspace-picker-run-warning" id="workspacePickerRunWarning" hidden>
+            <span class="icon icon-sm" data-icon="alert-triangle" aria-hidden="true"></span>
+            <span>
+              <strong data-i18n="workspace.runActiveTitle">Run en cours</strong><br />
+              <span data-i18n="workspace.runActiveBody">Un run est actuellement en cours. Arrêtez ou terminez le run avant de changer de projet.</span>
+            </span>
+          </p>
+
+          <div class="workspace-picker-divider"></div>
+          <button type="button" class="workspace-picker-open-btn" id="workspacePickerOpenBtn" role="menuitem">
+            <span data-i18n="workspace.openFolder">+ Ouvrir un dossier…</span>
+          </button>
         </div>
-        <!-- Purement decoratif : pas un vrai selecteur multi-projet tant que
-             cette fonction n'existe pas reellement. -->
-        <span class="app-topbar-chevron icon icon-sm" data-icon="chevron-down" aria-hidden="true"></span>
       </div>
       <div class="app-topbar-status">
         <span class="dot" id="topbarProviderDot"></span>
@@ -671,7 +708,7 @@
         <h4 data-i18n="settings.projectFolder">Dossier de projet</h4>
         <label for="dirInput" data-i18n="settings.activePath">Chemin actif</label>
         <div class="dir-row">
-          <input id="dirInput" type="text" data-i18n-placeholder="settings.pathPlaceholder" placeholder="/chemin/vers/mon-projet" />
+          <input id="dirInput" type="text" dir="ltr" data-i18n-placeholder="settings.pathPlaceholder" placeholder="/chemin/vers/mon-projet" />
           <button id="dirSave" class="btn-ghost" data-i18n="common.use">Utiliser</button>
         </div>
         <p id="dirStatus" class="dir-status"></p>

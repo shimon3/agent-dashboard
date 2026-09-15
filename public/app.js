@@ -56,6 +56,7 @@ function refreshDynamicTranslations() {
   updateTopbarProviderStatus();
   updateSidebarProviderSummary();
   updateTopbarProject();
+  renderWorkspaceMenu();
   // applyTranslations() vient de reposer le libelle STATIQUE "Pause" via
   // data-i18n sur ces boutons — corrige immediatement les deux qui sont
   // reellement en pause (dataset.paused), sinon leur etat visuel mentirait.
@@ -511,9 +512,7 @@ function connect() {
         break;
       case "config":
         document.getElementById("dirStatus").textContent = t("settings.activeFolderPrefix", { dir: msg.projectDir });
-        currentProjectDir = msg.projectDir || "";
-        updateTopbarProject();
-        if (currentView === "overview") renderOverview();
+        applyConfigPayload(msg);
         break;
       case "usage":
         renderUsage({ claude: msg.claude, codex: msg.codex });
@@ -1021,16 +1020,40 @@ document.getElementById("sendTask").addEventListener("click", async () => {
   }
 });
 
-// --- Config du dossier -------------------------------------------------------
+// --- Config du dossier / Project Workspace Selector -------------------------
 let currentProjectDir = "";
+// Projets recents + indisponibilite du dernier projet actif : memes champs
+// que renvoyes par GET/POST /api/config et le message WS "config" (voir
+// server.js/orchestrator/workspaceService.js) — jamais une deuxieme source
+// de verite calculee cote client.
+let recentProjects = [];
+let projectUnavailable = null;
 
-// Top bar (v2.1) : nom + chemin du projet actif reel, derives de
-// currentProjectDir — jamais de selecteur multi-projet invente (un seul
-// dossier actif a la fois dans cette app, voir server.js).
+// Point d'entree UNIQUE pour appliquer une reponse de config reelle (GET
+// initial, POST reussi, ou message WS "config") : evite que les trois
+// endroits qui recoivent cette meme forme de donnees divergent.
+function applyConfigPayload(data) {
+  currentProjectDir = data.projectDir || "";
+  recentProjects = Array.isArray(data.recentProjects) ? data.recentProjects : [];
+  projectUnavailable = data.projectUnavailable || null;
+  updateTopbarProject();
+  renderWorkspaceMenu();
+  if (currentView === "overview") renderOverview();
+}
+
+// Top bar : nom + chemin du projet actif reel, derives de currentProjectDir
+// — ou etat "indisponible" honnete si le dernier projet persiste n'a pas pu
+// etre restaure (voir projectUnavailable, jamais un workspace invente a sa
+// place).
 function updateTopbarProject() {
   const nameEl = document.getElementById("topbarProjectName");
   const pathEl = document.getElementById("topbarProjectPath");
   if (!nameEl) return;
+  if (projectUnavailable) {
+    nameEl.textContent = t("workspace.unavailable");
+    if (pathEl) pathEl.textContent = projectUnavailable.path;
+    return;
+  }
   const dir = currentProjectDir || "";
   const segments = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
   nameEl.textContent = segments[segments.length - 1] || t("topbar.defaultProjectName");
@@ -1042,34 +1065,226 @@ async function loadConfig() {
   const data = await res.json();
   document.getElementById("dirInput").value = data.projectDir;
   document.getElementById("dirStatus").textContent = t("settings.activeFolderPrefix", { dir: data.projectDir });
-  currentProjectDir = data.projectDir || "";
-  updateTopbarProject();
-  if (currentView === "overview") renderOverview();
+  applyConfigPayload(data);
 }
 loadConfig();
 
 document.getElementById("dirSave").addEventListener("click", async () => {
   const dir = document.getElementById("dirInput").value.trim();
   if (!dir) return;
-  const res = await fetch("/api/config", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ dir }),
-  });
-  const data = await res.json();
+  const data = await requestProjectSwitch(dir);
   document.getElementById("dirStatus").textContent = data.ok
     ? t("settings.activeFolderPrefix", { dir: data.projectDir })
-    : `${t("providers.error")} : ${data.error}`;
-  if (data.ok) {
-    currentProjectDir = data.projectDir || "";
-    updateTopbarProject();
-    if (currentView === "overview") renderOverview();
-  }
+    : `${t("providers.error")} : ${data.code === "PROJECT_SWITCH_BLOCKED_ACTIVE_RUN" ? t("workspace.runActiveBody") : data.error}`;
 });
 
 document.getElementById("topbarSettingsBtn").addEventListener("click", () => {
   document.querySelector('.nav-item[data-view="settings"]').click();
 });
+
+// Appel reseau UNIQUE pour changer de projet (utilise par le Project
+// Workspace Selector ET le champ manuel de Settings) : le serveur reste la
+// seule autorite de validation (chemin absolu/existant/dossier reel, run
+// actif) — voir POST /api/config dans server.js. En cas de succes, rafraichit
+// aussi les vues dont les donnees sont scopees par projet (Team/Task Board),
+// pas seulement le topbar/Overview deja geres par applyConfigPayload.
+async function requestProjectSwitch(dir) {
+  try {
+    const res = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      applyConfigPayload(data);
+      refreshTeamState();
+    }
+    return data;
+  } catch (err) {
+    return { ok: false, error: t("errors.serverConnection") };
+  }
+}
+
+// --- Project Workspace Selector (topbar) ------------------------------------
+// Combobox accessible (pattern menu — meme esprit que le Language Picker,
+// voir initLanguagePicker) : ouvre/ferme au clic/clavier, liste le projet
+// actuel + les projets recents + l'action "Ouvrir un dossier…". Appelle
+// exclusivement requestProjectSwitch() ci-dessus, jamais un chemin reseau
+// parallele.
+function initWorkspacePicker() {
+  const field = document.getElementById("workspacePickerField");
+  const trigger = document.getElementById("workspacePickerTrigger");
+  const menu = document.getElementById("workspacePickerMenu");
+  const openBtn = document.getElementById("workspacePickerOpenBtn");
+  if (!field || !trigger || !menu) return;
+
+  function menuItems() {
+    return Array.from(menu.querySelectorAll('[role="menuitem"]:not([disabled])'));
+  }
+
+  function openMenu() {
+    renderWorkspaceMenu();
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.classList.add("is-open");
+    document.addEventListener("click", onOutsideClick, true);
+  }
+  function closeMenu(refocusTrigger) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.classList.remove("is-open");
+    document.removeEventListener("click", onOutsideClick, true);
+    if (refocusTrigger) trigger.focus();
+  }
+  function onOutsideClick(evt) {
+    if (!field.contains(evt.target)) closeMenu(false);
+  }
+
+  trigger.addEventListener("click", () => {
+    if (menu.hidden) openMenu();
+    else closeMenu(false);
+  });
+  trigger.addEventListener("keydown", (evt) => {
+    if (evt.key === "ArrowDown" || evt.key === "Enter" || evt.key === " ") {
+      evt.preventDefault();
+      openMenu();
+      const items = menuItems();
+      if (items.length) items[0].focus();
+    } else if (evt.key === "Escape") {
+      closeMenu(false);
+    }
+  });
+  menu.addEventListener("keydown", (evt) => {
+    const items = menuItems();
+    const index = items.indexOf(document.activeElement);
+    if (evt.key === "Escape") {
+      evt.preventDefault();
+      closeMenu(true);
+    } else if (evt.key === "ArrowDown") {
+      evt.preventDefault();
+      (items[index + 1] || items[0])?.focus();
+    } else if (evt.key === "ArrowUp") {
+      evt.preventDefault();
+      (items[index - 1] || items[items.length - 1])?.focus();
+    } else if (evt.key === "Home") {
+      evt.preventDefault();
+      items[0]?.focus();
+    } else if (evt.key === "End") {
+      evt.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (evt.key === "Tab") {
+      closeMenu(false);
+    }
+  });
+
+  async function trySwitch(dir) {
+    // Pre-verification cote client (meme regle EXACTE que le serveur, voir
+    // isComposerLocked) : evite un aller-retour reseau pour le cas le plus
+    // frequent, mais le serveur reste la seule autorite reelle — sa reponse
+    // 409 est geree de toute facon si l'etat client etait perime.
+    if (isComposerLocked()) {
+      showWorkspaceRunWarning();
+      return;
+    }
+    const data = await requestProjectSwitch(dir);
+    if (data.ok) {
+      closeMenu(true);
+    } else if (data.code === "PROJECT_SWITCH_BLOCKED_ACTIVE_RUN") {
+      showWorkspaceRunWarning();
+    } else {
+      showError(data.error || t("workspace.switchFailed"));
+    }
+  }
+
+  function showWorkspaceRunWarning() {
+    const warning = document.getElementById("workspacePickerRunWarning");
+    if (warning) warning.hidden = false;
+  }
+
+  document.getElementById("workspacePickerRecentList").addEventListener("click", (evt) => {
+    const item = evt.target.closest(".workspace-picker-recent-item");
+    if (item && item.dataset.path) trySwitch(item.dataset.path);
+  });
+
+  openBtn.addEventListener("click", async () => {
+    // Electron : selecteur de dossier NATIF (voir preload.js + main.js,
+    // window.electronAPI n'existe que dans la fenetre packagee, jamais dans
+    // un onglet navigateur classique). Web : aucune fausse boite de dialogue
+    // HTML — on reutilise le seul mecanisme reel deja existant (le champ
+    // manuel de Settings > Dossier de projet).
+    if (window.electronAPI?.pickFolder) {
+      const picked = await window.electronAPI.pickFolder();
+      if (picked) trySwitch(picked);
+    } else {
+      closeMenu(true);
+      document.querySelector('.nav-item[data-view="settings"]').click();
+      document.getElementById("dirInput")?.focus();
+    }
+  });
+}
+initWorkspacePicker();
+
+// Reconstruit le contenu du menu (projet actuel, indisponibilite, liste
+// recente, avertissement run actif) a partir de l'etat deja en memoire —
+// jamais d'appel reseau ici, rappelee par applyConfigPayload() et a
+// l'ouverture du menu pour repartir d'un avertissement "run actif" masque.
+function renderWorkspaceMenu() {
+  const currentName = document.getElementById("workspacePickerCurrentName");
+  const currentPath = document.getElementById("workspacePickerCurrentPath");
+  const unavailableBox = document.getElementById("workspacePickerUnavailable");
+  const unavailableText = document.getElementById("workspacePickerUnavailableText");
+  const list = document.getElementById("workspacePickerRecentList");
+  const empty = document.getElementById("workspacePickerEmpty");
+  const runWarning = document.getElementById("workspacePickerRunWarning");
+  if (!currentName || !list) return;
+
+  currentName.textContent = projectUnavailable ? t("workspace.unavailable") : projectNameFromPathClient(currentProjectDir);
+  currentPath.textContent = projectUnavailable ? projectUnavailable.path : currentProjectDir;
+
+  unavailableBox.hidden = !projectUnavailable;
+  if (projectUnavailable) unavailableText.textContent = t("workspace.unavailablePath", { path: projectUnavailable.path });
+
+  if (runWarning) runWarning.hidden = true;
+
+  const currentNorm = normalizeProjectPathClient(currentProjectDir);
+  const others = recentProjects.filter((p) => normalizeProjectPathClient(p.path) !== currentNorm);
+
+  list.innerHTML = "";
+  others.forEach((p) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "workspace-picker-recent-item";
+    item.setAttribute("role", "menuitem");
+    item.dataset.path = p.path;
+    item.innerHTML = icon("folder", "icon-sm");
+    const text = document.createElement("div");
+    text.className = "workspace-picker-item-text";
+    const name = document.createElement("strong");
+    name.textContent = projectNameFromPathClient(p.path);
+    const path = document.createElement("span");
+    path.dir = "ltr"; // chemin Windows : toujours LTR, meme quand l'interface est en RTL
+    path.textContent = p.path;
+    text.append(name, path);
+    item.appendChild(text);
+    list.appendChild(item);
+  });
+  empty.hidden = others.length > 0;
+}
+
+// Memes regles que orchestrator/workspaceService.js cote serveur (nom =
+// dernier segment du chemin reel, normalisation = suppression d'un
+// separateur final pour dedupliquer), reimplementees ici en pur affichage :
+// aucun appel reseau, juste deriver un libelle d'un chemin deja recu.
+function projectNameFromPathClient(dir) {
+  const norm = normalizeProjectPathClient(dir);
+  const segments = norm.split(/[\\/]/);
+  return segments[segments.length - 1] || norm;
+}
+function normalizeProjectPathClient(dir) {
+  return String(dir || "").replace(/[\\/]+$/, "");
+}
 
 // --- Onglet Equipe (mode multi-agents dynamique) ----------------------------
 // Additif : ne modifie rien au chat ni a l'orchestration classique ci-dessus.

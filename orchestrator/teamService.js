@@ -1838,6 +1838,7 @@ function buildTaskPrompt(task, agent, dependencyTasks) {
 module.exports = {
   createTeamService,
   projectIdFor,
+  ACTIVE_RUN_STATUSES,
   DEFAULT_MAX_AGENTS,
   DEFAULT_MAX_AGENT_DEPTH,
   DEFAULT_MAX_REMEDIATION_CYCLES,

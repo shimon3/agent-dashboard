@@ -8,9 +8,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 
-const { createTeamService, projectIdFor } = require("../orchestrator/teamService");
+const { createTeamService, projectIdFor, ACTIVE_RUN_STATUSES } = require("../orchestrator/teamService");
 const decisions = require("../orchestrator/decisions");
 const fileLocks = require("../orchestrator/fileLocks");
+const workspaceService = require("../orchestrator/workspaceService");
 
 const tick = () => new Promise((r) => setImmediate(r));
 async function settle(times = 3) {
@@ -3754,4 +3755,88 @@ test("P1.4 : retryTask() ne remet jamais failoverCount a zero", async () => {
   assert.equal(task.failoverCount, 1); // jamais remis a zero par retryTask()
   assert.equal(task.provider, "codex"); // pas de nouvelle bascule, la limite reste consommee
   assert.equal(state.decisions.filter((e) => e.type === "provider_failover").length, 1);
+});
+
+// --- Project Workspace Selector : protection run actif (cote SERVEUR) ------
+// Le frontend simule deja cette regle pour l'UX (voir app.js isComposerLocked
+// + initWorkspacePicker), mais ce n'est PAS une frontiere de securite : ces
+// tests prouvent le comportement de la VRAIE fonction que POST /api/config
+// (server.js) appelle reellement — workspaceService.attemptProjectSwitch —
+// avec un run REEL produit par teamService (jamais un objet {status:"..."}
+// invente a la main), et sans le moindre appel Claude/Codex reel (runOnce
+// reste toujours un mock, comme partout ailleurs dans ce fichier).
+test("attemptProjectSwitch refuse le changement pendant qu'un run Equipe est reellement executing", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }), // analyze
+    async () => blocker.promise, // la tache reste "working" indefiniment => run "executing"
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+
+  const state = service.getState();
+  assert.equal(state.run.status, "executing"); // le run est REELLEMENT actif, pas simule
+
+  const candidateDir = tempProjectDir(); // dossier candidat valide, distinct du projet en cours
+  const attempt = workspaceService.attemptProjectSwitch({
+    dir: candidateDir,
+    activeRun: state.run,
+    activeStatuses: ACTIVE_RUN_STATUSES, // la VRAIE liste exportee, jamais une regle inventee ici
+  });
+  assert.equal(attempt.ok, false);
+  assert.equal(attempt.code, "PROJECT_SWITCH_BLOCKED_ACTIVE_RUN");
+  // Aucun chemin "accepte" n'est renvoye dans le refus : rien pour
+  // l'appelant (POST /api/config, server.js) a assigner a `projectDir`. La
+  // route retourne d'ailleurs explicitement AVANT la ligne
+  // "projectDir = attempt.path" des qu'elle voit ok:false (voir server.js) —
+  // projectDir reste donc canoniquement inchange, par construction du code,
+  // pas seulement par ce test.
+  assert.equal(attempt.path, undefined);
+
+  blocker.resolve({ code: 0, output: "fini" });
+  await settle();
+});
+
+test("attemptProjectSwitch autorise le changement une fois le run termine (plus aucun run actif)", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }), // analyze
+    async () => {
+      // La tache par defaut (create/modify) exige un VRAI changement de
+      // fichier pour etre consideree reussie (garde-fou anti-faux-succes,
+      // voir taskManager) — sans ca, elle retente indefiniment et le run ne
+      // termine jamais. Meme pattern que les autres tests de ce fichier.
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "fait", "utf8");
+      return { code: 0, output: "fait" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(15);
+
+  const state = service.getState();
+  assert.equal(state.run.status, "done"); // run reellement termine, plus actif
+
+  const candidateDir = tempProjectDir();
+  const attempt = workspaceService.attemptProjectSwitch({
+    dir: candidateDir,
+    activeRun: state.run,
+    activeStatuses: ACTIVE_RUN_STATUSES,
+  });
+  assert.equal(attempt.ok, true);
+  assert.equal(attempt.path, workspaceService.normalizeProjectPath(candidateDir));
+});
+
+test("attemptProjectSwitch refuse un chemin invalide MEME sans run actif (la validation reste prioritaire)", () => {
+  const attempt = workspaceService.attemptProjectSwitch({
+    dir: "chemin/relatif",
+    activeRun: null,
+    activeStatuses: ACTIVE_RUN_STATUSES,
+  });
+  assert.equal(attempt.ok, false);
+  assert.equal(attempt.code, "PATH_NOT_ABSOLUTE");
 });
