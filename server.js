@@ -24,6 +24,7 @@ const { createTeamService, ACTIVE_RUN_STATUSES } = require("./orchestrator/teamS
 const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
+const worktreeService = require("./orchestrator/worktreeService");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -667,20 +668,37 @@ app.post("/api/chat", async (req, res) => {
 // --- Orchestration maitre / esclave -----------------------------------------
 // Lance une commande CLI une seule fois, capture toute sa sortie, et resout
 // quand le processus se termine.
-function writePromptFile(content) {
-  // Ecrit DANS le dossier de projet (pas dans le dossier temp de l'OS) :
-  // Codex tourne avec un sandbox "read-only" restreint a son workdir, et
-  // refuse par politique de lire un fichier situe en dehors — meme si Claude,
-  // lui, n'a pas ce probleme. Ecrire ici marche pour les deux agents.
-  const tmpDir = path.join(projectDir, ".agent-dashboard-tmp");
+// executionDir : dossier REELLEMENT utilise pour cet appel (le projet
+// principal aujourd'hui ; un worktree plus tard, voir runOnce/options.cwd,
+// P1.5A section 9) — jamais une dependance cachee au `projectDir` global.
+// Ecrit DANS ce dossier (pas dans le dossier temp de l'OS) : Codex tourne
+// avec un sandbox "workspace-write" restreint a son cwd, et refuse par
+// politique de lire un fichier situe en dehors — meme si Claude, lui, n'a
+// pas ce probleme. Ecrire ici marche pour les deux agents, quel que soit le
+// dossier d'execution.
+function writePromptFile(content, executionDir) {
+  const tmpDir = path.join(executionDir, ".agent-dashboard-tmp");
   fs.mkdirSync(tmpDir, { recursive: true });
   const file = path.join(tmpDir, `prompt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
   fs.writeFileSync(file, content, "utf8");
   return file;
 }
 
-function runOnce(cliAgent, promptContent, tools, continueSession) {
+// options.cwd (P1.5A, voir orchestrator/worktreeService.js) : absent -> le
+// comportement EXACT d'avant (projectDir global) ; present -> DOIT etre un
+// dossier absolu existant deja valide par l'appelant (ex: un worktree cree
+// par worktreeService.createWorktree), jamais une chaine de confiance
+// aveugle. Aucun appelant existant (chat, orchestration classique,
+// teamService.executeTask) ne passe ce parametre aujourd'hui : leur
+// comportement est donc strictement inchange par cet ajout.
+function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) {
   return new Promise((resolve) => {
+    const executionDir = worktreeService.resolveExecutionDir(options.cwd, projectDir);
+    if (options.cwd !== undefined && !worktreeService.isValidExecutionDir(executionDir)) {
+      resolve({ code: -1, output: "", error: `Dossier d'execution invalide: ${executionDir}` });
+      return;
+    }
+
     // Claude Code : on ecrit le prompt (potentiellement multi-lignes, avec
     // guillemets) dans un fichier temporaire, que Claude relit via son outil
     // Read (pas une commande shell). Codex, lui, execute TOUTE lecture de
@@ -696,7 +714,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession) {
 
     if (cliAgent === "claude") {
       try {
-        promptFile = writePromptFile(promptContent);
+        promptFile = writePromptFile(promptContent, executionDir);
       } catch (err) {
         resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
         return;
@@ -709,7 +727,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession) {
     const [cmd, args] = AGENT_COMMANDS[cliAgent](effectivePrompt, toolsWithRead, !!continueSession);
     let child;
     try {
-      child = spawn(cmd, args, { cwd: projectDir, stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(cmd, args, { cwd: executionDir, stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       resolve({ code: -1, output: "", error: err.message });
