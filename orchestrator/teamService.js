@@ -227,6 +227,13 @@ function createTeamService(deps) {
     decisions.loadEvents(state.decisions);
 
     const reconciled = taskManager.reconcileAfterRestart(state.tasks);
+    // P1.5C2 — section 15 : une integration retrouvee "integrating" au
+    // demarrage n'a JAMAIS son cherry-pick repris aveuglement (l'etat reel
+    // du depot principal a l'instant du crash n'est pas verifiable ici sans
+    // inspection Git dediee — hors perimetre P1.5D, voir taskManager.js) —
+    // seulement marquee "interrupted" et escaladee, comme reconcileAfterRestart
+    // ci-dessus pour "working"/"review".
+    const integrationReconciled = taskManager.reconcileIntegrationAfterRestart(state.tasks);
     if (recovered) {
       decisions.logEvent(null, "state_corrupted", { corruptPath });
       logDebug("error", `Etat Equipe illisible, mis de cote (${corruptPath}) : redemarrage a vide.`);
@@ -246,7 +253,31 @@ function createTeamService(deps) {
       );
       for (const runId of affectedRunIds) maybeFinishRun(runId);
     }
-    if (recovered || reconciled.length) persistNow();
+    if (integrationReconciled.length) {
+      decisions.logEvent(null, "integration_human_review", {
+        taskIds: integrationReconciled,
+        reason: "restart_during_integration",
+      });
+      logDebug(
+        "error",
+        `${integrationReconciled.length} integration(s) Equipe interrompue(s) par un redemarrage (etat "integrating") : revue humaine requise.`
+      );
+      // Meme choix conservateur que ci-dessus : jamais de nouvelle tentative
+      // de cherry-pick automatique au redemarrage — juste escalader le(s)
+      // run(s) concerne(s), toujours encore actifs a ce stade puisque
+      // maybeFinishRun n'aurait jamais pu conclure un run avec une tache
+      // "integrating" en cours (voir maybeFinishRun, UNFINISHED_TASK_STATUSES
+      // ne couvre pas ce champ — c'est integrationStatus qui bloquait deja
+      // implicitement via la tache dependante encore "blocked"/"pending").
+      const integrationAffectedRunIds = new Set(
+        integrationReconciled.map((taskId) => findTask(taskId)?.runId).filter(Boolean)
+      );
+      for (const runId of integrationAffectedRunIds) {
+        const run = findRun(runId);
+        if (run) escalateToHumanReview(run, "Integration interrompue par un redemarrage du serveur : verification manuelle requise avant toute reprise.");
+      }
+    }
+    if (recovered || reconciled.length || integrationReconciled.length) persistNow();
   }
 
   function findAgent(agentId) {
@@ -535,7 +566,14 @@ function createTeamService(deps) {
   // plutot que d'en inventer un second qui pourrait diverger.
   function blockTaskForReason(run, task, agent, agentNotes, eventReason) {
     taskManager.transition(task, "blocked", {
-      result: { exitCode: null, checks: [], agentNotes, passed: false, interrupted: false },
+      // P1.5C2 : "blockedReason" est TOUJOURS ce meme code deterministe deja
+      // journalise (jamais du texte LLM) — sert de marqueur STRUCTURE a
+      // attemptIntegrations/unblockIntegrationDependents pour ne redonner
+      // sa chance QU'AUX taches bloquees precisement pour
+      // "dependency_awaiting_integration", jamais aux autres raisons de
+      // blocage (permissions, worktree invalide...), qui restent des
+      // arrets exigeant une action humaine explicite (resumeRun/retryTask).
+      result: { exitCode: null, checks: [], agentNotes, passed: false, interrupted: false, blockedReason: eventReason },
     });
     agent.status = "error";
     decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: eventReason });
@@ -616,22 +654,32 @@ function createTeamService(deps) {
     const projectDir = getProjectDir();
 
     if (taskNeedsWorktree(task)) {
-      // P1.5B n'integre RIEN vers la branche principale (P1.5C) : si une
-      // dependance DIRECTE est elle-meme mutative ET que son resultat vit
-      // REELLEMENT ailleurs (worktree resolu different du dossier principal
-      // — jamais une supposition basee sur le seul taskType), lancer cette
-      // tache maintenant la ferait partir d'un HEAD qui ne contient PAS ce
-      // resultat — reste bloquee, raison explicite, jusqu'a l'integration
-      // (P1.5C leve ce blocage, jamais automatiquement ici). La comparaison
-      // de chemins REELS (pas juste taskType) est deliberee : un
+      // P1.5C2 : si une dependance DIRECTE est elle-meme mutative, que son
+      // resultat vit REELLEMENT ailleurs (worktree resolu different du
+      // dossier principal — jamais une supposition basee sur le seul
+      // taskType) ET qu'elle n'est PAS ENCORE integree (voir
+      // attemptIntegrations/canIntegrateTask), lancer cette tache
+      // maintenant la ferait partir d'un HEAD qui ne contient pas ce
+      // resultat — reste bloquee, raison explicite, jusqu'a ce que
+      // l'integration progresse reellement (voir
+      // unblockIntegrationDependents, appelee par attemptIntegrations —
+      // jamais une reprise manuelle requise pour ce cas precis). La
+      // comparaison de chemins REELS (pas juste taskType) est deliberee : un
       // worktreeService qui ne cree pas reellement d'environnement isole
       // (voir test/teamService.test.js:makeFakeWorktreeService, ou tout
       // futur cas ou dep.worktreePath === projectDir) ne doit jamais
-      // declencher ce blocage — le resultat est deja visible.
+      // declencher ce blocage — le resultat est deja visible, aucune notion
+      // d'integration ne s'applique.
       const dependsOnUnintegratedMutation = task.dependencies
         .map(findTask)
         .filter(Boolean)
-        .some((dep) => taskNeedsWorktree(dep) && dep.worktreePath && path.resolve(dep.worktreePath) !== path.resolve(projectDir));
+        .some(
+          (dep) =>
+            taskNeedsWorktree(dep) &&
+            dep.worktreePath &&
+            path.resolve(dep.worktreePath) !== path.resolve(projectDir) &&
+            dep.integrationStatus !== "integrated"
+        );
       if (dependsOnUnintegratedMutation) {
         blockTaskForReason(
           run,
@@ -705,6 +753,406 @@ function createTeamService(deps) {
     dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent), { priority: "NORMAL" }).catch((err) => {
       logDebug("info", `Tache Equipe ${task.id} annulee : ${err.message}`);
     });
+  }
+
+  // --- P1.5C2 : integration Git controlee (worktree -> main) --------------
+  // Connecte les primitives P1.5C1 (worktreeService.inspectTaskWorktreeGitState/
+  // commitWorktreeChanges/inspectMainIntegrationState/cherryPickIntoMain/
+  // abortCherryPick) au lifecycle Equipe : SEUL point d'appel de ces
+  // primitives dans tout le code (jamais un cherry-pick/commit disperse
+  // ailleurs). Rien ici ne supprime/reset/rebase/stash/squash quoi que ce
+  // soit — chaque chemin d'erreur laisse le worktree source et le depot
+  // principal exactement tels quels, et escalade a un humain plutot que de
+  // deviner (voir escalateToHumanReview).
+
+  // Verrou PAR PROJET (pas par run/tache/provider — voir l'audit P1.5C,
+  // section 4) : une chaine de promesses par projectId garantit qu'au plus
+  // UNE integration (donc au plus un cherry-pick) s'execute a la fois vers
+  // CE depot principal, quel que soit le nombre de taches qui terminent au
+  // meme instant. Le verrou est TOUJOURS libere (le maillon suivant de la
+  // chaine demarre des que fn() se termine, succes ou echec — voir
+  // withIntegrationLock) : aucun chemin de sortie ne peut le laisser
+  // bloque indefiniment.
+  const integrationLocks = new Map(); // projectId -> Promise (tail de la chaine)
+
+  function withIntegrationLock(projectId, fn) {
+    const tail = (integrationLocks.get(projectId) || Promise.resolve()).catch(() => {});
+    const result = tail.then(() => fn());
+    // Le MAILLON SUIVANT n'attend jamais le resultat (succes/erreur) de
+    // "result" lui-meme (voir le .catch ci-dessus applique a CE nouveau
+    // maillon) : seul l'appelant original de withIntegrationLock voit
+    // l'eventuelle exception de fn(), jamais le prochain arrivant sur ce
+    // meme projet.
+    integrationLocks.set(projectId, result.catch(() => {}));
+    return result;
+  }
+
+  // Une tache verify/command "directe" (dependencies.includes(task.id)) est
+  // TOUJOURS consideree comme la QA de "task", meme si elle ne peut
+  // structurellement jamais s'executer (ex: plusieurs dependances mutatives
+  // isolees distinctes -> "verification_ambiguous_worktree", voir
+  // resolveVerificationWorktreeSource/prepareAndDispatchTask) : une QA
+  // prevue par le plan qui reste bloquee a jamais doit bloquer
+  // l'integration a jamais elle aussi — "aucun faux succes" (voir l'audit,
+  // section 9) l'emporte toujours sur une resolution fine de l'arbre
+  // verifie precisement.
+  function findDirectQaTasksFor(run, task) {
+    return tasksForRun(run.id).filter(
+      (t) => t.id !== task.id && !taskManager.requiresFileVerification(t.taskType) && t.dependencies.includes(task.id)
+    );
+  }
+
+  // P1.5C2-R — une tache de correction (voir attemptRemediation) qui
+  // reutilise le worktree d'une tache mutative deja existante NE constitue
+  // JAMAIS une deuxieme unite d'integration independante : c'est
+  // task.integrationOwnerTaskId (jamais le seul chemin de worktree partage,
+  // voir l'audit) qui porte cette relation explicite. resolveIntegrationOwner
+  // la RE-VALIDE integralement a chaque lecture (jamais une confiance
+  // aveugle dans un champ persiste, meme pose par ce module lui-meme) :
+  // proprietaire introuvable, d'un AUTRE run, non mutatif, ou dont le
+  // worktree ne correspond plus exactement echouent tous de facon
+  // conservatrice (jamais une resolution partielle). Un compteur de sauts
+  // borne (jamais une simple detection de cycle a un seul niveau) protege
+  // contre un cycle A->R->A comme contre une chaine anormalement longue —
+  // dans les deux cas, ce module n'ecrit JAMAIS de chaine a plus d'un saut
+  // (voir attemptRemediation, qui resout toujours vers la racine AVANT
+  // d'ecrire integrationOwnerTaskId), donc plus d'un saut ici ne peut venir
+  // que d'un etat incoherent, jamais du fonctionnement normal.
+  const MAX_INTEGRATION_OWNER_HOPS = 8;
+  function resolveIntegrationOwner(run, task) {
+    let current = task;
+    const seen = new Set();
+    for (let hops = 0; hops < MAX_INTEGRATION_OWNER_HOPS; hops++) {
+      if (!current.integrationOwnerTaskId) return { ok: true, owner: current };
+      if (seen.has(current.id)) return { ok: false, code: "INTEGRATION_OWNER_CYCLE" };
+      seen.add(current.id);
+      const next = findTask(current.integrationOwnerTaskId);
+      if (!next) return { ok: false, code: "INTEGRATION_OWNER_NOT_FOUND" };
+      if (next.runId !== run.id) return { ok: false, code: "INTEGRATION_OWNER_WRONG_RUN" };
+      if (!taskManager.requiresFileVerification(next.taskType)) return { ok: false, code: "INTEGRATION_OWNER_NOT_MUTATIVE" };
+      if (!next.worktreePath || !current.worktreePath || path.resolve(next.worktreePath) !== path.resolve(current.worktreePath)) {
+        return { ok: false, code: "INTEGRATION_OWNER_WORKTREE_MISMATCH" };
+      }
+      current = next;
+    }
+    return { ok: false, code: "INTEGRATION_OWNER_CYCLE" };
+  }
+
+  // Le membre le PLUS RECENT (racine elle-meme, ou la derniere tache de
+  // correction creee pour cette meme racine — voir attemptRemediation, qui
+  // pousse toujours dans state.tasks dans l'ordre chronologique, jamais
+  // reordonne) porte la validation QA la plus a jour de toute l'unite —
+  // voir l'audit section 4 : "il faut suivre la chaine reelle A ->
+  // remediation -> re-verification", jamais seulement "une QA completed
+  // existe quelque part" ni seulement "une QA failed existe quelque part".
+  function findLatestIntegrationUnitMember(run, owner) {
+    const members = tasksForRun(run.id).filter(
+      (t) => t.id === owner.id || (taskManager.requiresFileVerification(t.taskType) && t.integrationOwnerTaskId === owner.id)
+    );
+    return members[members.length - 1];
+  }
+
+  // Candidate SEULEMENT si : completed, mutative, worktree reellement isole
+  // (jamais projectDir lui-meme — voir le meme principe que
+  // dependsOnUnintegratedMutation ci-dessus, condition partagee pour ne
+  // JAMAIS diverger), sa PROPRE racine d'integration (integrationOwnerTaskId
+  // absent — voir resolveIntegrationOwner : seule la racine s'integre,
+  // jamais une tache de correction qui reutilise son worktree, sous peine de
+  // deux verites Git independantes pour le MEME worktree — voir l'audit),
+  // worktreeStatus coherent ("ready", jamais "error"/"interrupted"/
+  // "creating"), integrationStatus pas deja integrated/integrating/conflict/
+  // failed (voir l'audit, section 2), ET — seulement si une QA directe
+  // existe pour le membre le PLUS RECENT de son unite d'integration (voir
+  // findLatestIntegrationUnitMember : jamais la QA originale seule, qui peut
+  // rester "failed" pour toujours meme apres une remediation reussie) —
+  // cette QA "completed". Fonction PURE (aucune lecture disque/Git) : c'est
+  // integrateOneTask, plus bas, qui fait les VRAIS appels Git, toujours
+  // apres avoir retrouve un candidat FRAIS sous verrou (voir
+  // runIntegrationBatch) plutot que de faire confiance a un instantane
+  // perime.
+  function canIntegrateTask(run, task) {
+    if (!task || task.runId !== run.id) return false;
+    if (task.integrationOwnerTaskId) return false;
+    if (task.status !== "completed") return false;
+    if (!taskManager.requiresFileVerification(task.taskType)) return false;
+    if (!task.worktreePath) return false;
+    const projectDir = getProjectDir();
+    if (path.resolve(task.worktreePath) === path.resolve(projectDir)) return false;
+    if (task.worktreeStatus !== "ready") return false;
+    const status = task.integrationStatus || "none";
+    if (status === "integrated" || status === "integrating" || status === "conflict" || status === "failed") return false;
+    const latestMember = findLatestIntegrationUnitMember(run, task);
+    const qaTasks = findDirectQaTasksFor(run, latestMember);
+    if (qaTasks.some((t) => t.status !== "completed")) return false;
+    return true;
+  }
+
+  // Utilisee par maybeFinishRun (jamais par canIntegrateTask, qui reste la
+  // SEULE source de verite sur "peut-on integrer MAINTENANT") pour
+  // distinguer une integration ENCORE POSSIBLE (le run doit attendre) d'une
+  // integration DEFINITIVEMENT ecartee (le run peut conclure normalement).
+  // Meme principe "membre le plus recent" que canIntegrateTask (jamais deux
+  // logiques distinctes qui pourraient diverger) : si le membre le plus
+  // recent porte une QA directe deja figee "failed"/"blocked" (jamais
+  // retentee automatiquement — voir taskManager.TRANSITIONS) — et non une
+  // ancienne QA supersedee par une remediation reussie depuis — l'integration
+  // ne pourra plus jamais avoir lieu, ce n'est alors plus une attente
+  // transitoire (deja pris en charge par les mecanismes existants, jamais
+  // une seconde logique ici). Seule la racine (integrationOwnerTaskId
+  // absent) est consideree : une tache de correction elle-meme
+  // "awaiting_integration" (avant le correctif) ne pese plus jamais sur
+  // cette decision — voir executeTask, qui ne pose plus ce statut que sur la
+  // racine.
+  function hasPendingIntegration(run, task) {
+    if (task.integrationOwnerTaskId) return false;
+    if (task.status !== "completed") return false;
+    if (!taskManager.requiresFileVerification(task.taskType)) return false;
+    if (!task.worktreePath) return false;
+    const projectDir = getProjectDir();
+    if (path.resolve(task.worktreePath) === path.resolve(projectDir)) return false;
+    const status = task.integrationStatus || "none";
+    if (status !== "awaiting_integration" && status !== "integrating") return false;
+    const latestMember = findLatestIntegrationUnitMember(run, task);
+    const qaTasks = findDirectQaTasksFor(run, latestMember);
+    if (qaTasks.some((t) => t.status === "failed" || t.status === "blocked")) return false;
+    return true;
+  }
+
+  // P1.5C2 — section 8 : une tache bloquee "dependency_awaiting_integration"
+  // (voir blockTaskForReason/prepareAndDispatchTask) redevient "pending" DES
+  // QUE TOUTES ses dependances mutatives isolees sont "integrated" — jamais
+  // une seule suffit (voir le cas A+B->C : reste bloquee tant que l'une des
+  // deux manque). Rejouee apres CHAQUE integration/noop reussi (voir
+  // integrateOneTask) : une tache qui attend deux dependances est donc
+  // re-evaluee a chaque fois que l'une d'elles progresse, jamais seulement
+  // une fois. "pending" (jamais "ready" directement) : computeReadyTasks
+  // (appelee par le scheduleReadyTasks final de runIntegrationBatch) reste
+  // la SEULE source de verite sur "les dependances sont-elles vraiment
+  // toutes satisfaites" — aucune duplication de cette logique ici.
+  function unblockIntegrationDependents(run) {
+    const projectDir = getProjectDir();
+    const unblocked = [];
+    for (const task of tasksForRun(run.id)) {
+      if (task.status !== "blocked") continue;
+      if (!task.result || task.result.blockedReason !== "dependency_awaiting_integration") continue;
+      const stillWaiting = task.dependencies
+        .map(findTask)
+        .filter(Boolean)
+        .some(
+          (dep) =>
+            taskNeedsWorktree(dep) &&
+            dep.worktreePath &&
+            path.resolve(dep.worktreePath) !== path.resolve(projectDir) &&
+            dep.integrationStatus !== "integrated"
+        );
+      if (stillWaiting) continue;
+      taskManager.transition(task, "pending");
+      task.result = null;
+      unblocked.push(task.id);
+      decisions.logEvent(run.id, "task_retry", { taskId: task.id, reason: "dependency_integrated" });
+      broadcast({ type: "task-update", runId: run.id, task });
+    }
+    return unblocked;
+  }
+
+  // Sortie d'erreur COMMUNE a tout chemin d'integration qui ne peut pas
+  // continuer (AGENT_CREATED_COMMITS, worktree incoherent, main
+  // dirty/detache/merge-rebase-cherry-pick en cours...) : integrationStatus
+  // toujours "failed" (voir taskManager.INTEGRATION_STATUSES — pas de code
+  // dedie "needs_human_review" au niveau tache, ce N'EST PAS un nouveau
+  // task.status), mais integrationError.code conserve PRECISEMENT la raison
+  // (voir worktreeService pour le vocabulaire de codes) pour qu'un humain
+  // (ou l'UI plus tard) distingue un vrai bug Git d'un cas attendu comme
+  // AGENT_CREATED_COMMITS. humanReview=true journalise "integration_human_review"
+  // (signal explicite "ce n'est pas un echec du code produit", voir l'audit
+  // section 5) plutot que "integration_failed" — mais dans les deux cas,
+  // run.status passe a "needs_human_review" : jamais de run "executing" qui
+  // attendrait indefiniment une integration qui ne peut plus progresser.
+  function failIntegration(run, task, resultLike, { humanReview = false } = {}) {
+    task.integrationStatus = "failed";
+    task.integrationError = { code: resultLike.code || "UNKNOWN", message: resultLike.message || null };
+    const eventType = humanReview ? "integration_human_review" : "integration_failed";
+    decisions.logEvent(run.id, eventType, { taskId: task.id, code: task.integrationError.code });
+    broadcast({ type: "task-update", runId: run.id, task });
+    escalateToHumanReview(
+      run,
+      `Integration impossible pour la tache "${task.title}" (${task.integrationError.code}) : le worktree source reste intact, aucune action Git destructive n'a ete tentee.`
+    );
+    persistNow();
+    return { integrated: false, taskId: task.id, code: task.integrationError.code };
+  }
+
+  // P1.5C2 — section 7 : SEUL mecanisme de recuperation apres un conflit de
+  // cherry-pick — jamais de reset/checkout/clean manuel, uniquement
+  // worktreeService.abortCherryPick (deja lui-meme le seul mecanisme
+  // autorise cote primitive, voir worktreeService.js). Revalide ENSUITE,
+  // via de VRAIES donnees Git deja renvoyees par la primitive (jamais
+  // supposees) : HEAD principal == SHA d'avant tentative (headBefore,
+  // capture par inspectMainIntegrationState juste avant cherryPickIntoMain),
+  // main clean, aucun CHERRY_PICK_HEAD restant (garanti par abortResult.ok
+  // lui-meme, voir worktreeService.abortCherryPick). Un abort qui echoue OU
+  // qui laisse une trace incoherente est une erreur CRITIQUE : aucune
+  // deuxieme reparation automatique n'est jamais tentee (voir stopBatch),
+  // le lot d'integration s'arrete la pour ce run.
+  async function handleCherryPickFailure(run, task, cpResult, headBefore, projectDir) {
+    if (cpResult.code !== "CHERRY_PICK_CONFLICT") {
+      return failIntegration(run, task, cpResult, { humanReview: false });
+    }
+
+    const abortResult = await worktreeService.abortCherryPick({ projectDir });
+    const restored = !!(abortResult.ok && abortResult.mainClean && abortResult.head === headBefore);
+
+    if (!restored) {
+      task.integrationStatus = "failed";
+      task.integrationError = {
+        code: "CHERRY_PICK_ABORT_FAILED",
+        critical: true,
+        message: abortResult.message || null,
+      };
+      decisions.logEvent(run.id, "integration_failed", { taskId: task.id, code: "CHERRY_PICK_ABORT_FAILED", critical: true });
+      broadcast({ type: "task-update", runId: run.id, task });
+      escalateToHumanReview(
+        run,
+        `Echec critique : impossible de restaurer proprement le depot principal apres un conflit de cherry-pick pour la tache "${task.title}" — intervention manuelle immediate requise, aucune autre reparation automatique ne sera tentee.`
+      );
+      persistNow();
+      return { integrated: false, taskId: task.id, code: "CHERRY_PICK_ABORT_FAILED", stopBatch: true };
+    }
+
+    task.integrationStatus = "conflict";
+    task.integrationError = { code: "CHERRY_PICK_CONFLICT", message: cpResult.message || null };
+    decisions.logEvent(run.id, "integration_conflict", { taskId: task.id });
+    broadcast({ type: "task-update", runId: run.id, task });
+    escalateToHumanReview(
+      run,
+      `Conflit de cherry-pick pour la tache "${task.title}" : depot principal restaure exactement a son etat d'avant tentative, revue humaine requise (le worktree source n'a pas ete touche).`
+    );
+    persistNow();
+    return { integrated: false, taskId: task.id, code: "CHERRY_PICK_CONFLICT" };
+  }
+
+  // Traite UN candidat deja valide par canIntegrateTask, sous verrou projet
+  // (voir runIntegrationBatch) — jamais appelee directement ailleurs.
+  // Compose EXCLUSIVEMENT les primitives P1.5C1, dans l'ordre impose par
+  // l'audit (section 5) : commitWorktreeChanges revalide et commite (ou
+  // AGENT_CREATED_COMMITS/noChanges, voir plus bas), puis
+  // inspectMainIntegrationState revalide le depot principal juste avant le
+  // cherry-pick, puis cherryPickIntoMain. Rien d'autre ne touche jamais au
+  // depot principal ni au worktree ici.
+  async function integrateOneTask(run, task, projectDir) {
+    task.integrationStatus = "integrating";
+    task.integrationStartedAt = new Date().toISOString();
+    task.integrationError = null;
+    decisions.logEvent(run.id, "integration_started", { taskId: task.id });
+    broadcast({ type: "task-update", runId: run.id, task });
+    persistNow();
+
+    // commitWorktreeChanges revalide integralement l'etat du worktree
+    // (inspectTaskWorktreeGitState) AVANT de committer — jamais une
+    // deuxieme logique de validation ici qui pourrait diverger (voir le
+    // commentaire de commitWorktreeChanges dans worktreeService.js).
+    const commitResult = await worktreeService.commitWorktreeChanges({
+      projectDir,
+      worktreePath: task.worktreePath,
+      branchName: task.branchName,
+      baseCommit: task.baseCommit,
+      taskId: task.id,
+      worktreesRoot,
+    });
+
+    if (!commitResult.ok) {
+      // AGENT_CREATED_COMMITS : ce n'est PAS un echec du code produit — voir
+      // l'audit section 5B, distingue via humanReview=true (evenement
+      // "integration_human_review" plutot que "integration_failed"). Aucun
+      // reset/rebase/squash/cherry-pick n'est jamais tente sur ce chemin :
+      // le worktree reste exactement tel quel.
+      return failIntegration(run, task, commitResult, { humanReview: commitResult.code === "AGENT_CREATED_COMMITS" });
+    }
+
+    if (commitResult.noChanges) {
+      // P1.5C2 — section 5D : la tache a reellement satisfait son resultat
+      // (verifie par executeTask AVANT meme d'atteindre "completed" — voir
+      // detectUntouchedFiles) SANS laisser de diff Git au moment de
+      // l'integration (ex: un cycle de remediation precedent avait deja
+      // committe exactement ce contenu dans ce meme worktree). Rien a
+      // committer, rien a cherry-picker : "integrated" quand meme (noop
+      // honnete, jamais un commit vide) pour ne jamais laisser une tache
+      // dependante bloquee sur un resultat qui, en verite, est deja la.
+      task.integrationStatus = "integrated";
+      task.integratedCommit = null;
+      task.integratedAt = new Date().toISOString();
+      decisions.logEvent(run.id, "integration_noop", { taskId: task.id });
+      broadcast({ type: "task-update", runId: run.id, task });
+      unblockIntegrationDependents(run);
+      persistNow();
+      return { integrated: false, noop: true, taskId: task.id };
+    }
+
+    // Revalidation du depot principal JUSTE AVANT le cherry-pick (voir
+    // l'audit section 5E) : HEAD != baseCommit de la tache n'est PAS un
+    // motif de refus ici (une autre tache a pu etre integree entre-temps —
+    // cas normal, voir inspectMainIntegrationState), seuls dirty/mauvaise
+    // branche/detache/merge-rebase-cherry-pick en cours le sont.
+    const mainState = await worktreeService.inspectMainIntegrationState({ projectDir });
+    if (!mainState.ok) {
+      // Section 6 : jamais de stash/reset/clean/checkout/commit automatique
+      // des modifications utilisateur — juste un refus explicite. Le
+      // commit cree ci-dessus reste dans le worktree/la branche de la
+      // tache, intact, pret a etre cherry-picke plus tard une fois le
+      // depot principal remis en ordre par un humain.
+      return failIntegration(run, task, mainState, { humanReview: false });
+    }
+
+    const cpResult = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitResult.commitSha });
+    if (!cpResult.ok) {
+      return handleCherryPickFailure(run, task, cpResult, mainState.head, projectDir);
+    }
+
+    task.integrationStatus = "integrated";
+    task.integratedCommit = cpResult.newHead;
+    task.integratedAt = new Date().toISOString();
+    decisions.logEvent(run.id, "integration_completed", { taskId: task.id, integratedCommit: cpResult.newHead });
+    broadcast({ type: "task-update", runId: run.id, task });
+    unblockIntegrationDependents(run);
+    persistNow();
+    return { integrated: true, taskId: task.id };
+  }
+
+  // Boucle sous verrou : retrouve les candidats FRAIS (jamais un instantane
+  // pris avant l'acquisition du verrou — voir withIntegrationLock) a
+  // CHAQUE iteration, pour que deux appels concurrents d'attemptIntegrations
+  // sur le MEME projet se completent l'un l'autre au lieu de se marcher
+  // dessus (voir l'audit section 4 : le second appel, une fois le verrou
+  // libere, ne retrouve plus rien a faire si le premier a deja tout traite).
+  // S'arrete immediatement sur un echec critique (stopBatch, voir
+  // handleCherryPickFailure) : aucune tentative supplementaire sur ce meme
+  // run tant qu'un humain n'a pas repris la main.
+  async function runIntegrationBatch(run) {
+    const projectDir = getProjectDir();
+    const outcomes = [];
+    for (;;) {
+      const candidates = tasksForRun(run.id).filter((t) => canIntegrateTask(run, t));
+      if (!candidates.length) break;
+      const outcome = await integrateOneTask(run, candidates[0], projectDir);
+      outcomes.push(outcome);
+      if (outcome.stopBatch) break;
+    }
+    // Idempotent sur un run qui n'est plus "executing" (voir
+    // scheduleReadyTasks/maybeFinishRun) : sans effet si rien n'a ete
+    // integre/deverrouille, et c'est ICI (jamais dans executeTask) que les
+    // taches dependantes debloquees par unblockIntegrationDependents sont
+    // reellement redispatchees.
+    scheduleReadyTasks(run.id);
+    maybeFinishRun(run.id);
+    return { outcomes };
+  }
+
+  // Point d'entree public de la section (section 3 de l'audit) : SEUL appel
+  // a runIntegrationBatch dans tout le module (voir la fin d'executeTask).
+  async function attemptIntegrations(runId) {
+    const run = findRun(runId);
+    if (!run) return { outcomes: [] };
+    return withIntegrationLock(run.projectId, () => runIntegrationBatch(run));
   }
 
   // --- P1.4 : Provider Failover ------------------------------------------
@@ -1120,6 +1568,22 @@ function createTeamService(deps) {
       agent.status = "idle";
       agentModel.addHistory(agent, "task_completed", task.title);
       decisions.logEvent(run.id, "task_completed", { taskId: task.id });
+      // P1.5C2 : marqueur de depart de la machine d'integration PARALLELE
+      // (voir taskManager.INTEGRATION_STATUSES) — pose ICI, jamais dans
+      // taskManager.transition (qui reste ignorant de cette notion), et
+      // seulement pour une tache reellement mutative (cette branche ne peut
+      // etre atteinte que par create/modify, voir isVerificationTask
+      // ci-dessus). attemptIntegrations (appelee plus bas) decide seule et
+      // en toute confiance si une integration reelle est possible.
+      //
+      // P1.5C2-R : JAMAIS pose sur une tache de correction qui reutilise le
+      // worktree d'une autre (task.integrationOwnerTaskId deja pose par
+      // attemptRemediation AVANT ce point, voir la creation de la tache) —
+      // elle reste "none" pour toute sa vie (voir l'audit, section 6) : seule
+      // sa RACINE (integrationOwnerTaskId absent) porte le statut
+      // d'integration, jamais deux verites independantes pour le meme
+      // worktree.
+      if (!task.integrationOwnerTaskId) task.integrationStatus = "awaiting_integration";
       maybeRequestSubAgent(run, task, agent, res.output);
     } else if (res.code === 0 && untouchedFiles.length) {
       // Le CLI n'a signale aucune erreur, mais AUCUN changement reel n'a ete
@@ -1181,6 +1645,19 @@ function createTeamService(deps) {
     persistNow();
     scheduleReadyTasks(run.id);
     maybeFinishRun(run.id);
+    // P1.5C2 : point d'entree unique de l'integration Git controlee (voir
+    // attemptIntegrations plus bas) — jamais attendue ici (meme pattern que
+    // prepareAndDispatchTask ci-dessus, .catch jamais laisse remonter au
+    // process) : c'est attemptIntegrations elle-meme qui, une fois
+    // l'integration reellement conclue (integree ou definitivement en
+    // echec), redeclenche scheduleReadyTasks/maybeFinishRun pour les taches
+    // dependantes eventuellement debloquees. Un run sans aucune tache
+    // mutative isolee candidate (quasi-totalite des tests existants, faux
+    // worktreeService compris) ne declenche jamais le moindre appel Git ici
+    // — voir canIntegrateTask.
+    attemptIntegrations(run.id).catch((err) => {
+      logDebug("error", `[Equipe] Integration automatique (run ${run.id}) : erreur inattendue (${err.message}).`);
+    });
   }
 
   function maybeFinishRun(runId) {
@@ -1194,6 +1671,19 @@ function createTeamService(deps) {
     const active = tasks.filter((t) => t.status === "ready" || t.status === "working" || t.status === "review");
     if (active.length) return;
 
+    // P1.5C2 : une integration encore possible (awaiting_integration/
+    // integrating, voir hasPendingIntegration) pour une tache DEJA
+    // "completed" est, elle aussi, du travail qui progresse encore — sans
+    // ce controle, le run pourrait conclure "done"/"failed" alors qu'un
+    // commit worktree/cherry-pick reel est encore en vol (voir
+    // attemptIntegrations), ce qui laisserait ce travail Git sans personne
+    // pour le surveiller ensuite (grave pour la reprise apres redemarrage,
+    // voir hasPendingIntegration/reconcileIntegrationAfterRestart). Rejouee
+    // par attemptIntegrations elle-meme une fois l'integration reellement
+    // conclue (integree ou definitivement en echec) — jamais une seconde
+    // logique de conclusion ici.
+    if (tasks.some((t) => hasPendingIntegration(run, t))) return;
+
     // Plus rien ne progresse : verifie si une ou plusieurs taches sont
     // DEFINITIVEMENT coincees (ne se resoudront jamais sans intervention).
     // "blocked" ne quitte jamais cet etat tout seul (voir taskManager.js,
@@ -1202,7 +1692,23 @@ function createTeamService(deps) {
     // controle, le run resterait "executing" indefiniment — voir le plan,
     // section 6 (trou pre-existant en P0 que P1.1 corrige au passage).
     const tasksById = new Map(tasks.map((t) => [t.id, t]));
-    const stuckBlocked = tasks.filter((t) => t.status === "blocked");
+    // P1.5C2 : une tache bloquee PRECISEMENT pour "dependency_awaiting_integration"
+    // (voir blockTaskForReason/prepareAndDispatchTask) n'est PAS un blocage
+    // definitif — c'est un blocage TRANSITOIRE tant qu'une integration
+    // legitime peut encore progresser : attemptIntegrations (deja
+    // declenchee par l'achevement de la tache mutative dont celle-ci
+    // depend, voir la fin d'executeTask) va soit l'integrer reellement (ce
+    // qui debloque cette tache via unblockIntegrationDependents et relance
+    // maybeFinishRun elle-meme), soit echouer DEFINITIVEMENT — et dans ce
+    // dernier cas, c'est attemptIntegrations elle-meme qui appelle
+    // escalateToHumanReview (voir integration_human_review/integration_failed/
+    // integration_conflict), jamais cette heuristique generique. Exclue
+    // ici, elle tombe dans le controle UNFINISHED_TASK_STATUSES ci-dessous
+    // (qui inclut deja "blocked") : le run attend simplement, sans conclure
+    // ni escalader a tort — voir le diagnostic P1.5C (audit C1).
+    const stuckBlocked = tasks.filter(
+      (t) => t.status === "blocked" && !(t.result && t.result.blockedReason === "dependency_awaiting_integration")
+    );
     const stuckPending = tasks.filter(
       (t) => t.status === "pending" && taskManager.hasUnsatisfiableDependency(t, tasksById)
     );
@@ -1352,6 +1858,51 @@ function createTeamService(deps) {
     return { ok: true, dependsOn };
   }
 
+  // P1.5C2-R — section 2/10 : retrouve, pour un ENSEMBLE de fichiers a
+  // corriger, la RACINE d'integration (jamais seulement "un worktree", voir
+  // resolveIntegrationOwner) qui possede DEJA leur changement original —
+  // jamais une supposition, uniquement le mapping REEL fichier -> tache
+  // mutative deja executee dans ce run (meme source de verite que
+  // fileOwnership ci-dessus, mais indexee sur la racine d'integration
+  // plutot que sur l'agent), chaque tache candidate etant elle-meme
+  // RESOLUE vers sa propre racine (jamais son seul worktreePath brut — une
+  // tache de correction PRECEDENTE candidate ici doit remonter jusqu'a la
+  // MEME racine que l'originale, jamais devenir sa propre racine
+  // independante). Un fichier peut apparaitre dans plusieurs taches
+  // mutatives successives (create initiale + correction(s) precedente(s)) :
+  // toutes doivent resoudre vers la MEME racine unique, jamais une
+  // supposition de "toujours le meme worktree" sans re-verification a
+  // chaque appel (voir resolveIntegrationOwner, qui re-valide integralement
+  // a chaque lecture). Une VRAIE divergence (deux taches candidates
+  // resolvent vers deux racines differentes, ou une resolution individuelle
+  // echoue — cycle, racine d'un autre run, racine non mutative...) fait
+  // echouer ok:false, jamais une resolution partielle/arbitraire. Fonction
+  // PURE : ne mute rien, ne cree rien.
+  function findIntegrationOwnerForFiles(run, files) {
+    // Cle = chemin de worktree REEL de la racine resolue (jamais son seul
+    // id de tache) : deux racines differentes qui pointeraient (cas
+    // legacy/non isole, ex. test/teamService.test.js:makeFakeWorktreeService,
+    // ou tout futur worktreeService qui ne cree pas reellement
+    // d'environnement isole) vers le MEME chemin physique ne sont jamais
+    // une ambiguite — juste plusieurs preuves du meme etat, exactement le
+    // meme principe que resolveVerificationWorktreeSource/
+    // dependsOnUnintegratedMutation ailleurs dans ce module. Un id de
+    // tache different ne suffit donc jamais a lui seul a declarer une
+    // divergence reelle.
+    const ownersByPath = new Map();
+    for (const t of tasksForRun(run.id)) {
+      if (!taskManager.requiresFileVerification(t.taskType)) continue;
+      if (!t.worktreePath) continue;
+      if (!t.files.some((f) => files.includes(f))) continue;
+      const resolution = resolveIntegrationOwner(run, t);
+      if (!resolution.ok) return { ok: false, code: resolution.code };
+      ownersByPath.set(path.resolve(resolution.owner.worktreePath), resolution.owner);
+    }
+    if (ownersByPath.size === 0) return { ok: true, owner: null };
+    if (ownersByPath.size > 1) return { ok: false, code: "AMBIGUOUS_INTEGRATION_OWNER" };
+    return { ok: true, owner: [...ownersByPath.values()][0] };
+  }
+
   // P1.1 — Appelee UNIQUEMENT quand une tache verify/command vient de
   // terminer avec verdict="failed" ET issues[] non vide (voir executeTask).
   // La tache QA elle-meme reste "failed" (deja transitionnee par
@@ -1402,6 +1953,35 @@ function createTeamService(deps) {
       return;
     }
 
+    // P1.5C2-R (correction de l'audit C1, puis de l'audit C2) : une
+    // correction doit TOUJOURS retravailler dans le worktree qui contient
+    // DEJA le changement original a corriger, jamais dans un worktree neuf
+    // cree a partir de la branche principale (qui ne contiendrait pas ce
+    // changement — la QA re-verifierait alors un etat qui n'a jamais
+    // existe) — ET elle ne doit JAMAIS devenir une deuxieme unite
+    // d'integration independante pour ce meme worktree (voir
+    // integrationOwnerTaskId/resolveIntegrationOwner/canIntegrateTask :
+    // c'est la RACINE, jamais la correction, qui porte le statut
+    // d'integration). Resolu pour la TOTALITE du lot avant de creer la
+    // moindre tache de correction (meme politique fail-closed que
+    // resolveIssueOwnership ci-dessus) : si les fichiers a corriger
+    // resolvent vers plusieurs racines d'integration REELLEMENT distinctes
+    // (ou qu'une resolution individuelle echoue — cycle, racine d'un autre
+    // run...), aucun choix arbitraire n'est jamais fait — revue humaine,
+    // aucune tache creee. Une seule racine (ou aucune, cas legacy/non
+    // isole) : reutilisee pour TOUTES les taches de correction de ce cycle,
+    // quel que soit l'agent qui les execute.
+    const allIssueFiles = [...new Set(resolution.groups.flatMap((g) => g.files))];
+    const ownerResolution = findIntegrationOwnerForFiles(run, allIssueFiles);
+    if (!ownerResolution.ok) {
+      decisions.logEvent(run.id, "remediation_worktree_ambiguous", { files: allIssueFiles, code: ownerResolution.code });
+      escalateToHumanReview(
+        run,
+        `Remediation impossible : les fichiers a corriger (${allIssueFiles.join(", ")}) n'ont pas pu etre resolus vers une racine d'integration unique (${ownerResolution.code}) — aucun choix automatique, revue humaine requise.`
+      );
+      return;
+    }
+
     const correctionTaskIds = [];
     const correctionTaskByAgent = new Map();
     const allFiles = [];
@@ -1416,6 +1996,21 @@ function createTeamService(deps) {
         files: group.files,
         runId: run.id,
       });
+      if (ownerResolution.owner) {
+        // Meme mecanisme que la revalidation deja faite par
+        // prepareAndDispatchTask pour toute tache dont task.worktreePath
+        // est deja pose (voir plus haut) : ce n'est PAS une creation, la
+        // tache va REVALIDER ce worktree existant avant d'y etre
+        // dispatchee, jamais en creer un second. integrationOwnerTaskId
+        // pointe TOUJOURS directement vers la racine deja resolue (jamais
+        // vers la tache "source" intermediaire si celle-ci etait
+        // elle-meme une correction) : la chaine ne s'allonge jamais d'un
+        // cycle a l'autre, elle reste plate (voir resolveIntegrationOwner).
+        correctionTask.worktreePath = ownerResolution.owner.worktreePath;
+        correctionTask.branchName = ownerResolution.owner.branchName;
+        correctionTask.baseCommit = ownerResolution.owner.baseCommit;
+        correctionTask.integrationOwnerTaskId = ownerResolution.owner.id;
+      }
       state.tasks.push(correctionTask);
       correctionTaskIds.push(correctionTask.id);
       correctionTaskByAgent.set(group.agentId, correctionTask);
@@ -1425,6 +2020,8 @@ function createTeamService(deps) {
         agentId: group.agentId,
         issueIds: group.issueIds,
         files: group.files,
+        worktreePath: correctionTask.worktreePath,
+        integrationOwnerTaskId: correctionTask.integrationOwnerTaskId,
       });
     }
 
@@ -1966,6 +2563,8 @@ function createTeamService(deps) {
     requestAgent,
     // Expose pour l'inspection dans les tests uniquement.
     _dispatcher: dispatcher,
+    _attemptIntegrations: attemptIntegrations,
+    _canIntegrateTask: canIntegrateTask,
   };
 }
 

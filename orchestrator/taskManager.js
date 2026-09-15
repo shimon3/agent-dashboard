@@ -25,6 +25,20 @@ const STATUSES = ["pending", "ready", "working", "review", "completed", "failed"
 const TASK_TYPES = ["create", "modify", "verify", "command"];
 const MUTATIVE_TASK_TYPES = ["create", "modify"];
 
+// P1.5C2 : etat d'integration Git d'une tache mutative, PARALLELE au
+// lifecycle task.status ci-dessus (jamais un nouveau task.status — voir
+// teamService.attemptIntegrations, seul endroit qui fait progresser cette
+// machine). "none" (repos crees avant P1.5C2, ou jamais mutative) ->
+// "awaiting_integration" (mutative completed, pas encore traitee) ->
+// "integrating" (traitement en cours, verrou projet detenu) -> "integrated"
+// (cherry-pick reussi OU noop honnete, voir commitWorktreeChanges). Sorties
+// d'erreur depuis "integrating" : "conflict" (cherry-pick en conflit, main
+// restaure par abortCherryPick) ou "failed" (tout le reste : commits crees
+// par l'agent, worktree/main incoherent, echec Git technique). "interrupted"
+// : etat retrouve "integrating" au demarrage (voir
+// reconcileIntegrationAfterRestart) — jamais repris aveuglement.
+const INTEGRATION_STATUSES = ["none", "awaiting_integration", "integrating", "integrated", "conflict", "failed", "interrupted"];
+
 // Repli prudent et deterministe pour un plan SANS taskType (retro-
 // compatibilite) : reproduit EXACTEMENT le comportement d'avant l'ajout de
 // ce champ — une tache qui annonce des fichiers est traitee comme mutative
@@ -137,6 +151,28 @@ function createTask({
     branchName: null,
     baseCommit: null,
     worktreeStatus: "none", // none | creating | ready | interrupted | error
+    // P1.5C2 : integration Git controlee (voir INTEGRATION_STATUSES
+    // ci-dessus et teamService.attemptIntegrations) — jamais pose ici pour
+    // autre chose qu'une tache mutative, mais laisse a sa valeur neutre pour
+    // toute autre tache (jamais undefined : simplifie la persistance JSON et
+    // toute lecture ulterieure, meme si le champ ne progresse jamais pour
+    // elle).
+    integrationStatus: "none",
+    integratedCommit: null,
+    integrationStartedAt: null,
+    integratedAt: null,
+    integrationError: null,
+    // P1.5C2-R : relation explicite "cette tache ne constitue jamais une
+    // deuxieme unite d'integration independante — c'est <id> qui possede le
+    // worktree/l'integration" (voir teamService.resolveIntegrationOwner et
+    // attemptRemediation). null par defaut : une tache normale (jamais issue
+    // d'une remediation) est sa PROPRE racine d'integration, jamais besoin
+    // d'un pointeur explicite vers elle-meme. Pose UNIQUEMENT par
+    // teamService.attemptRemediation au moment de la creation d'une tache de
+    // correction qui reutilise le worktree d'une tache mutative deja
+    // existante — jamais ici (createTask reste pur, sans connaissance de la
+    // notion de remediation).
+    integrationOwnerTaskId: null,
   };
 }
 
@@ -287,10 +323,37 @@ function reconcileAfterRestart(tasks) {
   return reconciled;
 }
 
+// P1.5C2 — meme esprit que reconcileAfterRestart ci-dessus, pour la machine
+// d'integration PARALLELE : un etat "integrating" retrouve au chargement de
+// la persistance signifie qu'un redemarrage a coupe le serveur pendant une
+// operation Git d'integration (commit worktree / cherry-pick vers main).
+// JAMAIS de reprise aveugle (pas de nouveau cherry-pick automatique — l'etat
+// reel du depot principal apres un crash a cet instant precis n'est pas
+// verifiable sans inspection Git dediee, hors perimetre de cette fonction
+// PURE) : on se contente de marquer "interrupted" + une erreur structuree,
+// pour qu'un humain (ou une verification Git dediee future, P1.5D) tranche.
+// task.status (lifecycle normal) n'est JAMAIS touche ici : integrationStatus
+// reste strictement parallele, comme partout ailleurs dans ce module.
+function reconcileIntegrationAfterRestart(tasks) {
+  const reconciled = [];
+  for (const task of tasks) {
+    if (task.integrationStatus === "integrating") {
+      task.integrationStatus = "interrupted";
+      task.integrationError = {
+        code: "INTERRUPTED_BY_RESTART",
+        message: "Integration interrompue par un redemarrage du serveur : verification manuelle requise avant toute reprise.",
+      };
+      reconciled.push(task.id);
+    }
+  }
+  return reconciled;
+}
+
 module.exports = {
   STATUSES,
   TASK_TYPES,
   MUTATIVE_TASK_TYPES,
+  INTEGRATION_STATUSES,
   normalizeTaskType,
   requiresFileVerification,
   createTask,
@@ -303,4 +366,5 @@ module.exports = {
   detectCycle,
   forceFail,
   reconcileAfterRestart,
+  reconcileIntegrationAfterRestart,
 };

@@ -72,6 +72,22 @@ async function settle(times = 20) {
   for (let i = 0; i < times; i++) await tick();
 }
 
+// P1.5C2 : une integration reelle (commit worktree + revalidation main +
+// cherry-pick) enchaine plusieurs vrais sous-processus Git — un settle() a
+// budget FIXE assez large pour ne jamais etre flaky (voir plus bas) serait
+// systematiquement plus lent que necessaire. waitUntil() sort des que la
+// condition est vraie, avec un plafond genereux en filet de securite —
+// jamais un echec silencieux : au-dela du timeout, l'assertion appelante
+// echoue normalement sur l'etat alors observe.
+async function waitUntil(predicate, { timeoutMs = 15000, intervalMs = 20 } = {}) {
+  const start = Date.now();
+  for (;;) {
+    if (predicate()) return true;
+    if (Date.now() - start >= timeoutMs) return predicate();
+    await tick();
+  }
+}
+
 function makeQueuedRunOnce(handlers) {
   let i = 0;
   const calls = [];
@@ -151,6 +167,11 @@ test("tache mutative : worktree cree AVANT runOnce, cwd recu = worktree (jamais 
   assert.notEqual(path.resolve(taskCall.options.cwd), path.resolve(projectDir));
   assert.ok(fs.existsSync(taskCall.options.cwd), "le worktree doit deja exister au moment de l'appel runOnce");
 
+  // P1.5C2 : le run ne conclut "done" qu'UNE FOIS l'integration Git
+  // automatique de cette tache elle-meme conclue (voir teamService.
+  // maybeFinishRun/hasPendingIntegration) — jamais juste parce que la tache
+  // est "completed".
+  await waitUntil(() => service.getState().tasks[0].integrationStatus === "integrated");
   const state = service.getState();
   assert.equal(state.run.status, "done");
   assert.equal(state.tasks[0].status, "completed");
@@ -480,9 +501,10 @@ test("STOP ALL : tache marquee failed+interrupted, worktree CONSERVE (jamais sup
   );
 });
 
-// --- 16 : dependance mutative non integree bloque la tache suivante --------
+// --- 16 : dependance mutative non integree bloque la tache suivante,      --
+//         PUIS l'integration automatique (P1.5C2) la debloque reellement --
 
-test("B depend d'une tache mutative isolee A (completee, jamais integree) : B reste bloquee, jamais executee sur un HEAD qui ne contient pas le resultat de A", async () => {
+test("B depend d'une tache mutative isolee A : B reste bloquee tant que A n'est pas integree, jamais executee sur un HEAD qui ne contient pas encore son resultat", async () => {
   const projectDir = tempGitProjectDir();
   const proposal = JSON.stringify({
     complexity: "complex",
@@ -498,28 +520,66 @@ test("B depend d'une tache mutative isolee A (completee, jamais integree) : B re
       fs.writeFileSync(path.join(options.cwd, "a.txt"), "resultat de A", "utf8");
       return { code: 0, output: "ok" };
     },
-    // AUCUN 3e handler : si B etait (a tort) executee, cet appel echouerait
-    // explicitement — preuve supplementaire que B n'a jamais ete lancee.
+    async (provider, prompt, tools, continueSession, options) => {
+      // Preuve que B voit REELLEMENT le resultat de A : son worktree n'a
+      // ete cree qu'APRES l'integration de A dans le depot principal.
+      const seesA = fs.existsSync(path.join(options.cwd, "a.txt")) && fs.readFileSync(path.join(options.cwd, "a.txt"), "utf8");
+      fs.writeFileSync(path.join(options.cwd, "b.txt"), `resultat de B (voit A: ${seesA})`, "utf8");
+      return { code: 0, output: "ok" };
+    },
   ]);
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif avec dependance" });
   service.start({ proposalId: p.proposalId });
-  await settle(30);
 
-  assert.equal(runOnce.calls.length, 2, "seuls analyze() et A ont reellement appele runOnce, jamais B");
-  const state = service.getState();
-  const taskA = state.tasks.find((t) => t.title === "Tache A");
-  const taskB = state.tasks.find((t) => t.title === "Tache B");
+  // Observation intermediaire : le blocage de B (decision purement JS,
+  // synchrone des que A termine — voir prepareAndDispatchTask) survient
+  // TOUJOURS bien avant la fin de l'integration reelle de A (plusieurs
+  // vrais sous-processus Git) — attendre cette transition precise plutot
+  // qu'un budget de temps fixe evite toute course avec la vitesse reelle
+  // de la machine qui execute le test.
+  await waitUntil(() => {
+    const t = service.getState().tasks.find((x) => x.title === "Tache B");
+    return t.status !== "pending" && t.status !== "ready";
+  });
+  let state = service.getState();
+  let taskA = state.tasks.find((t) => t.title === "Tache A");
+  let taskB = state.tasks.find((t) => t.title === "Tache B");
   assert.equal(taskA.status, "completed");
   assert.equal(taskB.status, "blocked");
-  assert.equal(taskB.worktreePath, null, "B n'a jamais obtenu son propre worktree");
-  const event = decisions.getEvents(state.run.id).find((e) => e.type === "task_blocked" && e.payload.taskId === taskB.id);
-  assert.equal(event.payload.reason, "dependency_awaiting_integration");
+  assert.equal(taskB.worktreePath, null, "B n'a pas encore obtenu de worktree tant que A n'est pas integree");
+  const blockedEvent = decisions.getEvents(state.run.id).find((e) => e.type === "task_blocked" && e.payload.taskId === taskB.id);
+  assert.equal(blockedEvent.payload.reason, "dependency_awaiting_integration");
+
+  // Laisse l'integration automatique de A (commit worktree + cherry-pick
+  // reel vers le depot principal) et le redemarrage de B aller a leur terme
+  // — y compris la propre integration de B (voir hasPendingIntegration :
+  // le run ne conclut "done" qu'une fois les DEUX taches reellement
+  // integrees, jamais juste "completed").
+  await waitUntil(() => service.getState().tasks.find((t) => t.title === "Tache B").integrationStatus === "integrated");
+
+  assert.equal(runOnce.calls.length, 3, "B finit par etre reellement executee, une fois A integree");
+  state = service.getState();
+  taskA = state.tasks.find((t) => t.title === "Tache A");
+  taskB = state.tasks.find((t) => t.title === "Tache B");
+  assert.equal(taskA.status, "completed");
+  assert.equal(taskA.integrationStatus, "integrated");
+  assert.ok(taskA.integratedCommit);
+  assert.equal(taskB.status, "completed");
+  assert.ok(taskB.worktreePath, "B a bien fini par obtenir son propre worktree");
+  // B.baseCommit = le NOUVEAU HEAD du depot principal (apres integration de
+  // A), jamais l'ancien commit initial — preuve que B est reellement partie
+  // d'un etat qui contient le resultat de A.
+  assert.equal(taskB.baseCommit, taskA.integratedCommit);
+  assert.equal(state.run.status, "done");
+
+  const retryEvent = decisions.getEvents(state.run.id).find((e) => e.type === "task_retry" && e.payload.taskId === taskB.id);
+  assert.equal(retryEvent.payload.reason, "dependency_integrated");
 });
 
 // --- 17 : QA verifie le bon arbre, jamais silencieusement le mauvais -------
 
-test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, jamais le depot principal", async () => {
+test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, puis (P1.5C2) l'integration n'a lieu qu'APRES le verdict QA passed", async () => {
   const projectDir = tempGitProjectDir();
   const proposal = JSON.stringify({
     complexity: "complex",
@@ -551,14 +611,34 @@ test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, jama
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif avec QA" });
   service.start({ proposalId: p.proposalId });
-  await settle(30);
+  // Attend une transition PRECISE (jamais un budget de temps fixe, qui
+  // course contre la vitesse reelle de la machine qui execute le test) :
+  // la QA doit d'abord conclure avant que quoi que ce soit d'autre ne
+  // s'observe de facon fiable ici.
+  await waitUntil(() => service.getState().tasks.find((t) => t.title === "Verifier").status === "completed");
 
   assert.ok(devWorktree);
   assert.equal(path.resolve(qaCwd), path.resolve(devWorktree), "la QA doit s'executer dans le MEME worktree que la tache qu'elle verifie");
-  const state = service.getState();
+  let state = service.getState();
   const qaTask = state.tasks.find((t) => t.title === "Verifier");
   assert.equal(qaTask.status, "completed"); // a bien vu feature.txt (verdict passed)
-  assert.ok(!fs.existsSync(path.join(projectDir, "feature.txt")), "le depot principal ne contient jamais ce fichier");
+
+  // Laisse l'integration reelle (commit worktree + cherry-pick) aller a son
+  // terme — canIntegrateTask garantit deja, structurellement (voir
+  // test/teamServiceIntegration.test.js : "QA pas encore terminee"), que
+  // cette integration n'a jamais pu commencer avant que la QA ne conclue
+  // "passed" : inutile de re-prouver ici un ordre qui depend de la vitesse
+  // relative de deux operations Git reelles.
+  await waitUntil(() => service.getState().tasks.find((t) => t.title === "Implementer").integrationStatus === "integrated");
+  state = service.getState();
+  const devTaskAfter = state.tasks.find((t) => t.title === "Implementer");
+  assert.equal(devTaskAfter.integrationStatus, "integrated");
+  assert.ok(devTaskAfter.integratedCommit);
+  assert.ok(
+    fs.existsSync(path.join(projectDir, "feature.txt")),
+    "une fois la QA passed et l'integration conclue, le depot principal contient reellement le resultat"
+  );
+  assert.equal(fs.readFileSync(path.join(projectDir, "feature.txt"), "utf8"), "implemente");
 });
 
 test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, jamais devine sur le mauvais arbre", async () => {
