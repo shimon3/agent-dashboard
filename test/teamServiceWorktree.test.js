@@ -1,0 +1,603 @@
+// P1.5B — integration REELLE tache mutative <-> worktree Git. Contrairement
+// a test/teamService.test.js (qui injecte un FAUX worktreeService rapide
+// pour rester concentre sur la logique P0-P1.4), ce fichier utilise le VRAI
+// orchestrator/worktreeService.js contre de vrais depots Git temporaires —
+// c'est la seule facon de prouver honnetement l'isolation reelle. Aucun
+// appel Claude/Codex : runOnce reste toujours mocke.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { spawnSync } = require("node:child_process");
+
+const { createTeamService } = require("../orchestrator/teamService");
+const worktreeService = require("../orchestrator/worktreeService");
+const decisions = require("../orchestrator/decisions");
+const fileLocks = require("../orchestrator/fileLocks");
+
+function git(args, cwd) {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  return { code: res.status, stdout: (res.stdout || "").trim(), stderr: (res.stderr || "").trim() };
+}
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function initGitRepo(dir) {
+  git(["init", "-q"], dir);
+  git(["config", "user.email", "test@example.com"], dir);
+  git(["config", "user.name", "Test"], dir);
+  fs.writeFileSync(path.join(dir, ".gitkeep"), "", "utf8");
+  git(["add", "."], dir);
+  git(["commit", "-q", "-m", "initial"], dir);
+  return dir;
+}
+
+function tempGitProjectDir() {
+  return initGitRepo(tempDir("wt-team-git-"));
+}
+function tempNonGitProjectDir() {
+  return tempDir("wt-team-nongit-");
+}
+function tempStateFile() {
+  return path.join(os.tmpdir(), `wt-team-state-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+}
+// Racine des worktrees DEDIEE a chaque test (jamais ~/.agent-dashboard reel)
+// — meme principe que test/worktreeService.test.js.
+function tempWorktreesRoot() {
+  return tempDir("wt-team-root-");
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => (resolve = res));
+  return { promise, resolve };
+}
+
+function throwsWithCode(fn, code) {
+  assert.throws(fn, (err) => {
+    assert.equal(err.apiCode, code, `attendu code=${code}, recu code=${err.apiCode} (message: ${err.message})`);
+    return true;
+  });
+}
+
+// De vrais sous-processus Git tournent maintenant dans le chemin critique
+// (checkSupport/createWorktree) : un tick base sur un vrai timer (pas
+// setImmediate) est necessaire pour laisser l'event loop traiter les
+// evenements 'close' de ces sous-processus pendant l'attente.
+const tick = () => new Promise((r) => setTimeout(r, 20));
+async function settle(times = 20) {
+  for (let i = 0; i < times; i++) await tick();
+}
+
+function makeQueuedRunOnce(handlers) {
+  let i = 0;
+  const calls = [];
+  const fn = async (provider, prompt, tools, continueSession, options) => {
+    calls.push({ provider, prompt, tools, continueSession, options });
+    if (i >= handlers.length) throw new Error(`runOnce appele plus de fois que prevu (appel n°${calls.length})`);
+    return handlers[i++](provider, prompt, tools, continueSession, options);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function baseDeps(overrides = {}) {
+  const projectDir = overrides.projectDir || tempGitProjectDir();
+  return {
+    getProjectDir: () => projectDir,
+    detectAuthError: () => null,
+    checkClaudeAuth: async () => ({ connected: true }),
+    checkCodexAuth: async () => ({ connected: true }),
+    busy: { claude: false, codex: false },
+    currentChild: { claude: null, codex: null },
+    stopRequested: { claude: false, codex: false },
+    broadcast: () => {},
+    logDebug: () => {},
+    stateFile: tempStateFile(),
+    dispatcherRetryIntervalMs: 10,
+    worktreeService, // le VRAI, contre de vrais depots Git
+    // Racine ISOLEE dans un dossier temporaire : jamais le vrai
+    // ~/.agent-dashboard/worktrees de la machine qui execute les tests.
+    worktreesRoot: tempWorktreesRoot(),
+    ...overrides,
+  };
+}
+
+test.beforeEach((t) => {
+  decisions.clearAll();
+  fileLocks.clearAll();
+  t.worktreesRoot = tempWorktreesRoot();
+});
+
+function proposalOneMutativeTask({ provider = "codex", files = ["out.txt"], taskType = "create" } = {}) {
+  return JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider }],
+    tasks: [{ id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files, taskType }],
+  });
+}
+
+function proposalOneVerifyTask({ provider = "codex" } = {}) {
+  return JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "qa", provider }],
+    tasks: [{ id: "t1", title: "Verifier", assignedAgentId: "a1", dependencies: [], files: [], taskType: "verify" }],
+  });
+}
+
+// --- 1-2 : creation avant execution, cwd exact -------------------------------
+
+test("tache mutative : worktree cree AVANT runOnce, cwd recu = worktree (jamais projectDir)", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu reel", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(runOnce.calls.length, 2);
+  const taskCall = runOnce.calls[1];
+  assert.ok(taskCall.options && taskCall.options.cwd, "runOnce doit recevoir options.cwd");
+  assert.notEqual(path.resolve(taskCall.options.cwd), path.resolve(projectDir));
+  assert.ok(fs.existsSync(taskCall.options.cwd), "le worktree doit deja exister au moment de l'appel runOnce");
+
+  const state = service.getState();
+  assert.equal(state.run.status, "done");
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.tasks[0].worktreeStatus, "ready");
+  assert.equal(path.resolve(state.tasks[0].worktreePath), path.resolve(taskCall.options.cwd));
+  assert.match(state.tasks[0].branchName, /^agent-dashboard\/[0-9a-f]{8}\/[0-9a-f]{8}$/);
+  assert.ok(state.tasks[0].baseCommit);
+});
+
+// --- 3 : main worktree non modifie -------------------------------------------
+
+test("main worktree jamais modifie par une tache executee dans son propre worktree", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")), "le fichier ne doit exister QUE dans le worktree, jamais dans le depot principal");
+  const status = git(["status", "--porcelain"], projectDir);
+  assert.equal(status.stdout, "", "le depot principal doit rester propre");
+});
+
+// --- 4 : snapshot/detect operent sur le worktree, pas sur projectDir --------
+
+test("detectUntouchedFiles verifie le WORKTREE : ecrire dans projectDir par erreur ne compte jamais comme un changement reel", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  // L'agent (bogue simule) ecrit dans projectDir au lieu du worktree fourni —
+  // doit etre traite EXACTEMENT comme "aucun changement reel", jamais
+  // accepte parce que le fichier existe quelque part sur le disque.
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "mauvais endroit", "utf8");
+      return { code: 0, output: "pretend ok" };
+    },
+    async () => {
+      fs.writeFileSync(path.join(projectDir, "out.txt"), "toujours mauvais endroit", "utf8");
+      return { code: 0, output: "pretend ok encore" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  assert.match(state.tasks[0].result.agentNotes, /Aucun changement reel/);
+});
+
+// --- 5 : tache non mutative sans dependance mutative -> pas de worktree -----
+
+test("tache non mutative sans dependance mutative : aucun worktree cree, cwd = projectDir", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneVerifyTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok.","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.tasks[0].worktreePath, null);
+  assert.equal(state.tasks[0].worktreeStatus, "none");
+  assert.equal(path.resolve(runOnce.calls[1].options.cwd), path.resolve(projectDir));
+
+  const list = await worktreeService.listWorktrees(projectDir);
+  assert.equal(list.entries.length, 1, "seul le worktree principal doit exister, aucun cree en plus");
+});
+
+// --- 6 : echec de creation -> aucun runOnce pour la tache -------------------
+
+test("echec de creation du worktree : aucun runOnce lance pour la tache, jamais de fallback", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: proposal })]); // AUCUN second handler : un appel de plus = exception
+  const failingWorktreeService = {
+    checkSupport: async () => ({ supported: true }),
+    createWorktree: async () => ({ ok: false, code: "GIT_WORKTREE_ADD_FAILED", message: "simule" }),
+    inspectWorktree: async () => ({ ok: true, registered: false }),
+  };
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreeService: failingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(runOnce.calls.length, 1, "seul l'appel d'analyse a eu lieu, jamais d'appel pour la tache");
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.equal(state.tasks[0].worktreeStatus, "error");
+  assert.match(state.tasks[0].result.agentNotes, /Isolation Git impossible/);
+});
+
+// --- 7 : main dirty -> aucun runOnce, jamais execute dans projectDir --------
+
+test("depot principal dirty : tache bloquee, aucun runOnce pour la tache, aucune execution dans projectDir", async () => {
+  const projectDir = tempGitProjectDir();
+  fs.writeFileSync(path.join(projectDir, ".gitkeep"), "modifie sans commit", "utf8"); // dirty deliberement
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: proposal })]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(runOnce.calls.length, 1);
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.match(state.tasks[0].result.agentNotes, /WORKTREE_DIRTY/);
+  assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")));
+});
+
+// --- 8 : non-Git -> aucun fallback vers projectDir --------------------------
+
+test("dossier non-Git : tache bloquee, aucun fallback silencieux vers projectDir", async () => {
+  const projectDir = tempNonGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: proposal })]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(runOnce.calls.length, 1);
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.match(state.tasks[0].result.agentNotes, /NOT_GIT_REPOSITORY/);
+  assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")));
+});
+
+// --- 9 : HEAD detache -> aucun runOnce --------------------------------------
+
+test("HEAD detache dans le depot principal : tache bloquee, aucun runOnce pour la tache", async () => {
+  const projectDir = tempGitProjectDir();
+  const head = git(["rev-parse", "HEAD"], projectDir).stdout;
+  git(["checkout", "-q", head], projectDir);
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: proposal })]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  assert.equal(runOnce.calls.length, 1);
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.match(state.tasks[0].result.agentNotes, /DETACHED_HEAD/);
+});
+
+// --- 10 : failover Claude -> Codex reutilise le MEME worktree ---------------
+
+test("failover P1.4 (claude -> codex) : meme task.id, meme branchName, meme worktreePath, aucun second worktree", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({ provider: "claude" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }), // incident structurel sur claude
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "reussi apres bascule", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle(30);
+
+  assert.equal(runOnce.calls.length, 3);
+  const firstAttemptCwd = path.resolve(runOnce.calls[1].options.cwd);
+  const secondAttemptCwd = path.resolve(runOnce.calls[2].options.cwd);
+  assert.equal(firstAttemptCwd, secondAttemptCwd, "le failover doit reutiliser EXACTEMENT le meme worktree");
+
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.tasks[0].provider, "codex");
+  assert.equal(state.tasks[0].initialProvider, "claude");
+  assert.equal(state.tasks[0].failoverCount, 1);
+  assert.equal(path.resolve(state.tasks[0].worktreePath), firstAttemptCwd);
+
+  const list = await worktreeService.listWorktrees(projectDir);
+  assert.equal(list.entries.length, 2, "worktree principal + UN SEUL worktree de tache, jamais deux");
+});
+
+// --- 11 : retry manuel reutilise le meme worktree ---------------------------
+
+test("retryTask() : reprend la MEME tache dans le MEME worktree, jamais un second", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 1, output: "echec reel" }), // premiere tentative : echec technique franc
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "reussi au retry", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  const { runId, agents } = service.start({ proposalId: p.proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  const firstWorktreePath = state.tasks[0].worktreePath;
+  assert.ok(firstWorktreePath);
+
+  const taskId = state.tasks[0].id;
+  service.retryTask({ taskId, requestId: "retry-1" });
+  await settle();
+
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(state.tasks[0].worktreePath, firstWorktreePath, "le retry manuel doit reutiliser le worktree existant");
+
+  const list = await worktreeService.listWorktrees(projectDir);
+  assert.equal(list.entries.length, 2);
+});
+
+// --- 13 : metadata persistee -------------------------------------------------
+
+test("metadata worktree (path/branch/baseCommit/status) reellement persistee sur disque", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  const onDisk = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const persistedTask = onDisk.tasks[0];
+  assert.equal(persistedTask.worktreeStatus, "ready");
+  assert.ok(persistedTask.worktreePath);
+  assert.ok(persistedTask.branchName);
+  assert.ok(persistedTask.baseCommit);
+});
+
+// --- 14 : restart conserve la metadata, ne supprime rien --------------------
+
+test("redemarrage : une tache 'working' avec worktree est reconciliee (failed+interrupted), le worktree et sa metadata survivent", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => blocker.promise, // reste "working" indefiniment : simule un crash pendant l'execution
+  ]);
+  const stateFile = tempStateFile();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "working");
+  const worktreePath = state.tasks[0].worktreePath;
+  assert.ok(fs.existsSync(worktreePath), "le worktree existe reellement avant le 'redemarrage'");
+
+  // "Redemarrage" : nouvelle instance de service sur le MEME stateFile,
+  // jamais de reprise automatique de l'appel CLI (voir teamService.init()).
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile }));
+  service2.init();
+
+  const state2 = service2.getState();
+  assert.equal(state2.tasks[0].status, "failed");
+  assert.equal(state2.tasks[0].result.recoveryRequired, true);
+  assert.equal(state2.tasks[0].worktreeStatus, "interrupted");
+  assert.equal(state2.tasks[0].worktreePath, worktreePath, "le chemin du worktree n'est jamais efface");
+  assert.equal(state2.tasks[0].branchName, state.tasks[0].branchName);
+  assert.ok(fs.existsSync(worktreePath), "le worktree n'est JAMAIS supprime automatiquement au redemarrage");
+});
+
+// --- 15 : STOP ALL conserve le worktree -------------------------------------
+
+test("STOP ALL : tache marquee failed+interrupted, worktree CONSERVE (jamais supprime)", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => blocker.promise,
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await settle();
+
+  let state = service.getState();
+  const worktreePath = state.tasks[0].worktreePath;
+  assert.equal(state.tasks[0].status, "working");
+  assert.ok(fs.existsSync(worktreePath));
+
+  service.stopAll({ requestId: "stop-1" });
+
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  assert.ok(state.tasks[0].result.interrupted);
+  assert.equal(state.tasks[0].worktreeStatus, "interrupted");
+  assert.equal(state.tasks[0].worktreePath, worktreePath);
+  assert.ok(fs.existsSync(worktreePath), "STOP ALL ne doit jamais supprimer le worktree");
+
+  const list = await worktreeService.listWorktrees(projectDir);
+  assert.ok(
+    list.entries.some((e) => path.resolve(e.path) === path.resolve(worktreePath)),
+    "Git doit toujours reconnaitre ce worktree apres STOP ALL"
+  );
+});
+
+// --- 16 : dependance mutative non integree bloque la tache suivante --------
+
+test("B depend d'une tache mutative isolee A (completee, jamais integree) : B reste bloquee, jamais executee sur un HEAD qui ne contient pas le resultat de A", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [
+      { id: "tA", title: "Tache A", assignedAgentId: "a1", dependencies: [], files: ["a.txt"], taskType: "create" },
+      { id: "tB", title: "Tache B", assignedAgentId: "a1", dependencies: ["tA"], files: ["b.txt"], taskType: "modify" },
+    ],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "a.txt"), "resultat de A", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    // AUCUN 3e handler : si B etait (a tort) executee, cet appel echouerait
+    // explicitement — preuve supplementaire que B n'a jamais ete lancee.
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif avec dependance" });
+  service.start({ proposalId: p.proposalId });
+  await settle(30);
+
+  assert.equal(runOnce.calls.length, 2, "seuls analyze() et A ont reellement appele runOnce, jamais B");
+  const state = service.getState();
+  const taskA = state.tasks.find((t) => t.title === "Tache A");
+  const taskB = state.tasks.find((t) => t.title === "Tache B");
+  assert.equal(taskA.status, "completed");
+  assert.equal(taskB.status, "blocked");
+  assert.equal(taskB.worktreePath, null, "B n'a jamais obtenu son propre worktree");
+  const event = decisions.getEvents(state.run.id).find((e) => e.type === "task_blocked" && e.payload.taskId === taskB.id);
+  assert.equal(event.payload.reason, "dependency_awaiting_integration");
+});
+
+// --- 17 : QA verifie le bon arbre, jamais silencieusement le mauvais -------
+
+test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, jamais le depot principal", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "qa", provider: "codex" },
+    ],
+    tasks: [
+      { id: "t1", title: "Implementer", assignedAgentId: "a1", dependencies: [], files: ["feature.txt"], taskType: "create" },
+      { id: "t2", title: "Verifier", assignedAgentId: "a2", dependencies: ["t1"], files: [], taskType: "verify" },
+    ],
+  });
+  let devWorktree = null;
+  let qaCwd = null;
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      devWorktree = options.cwd;
+      fs.writeFileSync(path.join(options.cwd, "feature.txt"), "implemente", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    async (provider, prompt, tools, continueSession, options) => {
+      qaCwd = options.cwd;
+      // Preuve que la QA voit REELLEMENT le fichier isole de la tache dependante.
+      const seesFeature = fs.existsSync(path.join(options.cwd, "feature.txt"));
+      return { code: 0, output: JSON.stringify({ taskResult: { verdict: seesFeature ? "passed" : "failed", summary: "ok", checks: [] } }) };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif avec QA" });
+  service.start({ proposalId: p.proposalId });
+  await settle(30);
+
+  assert.ok(devWorktree);
+  assert.equal(path.resolve(qaCwd), path.resolve(devWorktree), "la QA doit s'executer dans le MEME worktree que la tache qu'elle verifie");
+  const state = service.getState();
+  const qaTask = state.tasks.find((t) => t.title === "Verifier");
+  assert.equal(qaTask.status, "completed"); // a bien vu feature.txt (verdict passed)
+  assert.ok(!fs.existsSync(path.join(projectDir, "feature.txt")), "le depot principal ne contient jamais ce fichier");
+});
+
+test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, jamais devine sur le mauvais arbre", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "frontend", provider: "claude" },
+      { id: "a3", role: "qa", provider: "codex" },
+    ],
+    tasks: [
+      { id: "t1", title: "Backend", assignedAgentId: "a1", dependencies: [], files: ["backend.txt"], taskType: "create" },
+      { id: "t2", title: "Frontend", assignedAgentId: "a2", dependencies: [], files: ["frontend.txt"], taskType: "create" },
+      { id: "t3", title: "Verifier", assignedAgentId: "a3", dependencies: ["t1", "t2"], files: [], taskType: "verify" },
+    ],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    // AUCUN 4e handler : si la QA etait (a tort) lancee malgre l'ambiguite,
+    // cet appel echouerait explicitement.
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif avec 2 deps mutatives" });
+  service.start({ proposalId: p.proposalId });
+  await settle(30);
+
+  assert.equal(runOnce.calls.length, 3, "backend + frontend seulement, jamais la QA");
+  const state = service.getState();
+  const qaTask = state.tasks.find((t) => t.title === "Verifier");
+  assert.equal(qaTask.status, "blocked");
+  const event = decisions.getEvents(state.run.id).find((e) => e.type === "task_blocked" && e.payload.taskId === qaTask.id);
+  assert.equal(event.payload.reason, "verification_ambiguous_worktree");
+});

@@ -127,6 +127,16 @@ function createTask({
     createdAt: new Date().toISOString(),
     startedAt: null,
     completedAt: null,
+    // P1.5B : isolation Git (voir orchestrator/worktreeService.js et
+    // teamService.prepareAndDispatchTask) — poses UNIQUEMENT par teamService
+    // au moment reel de la creation/de l'emprunt du worktree, jamais ici
+    // (createTask reste pur, sans aucun acces disque/Git). "none" par
+    // defaut : une tache non mutative sans dependance mutative isolee garde
+    // ces 4 champs a leur valeur neutre pour toute sa vie.
+    worktreePath: null,
+    branchName: null,
+    baseCommit: null,
+    worktreeStatus: "none", // none | creating | ready | interrupted | error
   };
 }
 
@@ -264,6 +274,13 @@ function reconcileAfterRestart(tasks) {
         recoveryRequired: true,
         agentNotes: "Tache interrompue par un redemarrage du serveur.",
       });
+      // P1.5B : le worktree (s'il existe) n'est ni supprime ni recree ici —
+      // seule sa metadonnee reflete qu'une revalidation sera necessaire
+      // avant toute reprise (voir teamService.prepareAndDispatchTask), meme
+      // principe que STOP ALL (teamService.interruptRun).
+      if (task.worktreeStatus === "creating" || task.worktreeStatus === "ready") {
+        task.worktreeStatus = "interrupted";
+      }
       reconciled.push(task.id);
     }
   }

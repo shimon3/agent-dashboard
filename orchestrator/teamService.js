@@ -18,6 +18,7 @@ const fileLocks = require("./fileLocks");
 const decisions = require("./decisions");
 const persistence = require("./persistence");
 const { createDispatcher } = require("./dispatcher");
+const defaultWorktreeService = require("./worktreeService");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -169,6 +170,17 @@ function createTeamService(deps) {
     // reste alors simplement null, jamais une valeur inventee.
     scanUsage = () => {},
     getUsageSnapshot = () => null,
+    // P1.5B : injectable comme le reste (meme raison que runOnce/scanUsage
+    // ci-dessus) — server.js utilise implicitement le vrai module (aucun
+    // changement necessaire cote server.js), les tests peuvent injecter un
+    // faux service rapide sans toucher a un vrai `git`/au disque.
+    worktreeService = defaultWorktreeService,
+    // Racine des worktrees : optionnelle, propagee telle quelle a
+    // worktreeService.createWorktree (voir defaultWorktreesRoot() si absente
+    // — ~/.agent-dashboard/worktrees en production). Les tests l'isolent
+    // dans un dossier temporaire dedie pour ne jamais toucher au vrai
+    // profil utilisateur de la machine qui execute la suite.
+    worktreesRoot,
     stateFile,
     maxAgents = DEFAULT_MAX_AGENTS,
     maxAgentDepth = DEFAULT_MAX_AGENT_DEPTH,
@@ -494,7 +506,10 @@ function createTeamService(deps) {
       decisions.logEvent(runId, "task_queued", { taskId: task.id, agentId: agent.id, provider: agent.provider });
       broadcast({ type: "task-update", runId, task });
 
-      dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent), { priority: "NORMAL" }).catch((err) => {
+      // P1.5B : preparation (worktree ou emprunt QA, voir prepareAndDispatchTask
+      // ci-dessous) AVANT tout dispatch provider — jamais d'agent lance tant
+      // que cette preparation n'a pas explicitement reussi.
+      prepareAndDispatchTask(run, task, agent).catch((err) => {
         // Une rejection ici ne vient QUE d'un stop-all/clearQueue (voir
         // dispatcher.js) : la tache a deja ete forcee en "failed" par
         // interruptRun() avant meme ce rejet — rien de plus a faire, mais on
@@ -503,6 +518,193 @@ function createTeamService(deps) {
       });
     }
     persistNow();
+  }
+
+  // --- P1.5B : isolation Git par worktree (voir orchestrator/worktreeService.js) --
+  // 1 tache mutative = 1 branche = 1 worktree — EXACTEMENT la distinction
+  // deja existante dans taskManager (create/modify vs verify/command),
+  // jamais une nouvelle heuristique sur le texte du prompt/goal.
+
+  function taskNeedsWorktree(task) {
+    return taskManager.requiresFileVerification(task.taskType);
+  }
+
+  // Refus explicite, jamais un fallback silencieux vers projectDir : meme
+  // forme qu'un refus "permissions insuffisantes" existant (task_blocked +
+  // "blocked", voir executeTask) — reutilise le meme vocabulaire d'evenement
+  // plutot que d'en inventer un second qui pourrait diverger.
+  function blockTaskForReason(run, task, agent, agentNotes, eventReason) {
+    taskManager.transition(task, "blocked", {
+      result: { exitCode: null, checks: [], agentNotes, passed: false, interrupted: false },
+    });
+    agent.status = "error";
+    decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: eventReason });
+    broadcast({ type: "task-update", runId: run.id, task });
+    broadcast({ type: "agent-update", runId: run.id, agent });
+    persistNow();
+    scheduleReadyTasks(run.id);
+    maybeFinishRun(run.id);
+  }
+
+  // Cree REELLEMENT le worktree (jamais appelee si task.worktreePath est deja
+  // pose — voir prepareAndDispatchTask, qui revalide au lieu de recreer).
+  async function prepareTaskWorktree(run, task) {
+    const projectDir = getProjectDir();
+    task.worktreeStatus = "creating";
+    persistNow();
+
+    const support = await worktreeService.checkSupport(projectDir);
+    if (!support.supported) {
+      task.worktreeStatus = "error";
+      return { ok: false, code: support.reason };
+    }
+
+    const created = await worktreeService.createWorktree({
+      projectDir,
+      projectId: currentProjectId(),
+      runId: run.id,
+      taskId: task.id,
+      worktreesRoot,
+    });
+    if (!created.ok) {
+      task.worktreeStatus = "error";
+      return { ok: false, code: created.code };
+    }
+
+    task.worktreePath = created.worktreePath;
+    task.branchName = created.branchName;
+    task.baseCommit = created.baseCommit;
+    task.worktreeStatus = "ready";
+    decisions.logEvent(run.id, "worktree_created", {
+      taskId: task.id,
+      worktreePath: created.worktreePath,
+      branchName: created.branchName,
+      baseCommit: created.baseCommit,
+    });
+    persistNow();
+    return { ok: true };
+  }
+
+  // QA/verify : identifie SANS AMBIGUITE le worktree de LA tache mutative
+  // qu'elle verifie — uniquement si EXACTEMENT une dependance DIRECTE
+  // mutative isolee existe (jamais de resolution transitive : hors perimetre
+  // P1.5B, voir le rapport). Zero dependance mutative -> comportement
+  // legacy inchange (projectDir). Plusieurs -> ambigu, jamais devine.
+  function resolveVerificationWorktreeSource(task) {
+    const mutativeDeps = task.dependencies
+      .map(findTask)
+      .filter(Boolean)
+      .filter((dep) => taskNeedsWorktree(dep) && dep.worktreePath);
+    if (mutativeDeps.length === 0) return { ok: true, source: null };
+    // Ambigu seulement si les dependances mutatives pointent vers des
+    // worktrees REELLEMENT DIFFERENTS (chemin resolu) — plusieurs taches de
+    // correction qui partagent le MEME worktree (ex: fake service de test,
+    // ou un futur regroupement P1.5C par issue) ne sont jamais une
+    // ambiguite, juste plusieurs preuves du meme etat.
+    const distinctPaths = new Set(mutativeDeps.map((dep) => path.resolve(dep.worktreePath)));
+    if (distinctPaths.size > 1) return { ok: false };
+    return { ok: true, source: mutativeDeps[0] };
+  }
+
+  // Point d'entree unique avant tout dispatch provider. Garantit : jamais un
+  // agent lance sans preparation reussie ; jamais un second worktree pour la
+  // MEME tache (task.worktreePath deja pose -> revalidation, jamais
+  // recreation — sert aussi bien la reprise apres failover P1.4 que le retry
+  // manuel) ; jamais une tache QA executee silencieusement sur le mauvais
+  // arbre.
+  async function prepareAndDispatchTask(run, task, agent) {
+    const projectDir = getProjectDir();
+
+    if (taskNeedsWorktree(task)) {
+      // P1.5B n'integre RIEN vers la branche principale (P1.5C) : si une
+      // dependance DIRECTE est elle-meme mutative ET que son resultat vit
+      // REELLEMENT ailleurs (worktree resolu different du dossier principal
+      // — jamais une supposition basee sur le seul taskType), lancer cette
+      // tache maintenant la ferait partir d'un HEAD qui ne contient PAS ce
+      // resultat — reste bloquee, raison explicite, jusqu'a l'integration
+      // (P1.5C leve ce blocage, jamais automatiquement ici). La comparaison
+      // de chemins REELS (pas juste taskType) est deliberee : un
+      // worktreeService qui ne cree pas reellement d'environnement isole
+      // (voir test/teamService.test.js:makeFakeWorktreeService, ou tout
+      // futur cas ou dep.worktreePath === projectDir) ne doit jamais
+      // declencher ce blocage — le resultat est deja visible.
+      const dependsOnUnintegratedMutation = task.dependencies
+        .map(findTask)
+        .filter(Boolean)
+        .some((dep) => taskNeedsWorktree(dep) && dep.worktreePath && path.resolve(dep.worktreePath) !== path.resolve(projectDir));
+      if (dependsOnUnintegratedMutation) {
+        blockTaskForReason(
+          run,
+          task,
+          agent,
+          "En attente d'integration d'une dependance (dependency awaiting integration) : cette tache ne peut pas encore demarrer sans le resultat d'une tache mutative isolee non integree.",
+          "dependency_awaiting_integration"
+        );
+        return;
+      }
+
+      if (task.worktreePath) {
+        // Deja tente au moins une fois (reprise apres failover P1.4, retry
+        // manuel, ou reprise apres redemarrage) : ne JAMAIS recreer — voir
+        // le principe "ne fais pas confiance au chemin persiste" (audit
+        // P1.5, section 7/8).
+        const inspection = await worktreeService.inspectWorktree({ projectDir, worktreePath: task.worktreePath });
+        if (!inspection.ok || !inspection.registered) {
+          task.worktreeStatus = "error";
+          blockTaskForReason(
+            run,
+            task,
+            agent,
+            "Le worktree de cette tache n'est plus reconnu par Git (verifie a la reprise) : aucune re-creation automatique.",
+            "worktree_invalid_on_resume"
+          );
+          return;
+        }
+        task.worktreeStatus = "ready";
+        persistNow();
+      } else {
+        const prepared = await prepareTaskWorktree(run, task);
+        if (!prepared.ok) {
+          blockTaskForReason(run, task, agent, `Isolation Git impossible pour cette tache : ${prepared.code}.`, `worktree_unsupported:${prepared.code}`);
+          return;
+        }
+      }
+    } else {
+      const resolved = resolveVerificationWorktreeSource(task);
+      if (!resolved.ok) {
+        blockTaskForReason(
+          run,
+          task,
+          agent,
+          "Plusieurs taches mutatives isolees distinctes dependent de cette verification : impossible de determiner sans ambiguite quel etat verifier — aucune supposition faite.",
+          "verification_ambiguous_worktree"
+        );
+        return;
+      }
+      if (resolved.source) {
+        const inspection = await worktreeService.inspectWorktree({ projectDir, worktreePath: resolved.source.worktreePath });
+        if (!inspection.ok || !inspection.registered) {
+          blockTaskForReason(
+            run,
+            task,
+            agent,
+            "Le worktree de la tache mutative verifiee n'est plus reconnu par Git : verification refusee plutot que faite sur le mauvais arbre.",
+            "worktree_invalid_for_verification"
+          );
+          return;
+        }
+        // Emprunt, jamais une propriete : task.worktreeStatus reste "none"
+        // (voir taskNeedsWorktree(task)===false ci-dessus) — cette tache ne
+        // cree/ne supprime rien en son propre nom.
+        task.worktreePath = resolved.source.worktreePath;
+        task.branchName = resolved.source.branchName;
+        task.baseCommit = resolved.source.baseCommit;
+      }
+    }
+
+    dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent), { priority: "NORMAL" }).catch((err) => {
+      logDebug("info", `Tache Equipe ${task.id} annulee : ${err.message}`);
+    });
   }
 
   // --- P1.4 : Provider Failover ------------------------------------------
@@ -625,7 +827,14 @@ function createTeamService(deps) {
     broadcast({ type: "agent-update", runId: run.id, agent });
     persistNow();
 
-    const dir = getProjectDir();
+    // P1.5B : le worktree de la tache (deja pose par prepareAndDispatchTask —
+    // cree, ou emprunte pour une verification, voir plus haut) devient le
+    // SEUL dossier reellement utilise ici : verrouillage de fichiers, prise
+    // d'empreinte avant/apres, ET cwd reel du spawn CLI plus bas (voir
+    // runOnce(..., { cwd: dir })). Une tache sans worktree (non mutative
+    // sans dependance mutative isolee) retombe sur projectDir, exactement
+    // le comportement d'avant P1.5B.
+    const dir = task.worktreePath || getProjectDir();
     const lock = fileLocks.acquire(dir, task.id, agent.id, task.files);
     if (!lock.ok) {
       taskManager.forceFail(task, { interrupted: false, agentNotes: lock.error });
@@ -711,7 +920,7 @@ function createTeamService(deps) {
         } catch (err) {
           logDebug("info", `[Equipe] Lecture usage (avant) impossible pour la tache ${task.id} : ${err.message}`);
         }
-        res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false);
+        res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false, { cwd: dir });
         try {
           scanUsage();
           const usageAfter = getUsageSnapshot(agent.provider);
@@ -1585,7 +1794,17 @@ function createTeamService(deps) {
   function interruptRun(run, reason, { requestId } = {}) {
     let touched = 0;
     for (const task of tasksForRun(run.id)) {
-      if (taskManager.forceFail(task, { interrupted: true, agentNotes: reason })) touched++;
+      if (taskManager.forceFail(task, { interrupted: true, agentNotes: reason })) {
+        touched++;
+        // P1.5B : le worktree lui-meme n'est JAMAIS touche ici (aucune
+        // suppression automatique, voir orchestrator/worktreeService.js et
+        // le rapport P1.5B) — seule la metadonnee change, pour qu'une
+        // reprise ulterieure (retry manuel) sache qu'une revalidation est
+        // necessaire avant reutilisation (voir prepareAndDispatchTask).
+        if (task.worktreeStatus === "creating" || task.worktreeStatus === "ready") {
+          task.worktreeStatus = "interrupted";
+        }
+      }
     }
     for (const agent of agentsForRun(run.id)) {
       if (agent.status !== "done" && agent.status !== "stopped") agentModel.disableAgent(agent);

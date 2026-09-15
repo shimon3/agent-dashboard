@@ -1,21 +1,46 @@
 // Aucun test ici n'invoque reellement claude/codex : runOnce/checkClaudeAuth/
-// checkCodexAuth sont toujours des mocks. Le dossier de projet est un vrai
-// dossier temporaire (pour que les verifications projectDir passent), pas le
-// dossier reel de l'utilisateur.
+// checkCodexAuth sont toujours des mocks. Le dossier de projet est un VRAI
+// depot Git temporaire avec un commit initial (jamais le dossier reel de
+// l'utilisateur) — necessaire depuis P1.5B : une tache mutative (create/
+// modify) declenche desormais une vraie isolation par worktree
+// (orchestrator/worktreeService.js), qui exige un repo Git valide. Les
+// quelques tests qui verifient SPECIFIQUEMENT le comportement non-Git/dirty
+// utilisent un dossier dedie, jamais tempProjectDir().
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const { spawnSync } = require("node:child_process");
 
 const { createTeamService, projectIdFor, ACTIVE_RUN_STATUSES } = require("../orchestrator/teamService");
 const decisions = require("../orchestrator/decisions");
 const fileLocks = require("../orchestrator/fileLocks");
 const workspaceService = require("../orchestrator/workspaceService");
+const worktreeService = require("../orchestrator/worktreeService");
 
 const tick = () => new Promise((r) => setImmediate(r));
 async function settle(times = 3) {
   for (let i = 0; i < times; i++) await tick();
+}
+
+function git(args, cwd) {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  return { code: res.status, stdout: (res.stdout || "").trim(), stderr: (res.stderr || "").trim() };
+}
+
+// Depot Git reel minimal + un commit initial (necessaire pour qu'un worktree
+// puisse etre cree) — identite Git locale au depot, jamais globale, pour ne
+// jamais dependre/modifier la configuration Git de la machine qui execute
+// les tests (meme principe que test/worktreeService.test.js).
+function initGitRepo(dir) {
+  git(["init", "-q"], dir);
+  git(["config", "user.email", "test@example.com"], dir);
+  git(["config", "user.name", "Test"], dir);
+  fs.writeFileSync(path.join(dir, ".gitkeep"), "", "utf8");
+  git(["add", "."], dir);
+  git(["commit", "-q", "-m", "initial"], dir);
+  return dir;
 }
 
 // apiError() met le code dans err.apiCode, pas dans le texte du message
@@ -41,8 +66,52 @@ function deferred() {
   return { promise, resolve };
 }
 
+// Dossier temporaire simple (PAS un depot Git) : suffisant pour la quasi
+// totalite des tests, qui utilisent desormais le FAUX worktreeService par
+// defaut (voir fakeWorktreeService plus bas) — celui-ci ne touche jamais au
+// disque ni a un vrai `git`, exactement comme runOnce/scanUsage sont deja
+// mockes ailleurs dans ce fichier. Seuls les tests P1.5B dedies a
+// l'integration Git REELLE (voir la section "P1.5B : worktrees" en bas de
+// fichier) utilisent tempGitProjectDir()/tempNonGitProjectDir() ci-dessous.
 function tempProjectDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "team-svc-project-"));
+}
+
+// Vrai depot Git avec un commit initial — reserve aux tests P1.5B qui
+// exercent reellement orchestrator/worktreeService.js (pas le faux).
+function tempGitProjectDir() {
+  return initGitRepo(fs.mkdtempSync(path.join(os.tmpdir(), "team-svc-git-project-")));
+}
+
+// Dossier temporaire SANS depot Git — reserve aux tests P1.5B qui verifient
+// specifiquement ce comportement (une tache mutative dans un dossier non-Git
+// est bloquee, jamais executee en repli silencieux) avec le VRAI worktreeService.
+function tempNonGitProjectDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "team-svc-nongit-"));
+}
+
+// Faux worktreeService (voir orchestrator/worktreeService.js pour l'API
+// reelle) : utilise par DEFAUT dans baseDeps() pour que les ~90 tests
+// P0-P1.4 deja existants, qui creent des taches mutatives comme simple
+// scaffolding pour tester autre chose, continuent de s'executer de facon
+// PUREMENT synchrone/microtache — jamais un vrai `git` spawn qui rendrait le
+// nombre fixe de settle(N) ticks existant non fiable. Le "worktree" cree est
+// litteralement `projectDir` lui-meme : tout ce que les anciens tests
+// verifient deja sur le disque (fichiers crees/modifies dans projectDir)
+// continue de fonctionner sans aucune adaptation. Les tests P1.5B dedies a
+// l'integration Git REELLE injectent explicitement le vrai worktreeService a
+// la place (voir baseDeps({ worktreeService: require(...) })).
+function makeFakeWorktreeService() {
+  return {
+    checkSupport: async () => ({ supported: true }),
+    createWorktree: async ({ projectDir }) => ({
+      ok: true,
+      worktreePath: projectDir,
+      branchName: "agent-dashboard/00000000/00000000",
+      baseCommit: "0".repeat(40),
+    }),
+    inspectWorktree: async () => ({ ok: true, registered: true }),
+  };
 }
 function tempStateFile() {
   return path.join(os.tmpdir(), `team-svc-state-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -127,6 +196,7 @@ function baseDeps(overrides = {}) {
     logDebug: () => {},
     stateFile: tempStateFile(),
     dispatcherRetryIntervalMs: 10,
+    worktreeService: makeFakeWorktreeService(),
     ...overrides,
   };
 }
@@ -230,11 +300,25 @@ test("start rejette une proposition faite pour un AUTRE dossier de projet", asyn
 
 test("start cree agents/taches et refuse un second lancement pendant qu'un run est actif", async () => {
   const blocker = deferred();
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+  // File PAR PROVIDER (pas une file globale unique) : depuis P1.5B, la
+  // preparation du worktree ajoute un aller-retour asynchrone AVANT le
+  // dispatch reel de la tache, ce qui peut faire arriver l'appel runOnce du
+  // planificateur (claude, 2e analyze() plus bas) AVANT celui de la tache
+  // (codex, delibs. bloquant) selon l'ordonnancement reel du microtask queue
+  // — les deux providers sont deja independants en pratique (dispatchers
+  // separes), une seule file partagee suppose a tort un ordre global.
+  const claudeCalls = [
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }), // analyze() #1
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }), // analyze() #2
+  ];
+  const codexCalls = [
     async () => blocker.promise, // la tache reste "working" indefiniment pour ce test
-    async () => ({ code: 0, output: SIMPLE_PROPOSAL }), // planificateur du 2e analyze() plus bas
-  ]);
+  ];
+  const runOnce = async (provider, ...rest) => {
+    const queue = provider === "claude" ? claudeCalls : codexCalls;
+    if (!queue.length) throw new Error(`runOnce(${provider}) appele plus de fois que prevu`);
+    return queue.shift()(provider, ...rest);
+  };
   const service = createTeamService(baseDeps({ runOnce }));
 
   const proposal = await service.analyze({ goal: "ecris un fichier" });

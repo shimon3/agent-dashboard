@@ -49,6 +49,26 @@ function buildSingleTaskProposal({ role = "backend", provider = "codex", files =
   return JSON.stringify({ complexity: "simple", agents: [{ id: "a1", role, provider }], tasks: [task] });
 }
 
+// P1.5B : une tache mutative (create/modify) declenche desormais une vraie
+// isolation par worktree (orchestrator/worktreeService.js), qui exige un
+// repo Git valide. Ce fichier teste reportService (donnees agregees), pas
+// l'integration Git elle-meme (voir test/worktreeService.test.js et la
+// section P1.5B dediee de test/teamService.test.js) : un faux worktreeService
+// qui ne touche jamais au disque/a un vrai `git` restaure exactement le
+// comportement synchrone d'avant P1.5B pour tous ces runs de test.
+function makeFakeWorktreeService() {
+  return {
+    checkSupport: async () => ({ supported: true }),
+    createWorktree: async ({ projectDir }) => ({
+      ok: true,
+      worktreePath: projectDir,
+      branchName: "agent-dashboard/00000000/00000000",
+      baseCommit: "0".repeat(40),
+    }),
+    inspectWorktree: async () => ({ ok: true, registered: true }),
+  };
+}
+
 function baseDeps(overrides = {}) {
   const projectDir = overrides.projectDir || tempProjectDir();
   return {
@@ -63,6 +83,7 @@ function baseDeps(overrides = {}) {
     logDebug: () => {},
     stateFile: tempStateFile(),
     dispatcherRetryIntervalMs: 10,
+    worktreeService: makeFakeWorktreeService(),
     ...overrides,
   };
 }
