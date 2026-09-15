@@ -110,9 +110,8 @@
         <button type="button" class="nav-item" data-view="providers">
           <span class="nav-icon" data-icon="plug"></span><span data-i18n="nav.providers">Providers</span>
         </button>
-        <button type="button" class="nav-item" data-view="templates" disabled aria-disabled="true" data-i18n-title="common.comingSoon">
+        <button type="button" class="nav-item" data-view="templates">
           <span class="nav-icon" data-icon="copy"></span><span data-i18n="nav.templates">Templates</span>
-          <span class="nav-item-soon" data-i18n="common.comingSoon">Coming soon</span>
         </button>
         <button type="button" class="nav-item" data-view="settings">
           <span class="nav-icon" data-icon="sliders"></span><span data-i18n="nav.settings">Settings</span>
@@ -659,6 +658,16 @@
       </div>
     </section>
 
+    <!-- TEMPLATES (V1) — demarrage rapide d'une equipe Team a partir d'un
+         modele predefini. "Utiliser" n'ouvre qu'un ecran de preparation
+         (#templatePrepareModal) ; le lancement reel reste exclusivement le
+         pipeline Team existant (/api/team/analyze puis /api/team/start),
+         jamais court-circuite ici (voir orchestrator/templates.js). -->
+    <section class="view-page" id="view-templates" hidden>
+      <div class="view-page-header"><div><h2 data-i18n="nav.templates">Templates</h2><p data-i18n="templates.subtitle">Démarrez plus rapidement avec une équipe et un workflow prédéfinis.</p></div></div>
+      <div class="templates-grid" id="templatesGrid"></div>
+    </section>
+
     <!-- SETTINGS — dossier de projet + consommation de tokens + interface. -->
     <section class="view-page" id="view-settings" hidden>
       <div class="view-page-header"><div><h2 data-i18n="nav.settings">Settings</h2><p data-i18n="settings.subtitle">Reglages reellement presents dans l'application</p></div></div>
@@ -816,6 +825,57 @@
     </div>
   </aside>
 
+</div>
+
+<!-- Ecran de preparation d'un template (P1.4) : ne lance JAMAIS d'agent -
+     compose uniquement un objectif enrichi puis reutilise le VRAI pipeline
+     Team existant (#teamGoalInput + #teamAnalyzeBtn, voir initTemplates dans
+     app.js). Meme pattern d'overlay que .sidebar-backdrop, instance dediee
+     pour ne pas coupler les deux logiques d'ouverture/fermeture. -->
+<div class="template-modal-backdrop" id="templatePrepareBackdrop" hidden></div>
+<div class="template-modal" id="templatePrepareModal" role="dialog" aria-modal="true" aria-labelledby="templatePrepareModalTitle" hidden>
+  <div class="template-modal-head">
+    <span class="template-modal-icon icon icon-lg" id="templatePrepareIcon" aria-hidden="true"></span>
+    <div class="template-modal-head-text">
+      <span class="template-modal-eyebrow" data-i18n="templates.prepareTitle">Préparer l'équipe</span>
+      <h3 id="templatePrepareModalTitle"></h3>
+    </div>
+    <button type="button" class="template-modal-close" id="templatePrepareCloseBtn" data-i18n-aria-label="templates.cancel">
+      <span class="icon icon-sm" data-icon="x" aria-hidden="true"></span>
+    </button>
+  </div>
+
+  <div class="template-modal-body">
+    <div class="template-modal-project" id="templatePrepareProjectRow">
+      <span class="icon icon-sm" data-icon="folder" aria-hidden="true"></span>
+      <div class="template-modal-project-text">
+        <span class="template-modal-project-label" data-i18n="templates.currentProject">Projet actuel</span>
+        <strong id="templatePrepareProjectName">—</strong>
+      </div>
+    </div>
+    <p class="template-modal-no-project" id="templatePrepareNoProject" hidden>
+      <span class="icon icon-sm" data-icon="alert-triangle" aria-hidden="true"></span>
+      <span data-i18n="templates.noProject">Sélectionnez d'abord un projet.</span>
+      <button type="button" class="btn-ghost btn-small" id="templatePrepareChooseProjectBtn" data-i18n="templates.chooseProject">Choisir un projet</button>
+    </p>
+
+    <label class="template-modal-field">
+      <span data-i18n="templates.goalLabel">Que voulez-vous construire ?</span>
+      <textarea id="templateGoalInput" rows="3"></textarea>
+    </label>
+    <p class="template-modal-error" id="templatePrepareGoalError" data-i18n="templates.goalRequired" hidden></p>
+
+    <div class="template-modal-preview">
+      <span class="template-modal-preview-label" data-i18n="templates.suggestedRoles">Équipe suggérée</span>
+      <div class="target-pills" id="templatePreviewRoles"></div>
+      <p class="template-modal-workflow" id="templatePreviewWorkflow"></p>
+    </div>
+  </div>
+
+  <div class="template-modal-footer">
+    <button type="button" class="btn-ghost" id="templatePrepareCancelBtn" data-i18n="templates.cancel">Annuler</button>
+    <button type="button" class="btn-primary" id="templatePrepareSubmitBtn" data-i18n="templates.prepareButton">Préparer l'équipe</button>
+  </div>
 </div>
 
 <script src="i18n.js"></script>

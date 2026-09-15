@@ -22,6 +22,7 @@ const crypto = require("crypto");
 const usageTracker = require("./usage-tracker");
 const { createTeamService, ACTIVE_RUN_STATUSES } = require("./orchestrator/teamService");
 const workspaceService = require("./orchestrator/workspaceService");
+const templatesCatalog = require("./orchestrator/templates");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -1206,6 +1207,15 @@ app.get("/api/team/config", (_req, res) => {
   } catch (err) {
     sendTeamError(res, err, null);
   }
+});
+
+// Catalogue des templates "Equipe" (V1) — livre avec l'app, aucune base de
+// donnees : lecture seule, jamais de mutation ici. Le front s'en sert
+// uniquement pour l'AFFICHAGE (cartes, roles suggeres) ; le lancement reel
+// reste exclusivement POST /api/team/analyze puis /api/team/start (voir
+// orchestrator/templates.js).
+app.get("/api/templates", (_req, res) => {
+  res.json({ ok: true, templates: templatesCatalog.getTemplateCatalog() });
 });
 
 // Modifie une proposition avant lancement : retire un agent (et ses taches)

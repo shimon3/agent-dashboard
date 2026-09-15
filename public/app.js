@@ -76,6 +76,7 @@ function refreshDynamicTranslations() {
     renderTeamHistoryDetail(lastHistoryDetailData);
   }
   if (currentView === "overview") renderOverview();
+  if (currentView === "templates") renderTemplatesGrid();
   renderChatThread();
 }
 onLanguageChange(refreshDynamicTranslations);
@@ -201,6 +202,7 @@ const sidebarViewPages = {
   activity: document.getElementById("view-activity"),
   history: document.getElementById("view-history"),
   providers: document.getElementById("view-providers"),
+  templates: document.getElementById("view-templates"),
   settings: document.getElementById("view-settings"),
 };
 
@@ -235,6 +237,7 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     setView(view);
     if (view === "team" || view === "tasks") refreshTeamState();
     if (view === "history") refreshTeamHistory();
+    if (view === "templates") renderTemplatesGrid();
     if (view === "tasks") {
       // Laisse le temps a setMode("team") de demasquer la page avant de
       // scroller — sinon taskBoardSection.scrollIntoView() n'a aucun effet
@@ -2807,5 +2810,181 @@ function renderOverview() {
     overviewHistoryList.appendChild(row);
   });
 }
+
+// --- Templates (V1) ----------------------------------------------------
+// Un template ne lance JAMAIS d'agent lui-meme : "Utiliser" n'ouvre qu'un
+// ecran de preparation (voir openTemplatePrepare). Une fois un objectif REEL
+// fourni, le flux reutilise integralement le pipeline Team deja existant
+// (#teamGoalInput -> #teamAnalyzeBtn -> POST /api/team/analyze -> proposition
+// reelle validee par planValidator -> POST /api/team/start, cf. plus haut) —
+// exactement le meme mecanisme que les "quick-action chips" d'Ask the team
+// (GOAL_PRESETS). Aucune proposition n'est jamais construite ici, aucune
+// validation n'est contournee.
+let templateCatalog = [];
+let activeTemplate = null;
+
+async function loadTemplateCatalog() {
+  try {
+    const res = await fetch("/api/templates");
+    const data = await res.json();
+    if (data.ok) templateCatalog = data.templates;
+  } catch (err) {
+    // La page Templates reste vide plutot que de planter le reste de
+    // l'app — revisiter la vue redeclenchera naturellement un chargement.
+  }
+}
+loadTemplateCatalog();
+
+function renderTemplatesGrid() {
+  const grid = document.getElementById("templatesGrid");
+  if (!grid) return;
+  grid.innerHTML = "";
+  templateCatalog.forEach((tpl) => {
+    const card = document.createElement("div");
+    card.className = "template-card panel-card";
+
+    const iconBox = document.createElement("span");
+    iconBox.className = "template-card-icon";
+    iconBox.innerHTML = icon(tpl.icon, "icon-lg");
+
+    const title = document.createElement("h3");
+    title.textContent = t(tpl.nameKey);
+
+    const desc = document.createElement("p");
+    desc.className = "template-card-desc";
+    desc.textContent = t(tpl.descriptionKey);
+
+    const roles = document.createElement("div");
+    roles.className = "target-pills";
+    tpl.preferredRoles.forEach((role) => {
+      const chip = document.createElement("span");
+      chip.className = "template-role-chip";
+      chip.textContent = role;
+      roles.appendChild(chip);
+    });
+
+    const useBtn = document.createElement("button");
+    useBtn.type = "button";
+    useBtn.className = "btn-primary btn-small template-card-use";
+    useBtn.textContent = t("templates.useButton");
+    useBtn.addEventListener("click", () => openTemplatePrepare(tpl));
+
+    card.append(iconBox, title, desc, roles, useBtn);
+    grid.appendChild(card);
+  });
+}
+
+const templatePrepareBackdrop = document.getElementById("templatePrepareBackdrop");
+const templatePrepareModal = document.getElementById("templatePrepareModal");
+const templateGoalInputEl = document.getElementById("templateGoalInput");
+
+function templatePrepareLastFocus() {
+  return document.querySelector('.nav-item[data-view="templates"]');
+}
+
+function openTemplatePrepare(tpl) {
+  activeTemplate = tpl;
+  document.getElementById("templatePrepareIcon").innerHTML = icon(tpl.icon, "icon-lg");
+  document.getElementById("templatePrepareModalTitle").textContent = t(tpl.nameKey);
+  templateGoalInputEl.value = "";
+  templateGoalInputEl.placeholder = t(tpl.suggestedGoalKey);
+  document.getElementById("templatePrepareGoalError").hidden = true;
+
+  // Meme donnee que la topbar/Overview (currentProjectDir/projectUnavailable,
+  // voir applyConfigPayload) : jamais une deuxieme source de verite projet,
+  // et le selecteur reutilise est le VRAI Project Workspace Selector.
+  const hasProject = !!(currentProjectDir && !projectUnavailable);
+  document.getElementById("templatePrepareProjectRow").hidden = !hasProject;
+  document.getElementById("templatePrepareNoProject").hidden = hasProject;
+  if (hasProject) {
+    document.getElementById("templatePrepareProjectName").textContent = projectNameFromPathClient(currentProjectDir);
+  }
+
+  const previewRoles = document.getElementById("templatePreviewRoles");
+  previewRoles.innerHTML = "";
+  tpl.preferredRoles.forEach((role) => {
+    const chip = document.createElement("span");
+    chip.className = "template-role-chip";
+    chip.textContent = role;
+    previewRoles.appendChild(chip);
+  });
+  document.getElementById("templatePreviewWorkflow").textContent = t(tpl.workflowKey);
+
+  templatePrepareBackdrop.hidden = false;
+  templatePrepareModal.hidden = false;
+  templateGoalInputEl.focus();
+  document.addEventListener("keydown", onTemplatePrepareKeydown);
+}
+
+function closeTemplatePrepare(refocus) {
+  templatePrepareBackdrop.hidden = true;
+  templatePrepareModal.hidden = true;
+  document.removeEventListener("keydown", onTemplatePrepareKeydown);
+  activeTemplate = null;
+  if (refocus) templatePrepareLastFocus()?.focus();
+}
+
+function onTemplatePrepareKeydown(evt) {
+  if (evt.key === "Escape") closeTemplatePrepare(true);
+}
+
+document.getElementById("templatePrepareCloseBtn").addEventListener("click", () => closeTemplatePrepare(true));
+document.getElementById("templatePrepareCancelBtn").addEventListener("click", () => closeTemplatePrepare(true));
+templatePrepareBackdrop.addEventListener("click", () => closeTemplatePrepare(false));
+
+document.getElementById("templatePrepareChooseProjectBtn").addEventListener("click", () => {
+  // Reutilise EXACTEMENT le Project Workspace Selector existant (topbar) —
+  // jamais un second selecteur de dossier.
+  closeTemplatePrepare(false);
+  document.getElementById("workspacePickerTrigger")?.click();
+});
+
+// Compose l'objectif REELLEMENT envoye a /api/team/analyze. Meme algorithme
+// que orchestrator/templates.js:buildAnalyzeGoal (voir test/templates.test.js
+// qui le verifie cote serveur) : duplique ici uniquement parce que
+// public/app.js est un script navigateur sans acces a require() — la FORME
+// (objectif utilisateur verbatim et etiquete en tete, contexte template sur
+// une ligne separee, jamais de guillemets bruts — buildAnalyzePrompt enrobe
+// deja tout le goal dans SES guillemets cote serveur) reste strictement
+// identique.
+function composeTemplateGoal(tpl, goal) {
+  return [
+    `OBJECTIF UTILISATEUR : ${goal}`,
+    `CONTEXTE DU TEMPLATE (indicatif, non contraignant) : type=${tpl.id}, roles suggeres dans l'ordre indicatif=${tpl.preferredRoles.join(
+      " -> "
+    )}. Ce ne sont que des suggestions : adapte librement selon les besoins reels du projet.`,
+  ].join("\n");
+}
+
+document.getElementById("templatePrepareSubmitBtn").addEventListener("click", async () => {
+  if (!activeTemplate) return;
+  const goal = templateGoalInputEl.value.trim();
+  const errorEl = document.getElementById("templatePrepareGoalError");
+  // Objectif obligatoire : jamais de preparation avec un objectif vide (voir
+  // orchestrator/templates.js:validateGoal, meme regle).
+  if (!goal) {
+    errorEl.hidden = false;
+    templateGoalInputEl.focus();
+    return;
+  }
+  errorEl.hidden = true;
+  if (!currentProjectDir || projectUnavailable) return;
+
+  const enrichedGoal = composeTemplateGoal(activeTemplate, goal);
+  closeTemplatePrepare(false);
+
+  document.querySelector('.nav-item[data-view="team"]').click();
+  // Etat run RE-verifie a chaud (jamais celui potentiellement perime affiche
+  // avant l'ouverture du template) avant de decider si l'analyse peut partir
+  // — meme garde reelle que le reste de la page Team (isComposerLocked),
+  // jamais contournee ici.
+  await refreshTeamState();
+  teamGoalInputEl.value = enrichedGoal;
+  if (!teamAnalyzeBtn.disabled) {
+    teamAnalyzeBtn.click();
+  } else {
+    showError(t("workspace.runActiveBody"));
+  }
+});
 
 refreshTeamState();

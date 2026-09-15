@@ -31,6 +31,10 @@ const ICONS = {
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M3 12h2M19 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/>',
   "chevron-down": '<path d="M5 9l7 7 7-7"/>',
   folder: '<path d="M4 7a1.5 1.5 0 0 1 1.5-1.5h4l1.8 2.2H18.5A1.5 1.5 0 0 1 20 9.2v8.3a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/>',
+  rocket: '<path d="M12 3c2.5 1.5 4 4.3 4 7.5 0 2-.6 3.6-1.4 5L12 19l-2.6-3.5C8.6 14.1 8 12.5 8 10.5 8 7.3 9.5 4.5 12 3z"/><circle cx="12" cy="10" r="1.6" fill="currentColor" stroke="none"/><path d="M9 15.5 6.5 18M15 15.5 17.5 18M10 19l-1 2M14 19l1 2"/>',
+  bug: '<circle cx="12" cy="13" r="5.5"/><path d="M12 7.5V5M9 8l-1.6-2M15 8l1.6-2M6.5 13h-2.5M19.5 13h-2.5M7 17.5l-2 2M17 17.5l2 2"/>',
+  shield: '<path d="M12 3.5 19 6v5.5c0 4.3-3 7.4-7 9-4-1.6-7-4.7-7-9V6z"/><path d="M9 12l2 2 4-4.5"/>',
+  flask: '<path d="M10 3.5h4M10.5 4v5.5L6 17a1.6 1.6 0 0 0 1.4 2.4h9.2A1.6 1.6 0 0 0 18 17l-4.5-7.5V4"/><path d="M8.3 14.5h7.4"/>',
 };
 
 // Renvoie un <svg> complet (chaine), pret a etre injecte via innerHTML.
