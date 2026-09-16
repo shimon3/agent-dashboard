@@ -618,7 +618,15 @@ body {
 .composer-locked-hint[hidden],
 .reports-grid[hidden],
 .reports-panel[hidden],
-.report-detail-summary-head[hidden] { display: none; }
+.report-detail-summary-head[hidden],
+/* SEC-P0.6 : .auth-gate et .app-shell ont chacun leur propre display:grid
+   (voir plus bas / ligne ~108) — meme defaut que ci-dessus, jamais corrige
+   pour ces deux-la. Consequence reelle : authGate.hidden = true (pose
+   correctement par allowAuthenticatedApp() en JS) ne masquait JAMAIS
+   visuellement l'ecran de jumelage, qui restait affiche au-dessus du
+   dashboard pourtant deja authentifie et fonctionnel en dessous. */
+.auth-gate[hidden],
+.app-shell[hidden] { display: none; }
 
 .view-page-header {
   display: flex;

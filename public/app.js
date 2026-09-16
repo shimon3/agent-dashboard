@@ -26,6 +26,11 @@ function allowAuthenticatedApp() {
   sessionAuthState = "authenticated";
   if (authGate) authGate.hidden = true;
   if (appShell) appShell.hidden = false;
+  // Une session authentifiee efface toujours un message d'un essai de code
+  // precedent (jamais laisse visible "pour plus tard" — voir showPairingGate,
+  // qui est le seul autre endroit a ecrire ce champ) : ne depend pas
+  // seulement du fait que authGate soit masque (defense en profondeur).
+  if (pairingError) { pairingError.textContent = ""; pairingError.hidden = true; }
   releaseAuth();
   if (typeof connect === "function" && !window.__dashboardWsStarted) {
     window.__dashboardWsStarted = true;
@@ -568,7 +573,55 @@ document.querySelectorAll(".copy-console-btn").forEach((btn) => {
 });
 
 // --- WebSocket -------------------------------------------------------------
+// Une fermeture/erreur WebSocket (reseau local instable, serveur qui redemarre,
+// proxy qui coupe une connexion idle...) ne prouve JAMAIS a elle seule que la
+// session HTTP est invalide : le cookie de session, lui, ne depend pas du
+// WebSocket. Au-dela d'un nombre de tentatives consecutives, on verifie donc
+// reellement via /api/session/status (voir checkHttpSessionStillValid)
+// avant d'afficher l'ecran de jumelage — jamais sur la seule absence de WS.
+// Le SEUL declencheur legitime de showPairingGate() pour une session qui etait
+// authentifiee reste un vrai 401 (window.fetch override ci-dessus) ou un
+// /api/session/status qui repond authenticated:false.
+const WS_RECONNECT_BASE_DELAY_MS = 1500;
+const WS_RECONNECT_MAX_DELAY_MS = 10000;
+const WS_SESSION_CHECK_THRESHOLD = 5;
 let wsReconnectAttempts = 0;
+
+// nativeFetch (jamais le window.fetch patche) : cette verification doit
+// pouvoir s'executer independamment de sessionAuthState, qu'elle est
+// justement en train d'evaluer — pas de dependance circulaire.
+async function checkHttpSessionStillValid() {
+  try {
+    const response = await nativeFetch("/api/session/status");
+    if (response.status === 401) return false;
+    const data = await response.json();
+    return !!data.authenticated;
+  } catch {
+    // Panne reseau/serveur transitoire sur la verification elle-meme :
+    // jamais conclure "session invalide" sur une simple erreur reseau
+    // (regle : seul un 401/authenticated:false EXPLICITE declenche le
+    // jumelage) — on continue simplement d'essayer de reconnecter le WS.
+    return true;
+  }
+}
+
+// Point d'entree UNIQUE de programmation d'une reconnexion : garantit qu'un
+// seul timer peut etre en vol a la fois (clear defensif avant tout nouveau
+// setTimeout), meme si onclose devait un jour se declencher plus d'une fois.
+function scheduleWsReconnect() {
+  if (window.__dashboardWsTimer) { clearTimeout(window.__dashboardWsTimer); window.__dashboardWsTimer = null; }
+  const delay = Math.min(WS_RECONNECT_BASE_DELAY_MS * wsReconnectAttempts, WS_RECONNECT_MAX_DELAY_MS);
+  window.__dashboardWsTimer = setTimeout(async () => {
+    window.__dashboardWsTimer = null;
+    if (sessionAuthState !== "authenticated") return;
+    if (wsReconnectAttempts >= WS_SESSION_CHECK_THRESHOLD) {
+      const stillAuthenticated = await checkHttpSessionStillValid();
+      if (!stillAuthenticated) { showPairingGate(); return; }
+    }
+    if (sessionAuthState === "authenticated") connect();
+  }, delay);
+}
+
 function connect() {
   const ws = new WebSocket(`ws://${location.host}`);
   window.__dashboardWs = ws;
@@ -648,11 +701,7 @@ function connect() {
   ws.onclose = () => {
     if (sessionAuthState !== "authenticated") return;
     wsReconnectAttempts += 1;
-    if (wsReconnectAttempts > 5) { showPairingGate(); return; }
-    window.__dashboardWsTimer = setTimeout(() => {
-      window.__dashboardWsTimer = null;
-      if (sessionAuthState === "authenticated") connect();
-    }, 1500 * wsReconnectAttempts);
+    scheduleWsReconnect();
   };
 }
 // Authentication initialization is started after the script has registered
