@@ -137,6 +137,8 @@ Aucune commande Git destructive n'est jamais automatisée (`reset --hard`, `clea
 
 Écriture atomique (fichier temporaire + `rename`) pour `workspace-state.json` et `orchestrator-state.json` — un crash pendant l'écriture ne corrompt jamais l'état persisté (voir `orchestrator/persistence.js`).
 
+**Validation au redémarrage (SEC-P0.6)** : `orchestrator-state.json` porte un `schemaVersion` explicite ; `teamService.js:init()` fait valider intégralement l'état rechargé par `orchestrator/stateValidator.js` (forme, enums, graphe de dépendances/propriété, contexte projet) **avant** toute reconciliation ou planification — jamais une confiance implicite dans un fichier qui a pu être corrompu ou trafiqué avec les mêmes privilèges que l'utilisateur. Un `task.worktreePath` restauré n'est, lui, jamais une autorité : `worktreeService.js:validateWorktreeTrust` le revalide contre l'état réel du filesystem/Git à chaque point où il pourrait devenir un `cwd` d'exécution ou une source de commit (dispatch, exécution, et à l'intérieur même de `commitWorktreeChanges` avant tout `git add`/`git commit`) — voir [`SECURITY.md`](./SECURITY.md) pour le détail.
+
 ## Frontend (`public/`)
 
 `index.html` (structure + traductions statiques `data-i18n`), `app.js` (~3300 lignes — état, rendu, WebSocket, appels API), `i18n.js` (dictionnaires FR/EN/HE + RTL), `style.css`. Aucun framework — JS vanilla. Toute mise à jour d'état Team (`team-status`, `task-update`, `agent-update`, `decision`, `stop-all`) déclenche un **re-fetch complet** de `GET /api/team/state` côté client plutôt qu'un patch fin (choix délibéré, voir commentaire `app.js` ~ligne 561). Voir [`ui/navigation.md`](./ui/navigation.md) pour le détail des vues.

@@ -57,9 +57,21 @@ Noms de branche, chemins de worktree : construits exclusivement depuis des UUID 
 
 `agentModel.sanitizePermissions` filtre toute liste de permissions proposée par le planificateur pour ne garder que des valeurs reconnues (`Read`/`Write`/`Edit`/`Bash`), avec repli sur les permissions par défaut du rôle si la liste est vide ou entièrement invalide. Un rôle inconnu retombe sur `Read` seul (le plus restrictif), jamais sur un accès large par défaut.
 
-## Aucune authentification sur le dashboard lui-même
+## Authentification locale : jumelage par code + cookie de session
 
-Explicitement documenté (README racine, section "Limites") : l'app est prévue pour tourner en local uniquement, sans compte/mot de passe pour accéder à l'interface elle-même. Ne jamais l'exposer directement sur Internet — c'est la responsabilité du binding `127.0.0.1` (ci-dessus) de rendre cela difficile par défaut, pas une authentification applicative.
+`orchestrator/localAuth.js` : un navigateur externe (Chrome/Edge ouvrant `http://localhost:4173` manuellement) doit échanger un code de jumelage à usage unique (affiché au démarrage du serveur, valable 5 minutes, `POST /api/bootstrap/exchange`) contre un cookie de session (`agent_dashboard_session`, `HttpOnly`, `SameSite=Strict`, 32 octets aléatoires). Sans ce cookie valide, toute route `/api/*` sensible et toute mise à niveau WebSocket sont refusées (401), indépendamment du contrôle Host/Origin ci-dessus.
+
+La fenêtre Electron officielle, elle, ne voit jamais cet écran : `server.js:createElectronSession()` est un point d'entrée **non-HTTP** — donc jamais joignable depuis une page web externe — appelé uniquement par `main.js`, qui pose directement un cookie de session valide avant `loadURL`. C'est la création de la session (in-process vs. HTTP) qui distingue la fenêtre officielle d'un navigateur externe, jamais un contournement des contrôles ci-dessus : le cookie obtenu est soumis aux mêmes vérifications Host/Origin/CSRF que n'importe quel autre.
+
+L'app reste prévue pour tourner en local uniquement (README, section "Limites") — ne jamais l'exposer directement sur Internet, le binding `127.0.0.1` restant la première ligne de défense.
+
+## État persisté restauré : jamais une autorité de confiance (SEC-P0.6)
+
+Une valeur lue dans `~/.agent-dashboard/orchestrator-state.json` au redémarrage est une **claim**, jamais une preuve — que le fichier ait été corrompu ou délibérément trafiqué avec les mêmes privilèges que l'utilisateur.
+
+- `orchestrator/stateValidator.js` valide l'état restauré **avant** toute reconciliation/planification (`teamService.js:init()`) : forme et enums connus (statuts, provider, permissions — jamais leur plafond, voir plus bas), graphe (IDs dupliqués, dépendances manquantes, cycles, propriété d'intégration croisée), et contexte projet (réutilise `projectContext`/SEC-P0.3, jamais une deuxième résolution). Un `schemaVersion` explicite distingue un format jamais vu (legacy) — validé avec la même rigueur, jamais une confiance implicite — d'un format courant. Toute incohérence met en quarantaine la plus petite unité concernée (`taskManager.forceFail`, `agentModel.disableAgent`, `escalateToHumanReview`) plutôt que de deviner une valeur ou de continuer silencieusement.
+- `orchestrator/worktreeService.js::validateWorktreeTrust` est la frontière de confiance réelle d'un `task.worktreePath` restauré : distinct du dossier de projet (canonicalisé, résiste aux alias `..`/casse/jonction), confiné sous `~/.agent-dashboard/worktrees/`, réellement enregistré par Git pour **ce** dépôt, et sur la branche exacte attendue — une `branchName` absente/vide/espaces ne désactive **jamais** cette dernière vérification. Revalidée à chaque point où ce chemin pourrait devenir un `cwd` d'exécution ou une source de commit : avant dispatch (`prepareAndDispatchTask`), immédiatement avant le lancement réel de l'agent (`executeTask`, ferme la fenêtre entre les deux), et à l'intérieur même de `commitWorktreeChanges` avant tout `git add`/`git commit` — donc indépendamment sûre même appelée directement, sans dépendre de ce qu'un appelant a déjà vérifié.
+- Aucune de ces deux protections ne dépend de l'autre : un état structurellement invalide qui échapperait à `stateValidator` (par exemple une tâche déjà `"completed"`, que `taskManager.forceFail` refuse par conception de retoucher) reste bloqué par `validateWorktreeTrust` au moment du commit/cherry-pick — jamais un seul point de défaillance.
 
 ## Erreurs internes jamais exposées au navigateur
 
@@ -67,7 +79,7 @@ Explicitement documenté (README racine, section "Limites") : l'app est prévue 
 
 ## Portée de ce document
 
-Ce document couvre les contrôles applicatifs présents dans le code au 2026-09-15. Il ne couvre pas :
+Ce document couvre les contrôles applicatifs présents dans le code au 2026-09-16. Il ne couvre pas :
 
 - La sécurité de la machine hôte elle-même (permissions OS, antivirus, etc.).
 - La sécurité des CLI Claude Code / Codex eux-mêmes (hors périmètre de ce repository).
