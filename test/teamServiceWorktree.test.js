@@ -63,31 +63,22 @@ function throwsWithCode(fn, code) {
   });
 }
 
-// De vrais sous-processus Git tournent maintenant dans le chemin critique
-// (checkSupport/createWorktree) : un tick base sur un vrai timer (pas
-// setImmediate) est necessaire pour laisser l'event loop traiter les
-// evenements 'close' de ces sous-processus pendant l'attente.
-const tick = () => new Promise((r) => setTimeout(r, 20));
-async function settle(times = 20) {
-  for (let i = 0; i < times; i++) await tick();
-}
-
-// P1.5C2 : une integration reelle (commit worktree + revalidation main +
-// cherry-pick) enchaine plusieurs vrais sous-processus Git — un settle() a
-// budget FIXE assez large pour ne jamais etre flaky (voir plus bas) serait
-// systematiquement plus lent que necessaire. waitUntil() sort des que la
-// condition est vraie, avec un plafond genereux en filet de securite —
-// jamais un echec silencieux : au-dela du timeout, l'assertion appelante
-// echoue normalement sur l'etat alors observe.
-async function waitUntil(predicate, { timeoutMs = 15000, intervalMs = 20 } = {}) {
-  const start = Date.now();
+async function waitForCondition(predicate, { description = "condition", timeoutMs = 30000, intervalMs = 20 } = {}) {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (predicate()) return true;
-    if (Date.now() - start >= timeoutMs) return predicate();
-    await tick();
+    if (await predicate()) return;
+    if (Date.now() >= deadline) throw new Error(`Condition non atteinte: ${description}`);
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
 }
 
+// P1.5C2 : une integration reelle (commit worktree + revalidation main +
+// cherry-pick) enchaine plusieurs vrais sous-processus Git — une attente a
+// budget fixe serait systematiquement plus lente que necessaire.
+// waitForCondition() sort des que la condition est vraie, avec un plafond
+// genereux en filet de securite —
+// jamais un echec silencieux : au-dela du timeout, l'assertion appelante
+// echoue normalement sur l'etat alors observe.
 function makeQueuedRunOnce(handlers) {
   let i = 0;
   const calls = [];
@@ -159,7 +150,7 @@ test("tache mutative : worktree cree AVANT runOnce, cwd recu = worktree (jamais 
   const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot }));
   const p = await service.analyze({ goal: "objectif" });
   const { runId } = service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => runOnce.calls.length === 2, { description: "deux appels runOnce, analyse puis tache mutative" });
 
   assert.equal(runOnce.calls.length, 2);
   const taskCall = runOnce.calls[1];
@@ -171,7 +162,7 @@ test("tache mutative : worktree cree AVANT runOnce, cwd recu = worktree (jamais 
   // automatique de cette tache elle-meme conclue (voir teamService.
   // maybeFinishRun/hasPendingIntegration) — jamais juste parce que la tache
   // est "completed".
-  await waitUntil(() => service.getState().tasks[0].integrationStatus === "integrated");
+  await waitForCondition(() => service.getState().tasks[0].integrationStatus === "integrated", { description: "integration de la tache mutative" });
   const state = service.getState();
   assert.equal(state.run.status, "done");
   assert.equal(state.tasks[0].status, "completed");
@@ -196,7 +187,7 @@ test("main worktree jamais modifie par une tache executee dans son propre worktr
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "completed", { description: "tache mutative terminee" });
 
   assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")), "le fichier ne doit exister QUE dans le worktree, jamais dans le depot principal");
   const status = git(["status", "--porcelain"], projectDir);
@@ -225,7 +216,7 @@ test("detectUntouchedFiles verifie le WORKTREE : ecrire dans projectDir par erre
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "failed", { description: "echec apres absence de changement reel" });
 
   const state = service.getState();
   assert.equal(state.tasks[0].status, "failed");
@@ -244,7 +235,7 @@ test("tache non mutative sans dependance mutative : aucun worktree cree, cwd = p
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "completed", { description: "tache verify terminee" });
 
   const state = service.getState();
   assert.equal(state.tasks[0].status, "completed");
@@ -270,7 +261,7 @@ test("echec de creation du worktree : aucun runOnce lance pour la tache, jamais 
   const service = createTeamService(baseDeps({ projectDir, runOnce, worktreeService: failingWorktreeService }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "blocked", { description: "tache bloquee apres echec de creation du worktree" });
 
   assert.equal(runOnce.calls.length, 1, "seul l'appel d'analyse a eu lieu, jamais d'appel pour la tache");
   const state = service.getState();
@@ -289,7 +280,7 @@ test("depot principal dirty : tache bloquee, aucun runOnce pour la tache, aucune
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "blocked", { description: "tache bloquee sur depot principal dirty" });
 
   assert.equal(runOnce.calls.length, 1);
   const state = service.getState();
@@ -307,7 +298,7 @@ test("dossier non-Git : tache bloquee, aucun fallback silencieux vers projectDir
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "blocked", { description: "tache bloquee sur dossier non-Git" });
 
   assert.equal(runOnce.calls.length, 1);
   const state = service.getState();
@@ -327,7 +318,7 @@ test("HEAD detache dans le depot principal : tache bloquee, aucun runOnce pour l
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "blocked", { description: "tache bloquee sur HEAD detache" });
 
   assert.equal(runOnce.calls.length, 1);
   const state = service.getState();
@@ -351,7 +342,7 @@ test("failover P1.4 (claude -> codex) : meme task.id, meme branchName, meme work
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle(30);
+  await waitForCondition(() => runOnce.calls.length === 3, { description: "analyse, tentative Claude et tentative Codex du failover" });
 
   assert.equal(runOnce.calls.length, 3);
   const firstAttemptCwd = path.resolve(runOnce.calls[1].options.cwd);
@@ -385,7 +376,7 @@ test("retryTask() : reprend la MEME tache dans le MEME worktree, jamais un secon
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   const { runId, agents } = service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "failed", { description: "premiere tentative de tache en echec" });
 
   let state = service.getState();
   assert.equal(state.tasks[0].status, "failed");
@@ -394,7 +385,7 @@ test("retryTask() : reprend la MEME tache dans le MEME worktree, jamais un secon
 
   const taskId = state.tasks[0].id;
   service.retryTask({ taskId, requestId: "retry-1" });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "completed", { description: "tache terminee apres retry" });
 
   state = service.getState();
   assert.equal(state.tasks[0].status, "completed");
@@ -420,7 +411,13 @@ test("metadata worktree (path/branch/baseCommit/status) reellement persistee sur
   const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => {
+    try {
+      return JSON.parse(fs.readFileSync(stateFile, "utf8")).tasks?.[0]?.worktreeStatus === "ready";
+    } catch {
+      return false;
+    }
+  }, { description: "metadata persistee avec worktree ready" });
 
   const onDisk = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   const persistedTask = onDisk.tasks[0];
@@ -444,7 +441,7 @@ test("redemarrage : une tache 'working' avec worktree est reconciliee (failed+in
   const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "working", { description: "tache demarree dans le worktree avant redemarrage" });
 
   let state = service.getState();
   assert.equal(state.tasks[0].status, "working");
@@ -478,7 +475,7 @@ test("STOP ALL : tache marquee failed+interrupted, worktree CONSERVE (jamais sup
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await settle();
+  await waitForCondition(() => service.getState().tasks[0].status === "working", { description: "tache demarree avant STOP ALL" });
 
   let state = service.getState();
   const worktreePath = state.tasks[0].worktreePath;
@@ -538,10 +535,10 @@ test("B depend d'une tache mutative isolee A : B reste bloquee tant que A n'est 
   // vrais sous-processus Git) — attendre cette transition precise plutot
   // qu'un budget de temps fixe evite toute course avec la vitesse reelle
   // de la machine qui execute le test.
-  await waitUntil(() => {
+  await waitForCondition(() => {
     const t = service.getState().tasks.find((x) => x.title === "Tache B");
     return t.status !== "pending" && t.status !== "ready";
-  });
+  }, { description: "blocage de B en attente de l integration de A" });
   let state = service.getState();
   let taskA = state.tasks.find((t) => t.title === "Tache A");
   let taskB = state.tasks.find((t) => t.title === "Tache B");
@@ -556,7 +553,7 @@ test("B depend d'une tache mutative isolee A : B reste bloquee tant que A n'est 
   // — y compris la propre integration de B (voir hasPendingIntegration :
   // le run ne conclut "done" qu'une fois les DEUX taches reellement
   // integrees, jamais juste "completed").
-  await waitUntil(() => service.getState().tasks.find((t) => t.title === "Tache B").integrationStatus === "integrated");
+  await waitForCondition(() => service.getState().tasks.find((t) => t.title === "Tache B").integrationStatus === "integrated", { description: "integration de Tache B" });
 
   assert.equal(runOnce.calls.length, 3, "B finit par etre reellement executee, une fois A integree");
   state = service.getState();
@@ -615,7 +612,7 @@ test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, puis
   // course contre la vitesse reelle de la machine qui execute le test) :
   // la QA doit d'abord conclure avant que quoi que ce soit d'autre ne
   // s'observe de facon fiable ici.
-  await waitUntil(() => service.getState().tasks.find((t) => t.title === "Verifier").status === "completed");
+  await waitForCondition(() => service.getState().tasks.find((t) => t.title === "Verifier").status === "completed", { description: "QA Verifier terminee" });
 
   assert.ok(devWorktree);
   assert.equal(path.resolve(qaCwd), path.resolve(devWorktree), "la QA doit s'executer dans le MEME worktree que la tache qu'elle verifie");
@@ -629,7 +626,7 @@ test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, puis
   // cette integration n'a jamais pu commencer avant que la QA ne conclue
   // "passed" : inutile de re-prouver ici un ordre qui depend de la vitesse
   // relative de deux operations Git reelles.
-  await waitUntil(() => service.getState().tasks.find((t) => t.title === "Implementer").integrationStatus === "integrated");
+  await waitForCondition(() => service.getState().tasks.find((t) => t.title === "Implementer").integrationStatus === "integrated", { description: "integration de Implementer" });
   state = service.getState();
   const devTaskAfter = state.tasks.find((t) => t.title === "Implementer");
   assert.equal(devTaskAfter.integrationStatus, "integrated");
@@ -672,7 +669,7 @@ test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, j
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif avec 2 deps mutatives" });
   service.start({ proposalId: p.proposalId });
-  await settle(30);
+  await waitForCondition(() => runOnce.calls.length === 3, { description: "backend et frontend executes sans lancer la QA ambigue" });
 
   assert.equal(runOnce.calls.length, 3, "backend + frontend seulement, jamais la QA");
   const state = service.getState();
