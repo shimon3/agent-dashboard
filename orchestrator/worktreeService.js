@@ -6,8 +6,13 @@
 //
 // Regles absolues (voir l'audit) :
 //   - AUCUNE commande shell construite par concatenation : toujours
-//     spawn("git", [...args tableau...], { shell: false }) via cross-spawn,
-//     jamais exec()/shell:true.
+//     spawn(<chemin absolu resolu>, [...args tableau...], { shell: false })
+//     via cross-spawn, jamais exec()/shell:true.
+//   - SEC-P0.1 : jamais spawn("git", ...) avec un nom NON QUALIFIE — "git"
+//     est toujours resolu en chemin absolu via execResolver.js (PATH
+//     uniquement, jamais le cwd de la commande a venir) AVANT le spawn, pour
+//     qu'un git.exe/git.cmd pose dans un depot de projet hostile ne puisse
+//     jamais etre execute a sa place.
 //   - AUCUN nom de branche/segment de chemin derive d'un texte LLM (goal,
 //     titre de tache, prompt) : uniquement des identifiants generes/valides
 //     cote serveur (UUID de run/task deja produits par crypto.randomUUID()).
@@ -21,6 +26,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const spawn = require("cross-spawn");
+const { resolveTrustedExecutable } = require("./execResolver");
 
 const BRANCH_PREFIX = "agent-dashboard";
 // UUID v4 standard (crypto.randomUUID()) : seule forme jamais acceptee pour
@@ -73,9 +79,22 @@ function isValidBranchName(name) {
 
 function runGit(args, { cwd } = {}) {
   return new Promise((resolve) => {
+    // SEC-P0.1 : jamais spawn("git", ...) — "git" est un nom NON QUALIFIE, et
+    // cwd ci-dessus est potentiellement le dossier de projet/worktree de
+    // l'utilisateur (pas de confiance) : un git.exe/git.cmd pose la` par un
+    // depot hostile pourrait sinon s'executer a la place du vrai programme
+    // (cmd.exe, necessaire pour lancer un .cmd/.bat meme avec shell:false
+    // cote Node, consulte le repertoire courant avant/en plus de PATH). On
+    // resout donc un CHEMIN ABSOLU exclusivement via PATH avant tout spawn —
+    // jamais un repli sur le nom nu si la resolution echoue.
+    const gitPath = resolveTrustedExecutable("git");
+    if (!gitPath) {
+      resolve({ code: -1, stdout: "", stderr: "git introuvable dans un repertoire de confiance (PATH)." });
+      return;
+    }
     let child;
     try {
-      child = spawn("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"], shell: false });
+      child = spawn(gitPath, args, { cwd, stdio: ["ignore", "pipe", "pipe"], shell: false });
     } catch (err) {
       resolve({ code: -1, stdout: "", stderr: err.message });
       return;

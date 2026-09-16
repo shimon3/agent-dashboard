@@ -25,6 +25,7 @@ const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
 const worktreeService = require("./orchestrator/worktreeService");
+const { resolveTrustedExecutable } = require("./orchestrator/execResolver");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -291,9 +292,19 @@ function getCodexEmail() {
 // une fraction de seconde a partir de l'etat local du CLI.
 function runQuick(cmd, args, timeoutMs = 8000) {
   return new Promise((resolve) => {
+    // SEC-P0.1 : voir orchestrator/execResolver.js — jamais spawn(cmd, ...)
+    // avec un nom non qualifie ("claude"/"codex"), meme sans cwd explicite
+    // ici (donc process.cwd() du serveur par defaut) : la resolution passe
+    // toujours par le meme chemin de confiance, jamais une exception au cas
+    // par cas selon que cwd est explicite ou non.
+    const resolvedPath = resolveTrustedExecutable(cmd);
+    if (!resolvedPath) {
+      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
+      return;
+    }
     let child;
     try {
-      child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(resolvedPath, args, { stdio: ["ignore", "pipe", "pipe"], shell: false });
     } catch (err) {
       resolve({ code: -1, output: "", error: err.message });
       return;
@@ -467,6 +478,14 @@ const authBusy = { claude: false, codex: false }; // evite les connexions multip
 function runAuthFlow(agent, onToken) {
   return new Promise((resolve) => {
     const [cmd, args] = AUTH_COMMANDS[agent]();
+    // SEC-P0.1 : cwd ci-dessous est le dossier de projet choisi par
+    // l'utilisateur (pas de confiance, voir execResolver.js) — resolution en
+    // chemin absolu via PATH uniquement, avant tout spawn.
+    const resolvedPath = resolveTrustedExecutable(cmd);
+    if (!resolvedPath) {
+      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
+      return;
+    }
     let child;
     try {
       // stdin en "pipe" (pas "ignore") : certaines versions de `claude
@@ -474,7 +493,7 @@ function runAuthFlow(agent, onToken) {
       // dans le navigateur pour terminer proprement. Avec stdin ferme, cette
       // attente ne se termine jamais et le bouton reste bloque sur "connexion
       // en cours" meme quand la connexion a reussi cote navigateur.
-      child = spawn(cmd, args, { cwd: projectDir, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(resolvedPath, args, { cwd: projectDir, stdio: ["pipe", "pipe", "pipe"], shell: false });
     } catch (err) {
       resolve({ code: -1, output: "", error: err.message });
       return;
@@ -725,9 +744,20 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     const toolsWithRead = tools && tools.split(",").includes("Read") ? tools : `Read${tools ? "," + tools : ""}`;
 
     const [cmd, args] = AGENT_COMMANDS[cliAgent](effectivePrompt, toolsWithRead, !!continueSession);
+    // SEC-P0.1 : executionDir (cwd ci-dessous) peut etre un worktree isole
+    // (voir P1.5) DANS le dossier de projet de l'utilisateur — jamais de
+    // confiance au meme titre que PATH (voir execResolver.js). cwd continue
+    // de determiner le repertoire d'execution reel de claude/codex, mais ne
+    // participe JAMAIS au choix du binaire lui-meme.
+    const resolvedPath = resolveTrustedExecutable(cmd);
+    if (!resolvedPath) {
+      if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
+      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
+      return;
+    }
     let child;
     try {
-      child = spawn(cmd, args, { cwd: executionDir, stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(resolvedPath, args, { cwd: executionDir, stdio: ["ignore", "pipe", "pipe"], shell: false });
     } catch (err) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       resolve({ code: -1, output: "", error: err.message });
