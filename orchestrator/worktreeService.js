@@ -25,8 +25,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const spawn = require("cross-spawn");
-const { resolveTrustedExecutable } = require("./execResolver");
+const { runSecureGit } = require("./secureGit");
 
 const BRANCH_PREFIX = "agent-dashboard";
 // UUID v4 standard (crypto.randomUUID()) : seule forme jamais acceptee pour
@@ -78,34 +77,7 @@ function isValidBranchName(name) {
 // --- Execution Git structuree (jamais de shell) -----------------------------
 
 function runGit(args, { cwd } = {}) {
-  return new Promise((resolve) => {
-    // SEC-P0.1 : jamais spawn("git", ...) — "git" est un nom NON QUALIFIE, et
-    // cwd ci-dessus est potentiellement le dossier de projet/worktree de
-    // l'utilisateur (pas de confiance) : un git.exe/git.cmd pose la` par un
-    // depot hostile pourrait sinon s'executer a la place du vrai programme
-    // (cmd.exe, necessaire pour lancer un .cmd/.bat meme avec shell:false
-    // cote Node, consulte le repertoire courant avant/en plus de PATH). On
-    // resout donc un CHEMIN ABSOLU exclusivement via PATH avant tout spawn —
-    // jamais un repli sur le nom nu si la resolution echoue.
-    const gitPath = resolveTrustedExecutable("git");
-    if (!gitPath) {
-      resolve({ code: -1, stdout: "", stderr: "git introuvable dans un repertoire de confiance (PATH)." });
-      return;
-    }
-    let child;
-    try {
-      child = spawn(gitPath, args, { cwd, stdio: ["ignore", "pipe", "pipe"], shell: false });
-    } catch (err) {
-      resolve({ code: -1, stdout: "", stderr: err.message });
-      return;
-    }
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => (stdout += d.toString()));
-    child.stderr.on("data", (d) => (stderr += d.toString()));
-    child.on("close", (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
-    child.on("error", (err) => resolve({ code: -1, stdout, stderr: err.message }));
-  });
+  return runSecureGit(args, { cwd });
 }
 
 // --- Inspection (jamais de mutation) ----------------------------------------
