@@ -26,6 +26,7 @@ const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
 const worktreeService = require("./orchestrator/worktreeService");
 const projectContext = require("./orchestrator/projectContext");
+const { createLocalAuth, safeAuthEvent, SESSION_COOKIE } = require("./orchestrator/localAuth");
 const { resolveTrustedExecutable } = require("./orchestrator/execResolver");
 const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
 
@@ -79,18 +80,59 @@ app.use(express.json());
 // toujours present sur les requetes cross-site en POST/PUT/DELETE — on le
 // verifie et on rejette tout ce qui ne vient pas de cette meme app.
 const ALLOWED_ORIGINS = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`]);
+const CANONICAL_ORIGIN = `http://localhost:${PORT}`;
+const CANONICAL_HOST = `localhost:${PORT}`;
+const localAuth = createLocalAuth({ host: CANONICAL_HOST, origin: CANONICAL_ORIGIN });
 app.use("/api", (req, res, next) => {
+  if (!localAuth.validateHost(req.get("host"))) {
+    return res.status(400).json({ ok: false, error: "Hote non autorise." });
+  }
+  const isBootstrap = req.method === "POST" && req.path === "/bootstrap/exchange";
+  const isSessionStatus = req.method === "GET" && req.path === "/session/status";
   const origin = req.get("origin");
-  if (origin && !ALLOWED_ORIGINS.has(origin)) {
+  if (isBootstrap) {
+    if (!localAuth.validateOrigin(origin, { required: true })) {
+      return res.status(403).json({ ok: false, error: "Origine non autorisee." });
+    }
+    return next();
+  }
+  if (isSessionStatus) return next();
+  const session = localAuth.authenticateRequest(req);
+  if (!session) return res.status(401).json({ ok: false, error: "Authentification requise." });
+  if (req.method !== "GET" && !localAuth.validateOrigin(origin, { required: true })) {
     return res.status(403).json({ ok: false, error: "Origine non autorisee." });
   }
+  if (req.method === "GET" && origin && !localAuth.validateOrigin(origin, { required: false })) {
+    return res.status(403).json({ ok: false, error: "Origine non autorisee." });
+  }
+  req.localSession = session;
   next();
 });
 
 app.use(express.static(path.join(__dirname, "public")));
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const reject = (status, message) => {
+    socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  };
+  if (!localAuth.validateHost(req.headers.host) || !localAuth.validateOrigin(req.headers.origin, { required: true })) {
+    reject(403, "Forbidden");
+    return;
+  }
+  const session = localAuth.authenticateRequest(req);
+  if (!session) {
+    reject(401, "Unauthorized");
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    ws.localSession = session;
+    wss.emit("connection", ws, req);
+  });
+});
 
 wss.on("connection", (ws) => {
   ws.send(JSON.stringify({ type: "config", projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable }));
@@ -230,6 +272,19 @@ const AGENT_COMMANDS = {
 };
 
 // --- Routes API ------------------------------------------------------------
+app.post("/api/bootstrap/exchange", (req, res) => {
+  const code = req.body && typeof req.body.code === "string" ? req.body.code : "";
+  const result = localAuth.consumeBootstrap(code, "browser", req.ip || req.socket.remoteAddress || "unknown");
+  if (!result.ok) return res.status(401).json({ ok: false, error: "Bootstrap invalide." });
+  res.setHeader("Set-Cookie", result.cookie);
+  res.json({ ok: true, authenticated: true });
+});
+
+app.get("/api/session/status", (req, res) => {
+  const session = localAuth.authenticateRequest(req);
+  res.json({ authenticated: Boolean(session) });
+});
+
 app.get("/api/config", (_req, res) => {
   res.json({ projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable });
 });
@@ -530,7 +585,7 @@ function runAuthFlow(agent, onToken) {
     // ambigu (processus bloque ? deja mort ? encore en train d'attendre le
     // navigateur ?). Ce message confirme juste qu'on attend toujours.
     const heartbeat = setInterval(() => {
-      broadcast({ type: "auth-log", agent, chunk: "(toujours en attente...)\n" });
+      broadcast(safeAuthEvent(agent, "waiting-for-user"));
     }, 15000);
 
     const checkForToken = () => {
@@ -542,7 +597,6 @@ function runAuthFlow(agent, onToken) {
     child.stdout.on("data", (d) => {
       const text = d.toString();
       output += text;
-      broadcast({ type: "auth-log", agent, chunk: text });
       // Nouvelle tentative d'envoyer Entree a chaque nouvelle sortie : si le
       // programme affiche une invite ("Press Enter to continue...") juste
       // apres la redirection du navigateur, ce retour a la ligne la debloque.
@@ -552,7 +606,6 @@ function runAuthFlow(agent, onToken) {
     child.stderr.on("data", (d) => {
       const text = d.toString();
       output += text;
-      broadcast({ type: "auth-log", agent, chunk: text, stderr: true });
       // Le jeton peut arriver sur stderr selon la version du CLI : on
       // verifie ici aussi, pas seulement sur stdout.
       checkForToken();
@@ -578,13 +631,12 @@ app.post("/api/auth/login", async (req, res) => {
   authStatusCache[agent] = null;
   const already = agent === "claude" ? await checkClaudeAuth() : await checkCodexAuth();
   if (already.connected) {
-    broadcast({ type: "auth-status", agent, status: "connected", email: already.email });
+    broadcast({ ...safeAuthEvent(agent, "authenticated"), email: already.email });
     return;
   }
 
   authBusy[agent] = true;
-  broadcast({ type: "auth-status", agent, status: "connecting" });
-  broadcast({ type: "auth-log", agent, chunk: `Lancement de la connexion ${agent}...\n` });
+  broadcast(safeAuthEvent(agent, "started"));
 
   // Pour Claude, on n'attend pas que le processus se termine tout seul (il
   // peut rester ouvert apres coup) : des que le jeton apparait dans sa
@@ -611,15 +663,10 @@ app.post("/api/auth/login", async (req, res) => {
   authStatusCache[agent] = null; // force une re-verification a jour
   const verified = agent === "claude" ? await checkClaudeAuth() : await checkCodexAuth();
   if (verified.connected) {
-    broadcast({ type: "auth-status", agent, status: "connected", email: verified.email });
+    broadcast({ ...safeAuthEvent(agent, "authenticated"), email: verified.email });
   } else {
     const label = agent === "claude" ? "Claude" : "Codex";
-    broadcast({
-      type: "auth-status",
-      agent,
-      status: "error",
-      error: result.error || `Connexion ${label} non confirmee — regarde le journal ci-dessus.`,
-    });
+    broadcast(safeAuthEvent(agent, "failed", result.error ? "provider_authentication_failed" : "not_confirmed"));
   }
 });
 
@@ -1458,10 +1505,21 @@ app.post("/api/stop-all", (req, res) => {
 // exposerait un controle total de la machine a n'importe quel autre appareil
 // du meme reseau (wifi partage, reseau d'entreprise...). On restreint donc
 // explicitement a 127.0.0.1.
-server.listen(PORT, "127.0.0.1", () => {
+const serverReady = new Promise((resolve) => server.listen(PORT, "127.0.0.1", () => {
   console.log(`Agent Dashboard sur http://localhost:${PORT}`);
   console.log(`Dossier de projet actuel: ${projectDir}`);
   if (projectUnavailable) {
     console.log(`Attention : le dernier projet actif est introuvable (${projectUnavailable.path}) — en attente d'un nouveau choix.`);
   }
-});
+  const browserCode = localAuth.createBootstrap();
+  console.log(`Code de jumelage navigateur (valable 5 minutes) : ${browserCode}`);
+  resolve(server);
+}));
+
+// Trusted Electron main-process hook. This is intentionally not an HTTP route:
+// only code that already loaded this server module can request a session.
+function createElectronSession() {
+  return localAuth.createSession("electron");
+}
+
+module.exports = { app, server, serverReady, createElectronSession, localAuth, SESSION_COOKIE };

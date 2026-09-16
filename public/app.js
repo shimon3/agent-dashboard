@@ -1,3 +1,79 @@
+// Authentication gate: privileged API calls remain queued until the server
+// session is established. The HttpOnly cookie is never read by this code.
+const nativeFetch = window.fetch.bind(window);
+let sessionAuthState = "checking";
+let releaseAuth;
+let authReady = new Promise((resolve) => { releaseAuth = resolve; });
+const authGate = document.getElementById("authGate");
+const pairingCode = document.getElementById("pairingCode");
+const pairingConnect = document.getElementById("pairingConnect");
+const pairingError = document.getElementById("pairingError");
+
+function showPairingGate(message) {
+  if (sessionAuthState === "authenticated") {
+    authReady = new Promise((resolve) => { releaseAuth = resolve; });
+  }
+  sessionAuthState = "unauthenticated";
+  if (window.__dashboardWsTimer) { clearTimeout(window.__dashboardWsTimer); window.__dashboardWsTimer = null; }
+  if (window.__dashboardWs) { try { window.__dashboardWs.close(); } catch {} window.__dashboardWs = null; }
+  window.__dashboardWsStarted = false;
+  if (authGate) authGate.hidden = false;
+  if (appShell) appShell.hidden = true;
+  if (pairingError) { pairingError.textContent = message || ""; pairingError.hidden = !message; }
+}
+
+function allowAuthenticatedApp() {
+  sessionAuthState = "authenticated";
+  if (authGate) authGate.hidden = true;
+  if (appShell) appShell.hidden = false;
+  releaseAuth();
+  if (typeof connect === "function" && !window.__dashboardWsStarted) {
+    window.__dashboardWsStarted = true;
+    connect();
+  }
+}
+
+window.fetch = (input, init) => {
+  const url = typeof input === "string" ? input : input?.url || "";
+  const publicAuthRoute = url === "/api/session/status" || url === "/api/bootstrap/exchange";
+  if (!url.startsWith("/api/") || publicAuthRoute) return nativeFetch(input, init);
+  if (sessionAuthState === "unauthenticated") return Promise.reject(new Error("AUTH_REQUIRED"));
+  return authReady.then(() => nativeFetch(input, init).then((response) => {
+    if (response.status === 401) showPairingGate();
+    return response;
+  }));
+};
+
+async function initializeAuthentication() {
+  try {
+    const response = await nativeFetch("/api/session/status");
+    const data = await response.json();
+    if (data.authenticated) allowAuthenticatedApp();
+    else showPairingGate();
+  } catch {
+    showPairingGate();
+  }
+}
+
+initializeAuthentication();
+
+if (pairingConnect) pairingConnect.addEventListener("click", async () => {
+  const code = pairingCode?.value.trim() || "";
+  if (!code) { showPairingGate(t("auth.invalid")); return; }
+  pairingConnect.disabled = true;
+  try {
+    const response = await nativeFetch("/api/bootstrap/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    if (!response.ok) { showPairingGate(t("auth.invalid")); return; }
+    pairingCode.value = "";
+    allowAuthenticatedApp();
+  } catch { showPairingGate(t("auth.invalid")); }
+  finally { pairingConnect.disabled = false; }
+});
+
 // --- Bandeau d'erreur non bloquant (remplace les popups alert()) -----------
 const errorBanner = document.getElementById("errorBanner");
 const errorBannerText = document.getElementById("errorBannerText");
@@ -492,8 +568,11 @@ document.querySelectorAll(".copy-console-btn").forEach((btn) => {
 });
 
 // --- WebSocket -------------------------------------------------------------
+let wsReconnectAttempts = 0;
 function connect() {
   const ws = new WebSocket(`ws://${location.host}`);
+  window.__dashboardWs = ws;
+  ws.onopen = () => { wsReconnectAttempts = 0; };
   ws.onmessage = (evt) => {
     const msg = JSON.parse(evt.data);
     switch (msg.type) {
@@ -566,9 +645,18 @@ function connect() {
         break;
     }
   };
-  ws.onclose = () => setTimeout(connect, 1500);
+  ws.onclose = () => {
+    if (sessionAuthState !== "authenticated") return;
+    wsReconnectAttempts += 1;
+    if (wsReconnectAttempts > 5) { showPairingGate(); return; }
+    window.__dashboardWsTimer = setTimeout(() => {
+      window.__dashboardWsTimer = null;
+      if (sessionAuthState === "authenticated") connect();
+    }, 1500 * wsReconnectAttempts);
+  };
 }
-connect();
+// Authentication initialization is started after the script has registered
+// all normal application handlers; queued API calls are released on success.
 
 // --- Connexion aux comptes ---------------------------------------------------
 const authLog = document.getElementById("authLog");

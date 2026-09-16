@@ -6,11 +6,10 @@
 const { app, BrowserWindow, shell, dialog, ipcMain } = require("electron");
 const path = require("path");
 
-const PORT = process.env.PORT || 4173;
-
 let mainWindow;
+let activePort;
 
-function createWindow() {
+async function createWindow(port) {
   mainWindow = new BrowserWindow({
     width: 1320,
     height: 860,
@@ -25,7 +24,7 @@ function createWindow() {
     },
   });
 
-  mainWindow.loadURL(`http://localhost:${PORT}`);
+  mainWindow.loadURL(`http://localhost:${port}`);
 
   // Les liens externes (ex: si un jour on ajoute de la doc cliquable)
   // s'ouvrent dans le navigateur systeme plutot que dans la fenetre de l'app.
@@ -51,11 +50,29 @@ ipcMain.handle("workspace:pick-folder", async () => {
 });
 
 app.whenReady().then(() => {
-  require("./server"); // demarre le serveur local (voir server.js)
-  createWindow();
+  const localServer = require("./server"); // demarre le serveur local (voir server.js)
+  localServer.serverReady.then(async () => {
+    const port = localServer.server.address().port;
+    activePort = port;
+    const authority = localServer.createElectronSession();
+    await require("electron").session.defaultSession.cookies.set({
+      url: `http://localhost:${port}`,
+      name: localServer.SESSION_COOKIE,
+      value: authority.id,
+      httpOnly: true,
+      sameSite: "strict",
+      path: "/",
+      secure: false,
+      expirationDate: authority.expiresAt / 1000,
+    });
+    await createWindow(port);
+  }).catch(() => {
+    dialog.showErrorBox("Agent Dashboard", "Impossible de démarrer la session locale sécurisée.");
+    app.quit();
+  });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0 && activePort) createWindow(activePort);
   });
 });
 

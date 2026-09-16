@@ -24,6 +24,17 @@
 </head>
 <body>
 
+<section class="auth-gate" id="authGate" aria-labelledby="authGateTitle">
+  <div class="auth-gate-card">
+    <h1 id="authGateTitle" data-i18n="auth.title">Connexion locale requise</h1>
+    <p data-i18n="auth.instructions">Entrez le code affiché dans le terminal Agent Dashboard.</p>
+    <label for="pairingCode" data-i18n="auth.codeLabel">Code de jumelage</label>
+    <input id="pairingCode" type="text" autocomplete="off" spellcheck="false" />
+    <button id="pairingConnect" type="button" class="btn-primary" data-i18n="auth.connect">Connecter</button>
+    <p id="pairingError" class="auth-gate-error" role="alert" hidden></p>
+  </div>
+</section>
+
 <div class="error-banner" id="errorBanner" hidden>
   <span id="errorBannerText"></span>
   <button type="button" id="errorBannerClose" data-i18n-aria-label="common.close">&times;</button>
@@ -53,7 +64,7 @@
 </header>
 <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
 
-<div class="app-shell" id="appShell">
+<div class="app-shell" id="appShell" hidden>
 
   <aside class="app-sidebar" id="appSidebar">
     <div class="sidebar-brand">
