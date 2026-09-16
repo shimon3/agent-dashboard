@@ -19,6 +19,7 @@ const decisions = require("./decisions");
 const persistence = require("./persistence");
 const { createDispatcher } = require("./dispatcher");
 const defaultWorktreeService = require("./worktreeService");
+const projectContext = require("./projectContext");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -150,7 +151,9 @@ function apiError(code, message) {
 // c'est ce qui permet de refuser de lancer une proposition faite pour un
 // AUTRE projet.
 function projectIdFor(dir) {
-  return crypto.createHash("sha256").update(path.resolve(dir)).digest("hex").slice(0, 16);
+  const captured = projectContext.captureProjectContext(dir);
+  if (!captured.ok) throw apiError("PROJECT_CONTEXT_UNAVAILABLE", "Le contexte du projet est indisponible.");
+  return captured.context.projectId;
 }
 
 function createTeamService(deps) {
@@ -316,6 +319,8 @@ function createTeamService(deps) {
       throw apiError("INVALID_PROVIDER", `Provider invalide: ${plannerProvider}`);
     }
     const dir = ensureProjectDir();
+    const captured = projectContext.captureProjectContext(dir);
+    if (!captured.ok) throw apiError(captured.code, "Le contexte canonique du projet est indisponible.");
 
     const auth = plannerProvider === "claude" ? await checkClaudeAuth() : await checkCodexAuth();
     if (!auth.connected) {
@@ -326,7 +331,7 @@ function createTeamService(deps) {
     const goalTrimmed = goal.trim();
     const prompt = buildAnalyzePrompt(goalTrimmed, maxAgents);
 
-    const res = await dispatcher.schedule(plannerProvider, "team-planner", () => runOnce(plannerProvider, prompt, "Read", false), {
+    const res = await dispatcher.schedule(plannerProvider, "team-planner", () => runOnce(plannerProvider, prompt, "Read", false, { cwd: captured.context.root }), {
       priority: "NORMAL",
     });
 
@@ -472,6 +477,11 @@ function createTeamService(deps) {
       // Persiste comme le reste de "run" (persistNow serialise tout
       // state.runs), donc restaure tel quel apres un redemarrage.
       remediationCycles: 0,
+      projectContext: (() => {
+        const captured = projectContext.captureProjectContext(dir);
+        if (!captured.ok) throw apiError(captured.code, "Le contexte canonique du projet est indisponible.");
+        return captured.context;
+      })(),
     };
     state.runs.push(run);
 
@@ -587,7 +597,9 @@ function createTeamService(deps) {
   // Cree REELLEMENT le worktree (jamais appelee si task.worktreePath est deja
   // pose — voir prepareAndDispatchTask, qui revalide au lieu de recreer).
   async function prepareTaskWorktree(run, task) {
-    const projectDir = getProjectDir();
+    const resolved = projectContext.resolveTaskProjectContext(task, run);
+    if (!resolved.ok) return { ok: false, code: resolved.code };
+    const projectDir = resolved.context.root;
     task.worktreeStatus = "creating";
     persistNow();
 
@@ -599,7 +611,7 @@ function createTeamService(deps) {
 
     const created = await worktreeService.createWorktree({
       projectDir,
-      projectId: currentProjectId(),
+      projectId: resolved.context.projectId,
       runId: run.id,
       taskId: task.id,
       worktreesRoot,
@@ -651,7 +663,12 @@ function createTeamService(deps) {
   // manuel) ; jamais une tache QA executee silencieusement sur le mauvais
   // arbre.
   async function prepareAndDispatchTask(run, task, agent) {
-    const projectDir = getProjectDir();
+    const resolvedContext = projectContext.resolveTaskProjectContext(task, run);
+    if (!resolvedContext.ok) {
+      blockTaskForReason(run, task, agent, "Contexte projet indisponible ou incoherent : dispatch refuse.", resolvedContext.code);
+      return;
+    }
+    const projectDir = resolvedContext.context.root;
 
     if (taskNeedsWorktree(task)) {
       // P1.5C2 : si une dependance DIRECTE est elle-meme mutative, que son
@@ -876,7 +893,9 @@ function createTeamService(deps) {
     if (task.status !== "completed") return false;
     if (!taskManager.requiresFileVerification(task.taskType)) return false;
     if (!task.worktreePath) return false;
-    const projectDir = getProjectDir();
+    const resolved = projectContext.resolveRunProjectContext(run);
+    if (!resolved.ok) return false;
+    const projectDir = resolved.context.root;
     if (path.resolve(task.worktreePath) === path.resolve(projectDir)) return false;
     if (task.worktreeStatus !== "ready") return false;
     const status = task.integrationStatus || "none";
@@ -908,7 +927,9 @@ function createTeamService(deps) {
     if (task.status !== "completed") return false;
     if (!taskManager.requiresFileVerification(task.taskType)) return false;
     if (!task.worktreePath) return false;
-    const projectDir = getProjectDir();
+    const resolved = projectContext.resolveRunProjectContext(run);
+    if (!resolved.ok) return false;
+    const projectDir = resolved.context.root;
     if (path.resolve(task.worktreePath) === path.resolve(projectDir)) return false;
     const status = task.integrationStatus || "none";
     if (status !== "awaiting_integration" && status !== "integrating") return false;
@@ -930,7 +951,9 @@ function createTeamService(deps) {
   // la SEULE source de verite sur "les dependances sont-elles vraiment
   // toutes satisfaites" — aucune duplication de cette logique ici.
   function unblockIntegrationDependents(run) {
-    const projectDir = getProjectDir();
+    const resolved = projectContext.resolveRunProjectContext(run);
+    if (!resolved.ok) return;
+    const projectDir = resolved.context.root;
     const unblocked = [];
     for (const task of tasksForRun(run.id)) {
       if (task.status !== "blocked") continue;
@@ -1128,7 +1151,9 @@ function createTeamService(deps) {
   // handleCherryPickFailure) : aucune tentative supplementaire sur ce meme
   // run tant qu'un humain n'a pas repris la main.
   async function runIntegrationBatch(run) {
-    const projectDir = getProjectDir();
+    const resolved = projectContext.resolveRunProjectContext(run);
+    if (!resolved.ok) return { outcomes: [{ integrated: false, code: resolved.code }] };
+    const projectDir = resolved.context.root;
     const outcomes = [];
     for (;;) {
       const candidates = tasksForRun(run.id).filter((t) => canIntegrateTask(run, t));
@@ -1296,7 +1321,12 @@ function createTeamService(deps) {
     // runOnce(..., { cwd: dir })). Une tache sans worktree (non mutative
     // sans dependance mutative isolee) retombe sur projectDir, exactement
     // le comportement d'avant P1.5B.
-    const dir = task.worktreePath || getProjectDir();
+    const executionContext = projectContext.resolveTaskProjectContext(task, run);
+    if (!executionContext.ok) {
+      blockTaskForReason(run, task, agent, "Contexte projet indisponible ou incoherent : dispatch refuse.", executionContext.code);
+      return;
+    }
+    const dir = task.worktreePath || executionContext.context.root;
     const lock = fileLocks.acquire(dir, task.id, agent.id, task.files);
     if (!lock.ok) {
       taskManager.forceFail(task, { interrupted: false, agentNotes: lock.error });

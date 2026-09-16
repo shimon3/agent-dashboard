@@ -363,6 +363,41 @@ test("deux taches independantes (agents/providers differents) : jamais deux cher
   assert.equal(service.getState().run.status, "done");
 });
 
+test("SEC-P0.3 : integration apres changement de workspace utilise le depot lie au run", async () => {
+  const dirA = tempGitProjectDir();
+  const dirB = tempGitProjectDir();
+  let currentDir = dirA;
+  const seen = { inspectWorktree: [], commit: [], main: [], cherryPick: [] };
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "claude" }],
+    tasks: [{ id: "t1", title: "A", assignedAgentId: "a1", dependencies: [], files: ["a.txt"], taskType: "create" }],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, cont, options) => {
+      fs.writeFileSync(path.join(options.cwd, "a.txt"), "A", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const instrumented = {
+    ...worktreeService,
+    inspectWorktree: async (args) => { seen.inspectWorktree.push(args.projectDir); return worktreeService.inspectWorktree(args); },
+    commitWorktreeChanges: async (args) => { seen.commit.push(args.projectDir); currentDir = dirB; return worktreeService.commitWorktreeChanges(args); },
+    inspectMainIntegrationState: async (args) => { seen.main.push(args.projectDir); return worktreeService.inspectMainIntegrationState(args); },
+    cherryPickIntoMain: async (args) => { seen.cherryPick.push(args.projectDir); return worktreeService.cherryPickIntoMain(args); },
+  };
+  const service = createTeamService(baseDeps({ getProjectDir: () => currentDir, runOnce, worktreeService: instrumented }));
+  const analyzed = await service.analyze({ goal: "integrer A" });
+  service.start({ proposalId: analyzed.proposalId });
+  assert.equal(await waitUntil(() => seen.cherryPick.length > 0, { timeoutMs: 30000 }), true);
+  assert.ok(seen.commit.length > 0);
+  assert.ok(seen.main.length > 0);
+  assert.ok(seen.cherryPick.length > 0);
+  for (const values of Object.values(seen)) assert.ok(values.every((value) => value === fs.realpathSync(dirA)));
+  assert.notEqual(seen.commit[0], fs.realpathSync(dirB));
+});
+
 // --- 5 : depot principal dirty au moment de l'integration ---------------------
 
 test("depot principal dirty au moment de l'integration : aucune integration, needs_human_review, worktree source intact", async () => {

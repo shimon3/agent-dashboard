@@ -25,6 +25,7 @@ const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
 const worktreeService = require("./orchestrator/worktreeService");
+const projectContext = require("./orchestrator/projectContext");
 const { resolveTrustedExecutable } = require("./orchestrator/execResolver");
 const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
 
@@ -659,6 +660,8 @@ app.post("/api/chat", async (req, res) => {
   if (agentControl[agent]?.paused) {
     return res.status(409).json({ ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} est en pause — remets-le en route avant de lui ecrire.` });
   }
+  const chatContext = projectContext.captureProjectContext(projectDir);
+  if (!chatContext.ok) return res.status(409).json({ ok: false, error: chatContext.code });
 
   const userTurn = { role: "user", text: message.trim(), time: Date.now() };
   chatHistory[agent].push(userTurn);
@@ -671,7 +674,7 @@ app.post("/api/chat", async (req, res) => {
   // l'historique lui-meme (avec mise en cache des tokens), au lieu qu'on le
   // lui repasse nous-memes en texte a chaque fois — c'est ce qui faisait
   // grimper la consommation de tokens au fil d'une conversation.
-  const result = await runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent]);
+  const result = await runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent], { cwd: chatContext.context.root });
 
   const authError = detectAuthError(agent, result.output);
   if (authError) logDebug("error", `Chat ${agent === "claude" ? "Claude" : "Codex"} : ${authError}`);
@@ -974,6 +977,12 @@ teamService.init();
 const reportService = createReportService({ teamService });
 
 async function runOrchestration(goal, masterCli, slaveCli) {
+  const orchestrationContext = projectContext.captureProjectContext(projectDir);
+  if (!orchestrationContext.ok) {
+    broadcast({ type: "orchestration-status", status: "error", error: orchestrationContext.code });
+    return;
+  }
+  const executionRoot = orchestrationContext.context.root;
   // Verification prealable : si l'un des deux agents n'est visiblement pas
   // connecte, on evite de lancer toute la planification (et ses tokens) pour
   // finir par echouer a la premiere sous-tache de toute facon.
@@ -1006,7 +1015,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     '{"subtasks": [{"assignee": "master", "task": "sous-tache en une phrase claire et actionnable, avec noms de fichiers precis", "files": ["fichier1.ext"]}, {"assignee": "slave", "task": "...", "files": ["fichier2.ext"]}]}',
   ].join(" ");
 
-  const planRes = await runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli]);
+  const planRes = await runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot });
   const planAuthError = detectAuthError(masterCli, planRes.output);
   if (planAuthError) {
     logDebug("error", `Planification annulee : ${planAuthError}`);
@@ -1112,14 +1121,14 @@ async function runOrchestration(goal, masterCli, slaveCli) {
             ].join(" ");
 
         const startedAt = Date.now();
-        res = await runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis);
+        res = await runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot });
         ok = res.code === 0;
         failReason = null;
 
         if (ok && subtasks[i].files?.length) {
           const untouched = subtasks[i].files.filter((f) => {
             try {
-              return fs.statSync(path.join(projectDir, f)).mtimeMs < startedAt - 1500;
+              return fs.statSync(path.join(executionRoot, f)).mtimeMs < startedAt - 1500;
             } catch {
               return true; // fichier absent
             }
@@ -1175,7 +1184,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     "ce qui semble fait, si les fichiers produits par les deux agents s'integrent bien ensemble (ex: le HTML utilise bien les ids/classes attendus par le CSS ou le JS), si un agent a touche par erreur a un fichier assigne a l'autre, et ce qui manque ou pourrait etre incomplet.",
   ].join(" ");
 
-  const reviewRes = await runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli]);
+  const reviewRes = await runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot });
   broadcast({ type: "review", text: reviewRes.output.trim() });
 
   orchestration.status = "done";

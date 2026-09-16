@@ -316,6 +316,71 @@ test("start rejette une proposition faite pour un AUTRE dossier de projet", asyn
   throwsWithCode(() => service.start({ proposalId: proposal.proposalId }), "PROPOSAL_NOT_FOUND");
 });
 
+test("SEC-P0.3 AD-09 : retry apres changement de workspace conserve le cwd du projet d'origine", async () => {
+  const dirA = tempProjectDir();
+  const dirB = tempProjectDir();
+  let currentDir = dirA;
+  const calls = [];
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "QA", provider: "claude" }],
+    tasks: [{ id: "t1", title: "Verifier", assignedAgentId: "a1", taskType: "command", dependencies: [], files: [] }],
+  });
+  let attempt = 0;
+  const runOnce = async (provider, prompt, tools, cont, options) => {
+    calls.push({ provider, cwd: options && options.cwd });
+    if (attempt++ === 0) return { code: 0, output: proposal };
+    if (attempt === 2) return { code: 1, output: "" };
+    return { code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok","checks":[]}}' };
+  };
+  const service = createTeamService(baseDeps({ getProjectDir: () => currentDir, runOnce }));
+  const analyzed = await service.analyze({ goal: "verifier A" });
+  const started = service.start({ proposalId: analyzed.proposalId });
+  await settle(8);
+  currentDir = dirB;
+  service.retryTask({ taskId: started.tasks[0].id });
+  await settle(8);
+  const taskCalls = calls.slice(1);
+  assert.ok(taskCalls.length >= 2);
+  assert.equal(taskCalls[0].cwd, fs.realpathSync(dirA));
+  assert.equal(taskCalls[1].cwd, fs.realpathSync(dirA));
+  assert.notEqual(taskCalls[1].cwd, fs.realpathSync(dirB));
+});
+
+test("SEC-P0.3 : failover apres changement de workspace conserve le cwd et les permissions du run", async () => {
+  const dirA = tempProjectDir();
+  const dirB = tempProjectDir();
+  let currentDir = dirA;
+  const calls = [];
+  const proposal = buildSingleTaskProposal({ role: "security-reviewer", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok","checks":[]}}' }),
+  ]);
+  const wrappedRunOnce = async (provider, ...args) => {
+    calls.push({ provider, tools: args[1], cwd: args[3] && args[3].cwd });
+    return runOnce(provider, ...args);
+  };
+  let service;
+  const checkCodexAuth = async () => {
+    currentDir = dirB;
+    return { connected: true };
+  };
+  service = createTeamService(baseDeps({ getProjectDir: () => currentDir, runOnce: wrappedRunOnce, checkCodexAuth }));
+  const analyzed = await service.analyze({ goal: "read only" });
+  service.start({ proposalId: analyzed.proposalId });
+  await settle(12);
+  const taskCalls = calls.slice(1);
+  assert.equal(taskCalls.length, 2);
+  assert.equal(taskCalls[0].provider, "claude");
+  assert.equal(taskCalls[1].provider, "codex");
+  assert.equal(taskCalls[0].cwd, fs.realpathSync(dirA));
+  assert.equal(taskCalls[1].cwd, fs.realpathSync(dirA));
+  assert.equal(taskCalls[0].tools, "Read");
+  assert.equal(taskCalls[1].tools, "Read");
+});
+
 test("start cree agents/taches et refuse un second lancement pendant qu'un run est actif", async () => {
   const blocker = deferred();
   // File PAR PROVIDER (pas une file globale unique) : depuis P1.5B, la
