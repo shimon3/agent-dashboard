@@ -20,6 +20,7 @@ const persistence = require("./persistence");
 const { createDispatcher } = require("./dispatcher");
 const defaultWorktreeService = require("./worktreeService");
 const projectContext = require("./projectContext");
+const stateValidator = require("./stateValidator");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -229,6 +230,18 @@ function createTeamService(deps) {
     state = loaded;
     decisions.loadEvents(state.decisions);
 
+    // SEC-P0.6A : validation STRUCTURELLE de l'etat restaure — AVANT toute
+    // reconciliation de statut ou planification (voir applyStateValidation
+    // plus bas). Une tache/agent/run structurellement invalide (forme, enum,
+    // graphe, contexte projet) est mis en quarantaine ici, jamais laisse
+    // participer normalement au reste de init() ni a scheduleReadyTasks.
+    applyStateValidation(
+      stateValidator.validateState(state, {
+        activeRunStatuses: ACTIVE_RUN_STATUSES,
+        terminalRunStatuses: TERMINAL_RUN_STATUSES,
+      })
+    );
+
     const reconciled = taskManager.reconcileAfterRestart(state.tasks);
     // P1.5C2 — section 15 : une integration retrouvee "integrating" au
     // demarrage n'a JAMAIS son cherry-pick repris aveuglement (l'etat reel
@@ -281,6 +294,53 @@ function createTeamService(deps) {
       }
     }
     if (recovered || reconciled.length || integrationReconciled.length) persistNow();
+  }
+
+  // SEC-P0.6A : applique les consequences d'un verdict de
+  // orchestrator/stateValidator.js (jamais reimplemente ici) — seule
+  // fonction du fichier a MUTER l'etat sur la base de ce verdict. Reutilise
+  // EXCLUSIVEMENT des mecanismes deja existants : taskManager.forceFail
+  // (meme echappatoire que reconcileAfterRestart ci-dessus), agentModel.
+  // disableAgent, escalateToHumanReview (avec { force: true } pour un run
+  // dont le champ status lui-meme etait invalide/inconnu, donc absent par
+  // construction de ACTIVE_RUN_STATUSES — voir sa definition plus haut). Ne
+  // supprime JAMAIS un enregistrement du tableau persiste : quarantaine ==
+  // etat terminal explicite + evenement journalise, jamais une disparition
+  // silencieuse ni une valeur devinee a sa place.
+  function applyStateValidation(validation) {
+    if (validation.legacy) {
+      decisions.logEvent(null, "state_legacy_schema", { schemaVersion: validation.schemaVersion });
+    }
+    for (const { task, code, reason } of validation.invalidTasks) {
+      const applied = taskManager.forceFail(task, {
+        interrupted: true,
+        recoveryRequired: true,
+        agentNotes: `Etat restaure invalide (${code}:${reason}) : tache mise en quarantaine avant toute planification.`,
+      });
+      decisions.logEvent(typeof task?.runId === "string" ? task.runId : null, "state_task_quarantined", {
+        taskId: typeof task?.id === "string" ? task.id : null,
+        code,
+        reason,
+        applied,
+      });
+    }
+    for (const { agent, code, reason } of validation.invalidAgents) {
+      if (agent && typeof agent === "object" && agent.status !== "stopped" && agent.status !== "error") {
+        agentModel.disableAgent(agent);
+      }
+      decisions.logEvent(typeof agent?.runId === "string" ? agent.runId : null, "state_agent_quarantined", {
+        agentId: typeof agent?.id === "string" ? agent.id : null,
+        code,
+        reason,
+      });
+    }
+    for (const { run, code, reason } of validation.invalidRuns) {
+      escalateToHumanReview(run, `Etat restaure invalide (${code}:${reason}) : revue humaine requise avant toute reprise.`, { force: true });
+      decisions.logEvent(typeof run?.id === "string" ? run.id : null, "state_run_quarantined", { code, reason });
+    }
+    if (validation.invalidTasks.length || validation.invalidAgents.length || validation.invalidRuns.length || validation.legacy) {
+      persistNow();
+    }
   }
 
   function findAgent(agentId) {
@@ -594,6 +654,46 @@ function createTeamService(deps) {
     maybeFinishRun(run.id);
   }
 
+  // SEC-P0.6B — point d'entree UNIQUE de la question "ce worktree persiste
+  // est-il ENCORE digne de confiance MAINTENANT" : jamais dispersee dans
+  // plusieurs fonctions (voir l'audit SEC-P0.6, section 7.1 — le defaut
+  // corrige ici). Une valeur persistee comme task.worktreePath est une
+  // CLAIM, jamais une preuve ; le filesystem/Git font seuls autorite au
+  // moment de l'utiliser comme cwd. Reutilise EXCLUSIVEMENT :
+  //   - projectContext.resolveTaskProjectContext (SEC-P0.3, jamais une
+  //     deuxieme resolution du project root) ;
+  //   - worktreeService.validateWorktreeTrust (jamais une deuxieme
+  //     implementation des primitives Git — containment, registration,
+  //     branche, distinction avec le project root).
+  // N'a AUCUN effet de bord : ne mute rien, ne decide jamais seule de la
+  // consequence (blockTaskForReason/forceFail/escalateToHumanReview) —
+  // c'est TOUJOURS l'appelant qui applique le fail-closed. Appelee a CHAQUE
+  // point ou task.worktreePath pourrait devenir un cwd d'execution :
+  // prepareAndDispatchTask (avant dispatch) ET executeTask (immediatement
+  // avant runOnce, pour fermer la fenetre TOCTOU entre les deux — le
+  // filesystem/Git peuvent changer entre-temps, voir l'audit section 8).
+  //
+  // task.worktreePath absent (aucune claim de worktree) : {ok:true} trivial,
+  // rien a valider — comportement "pas de worktree, retombe sur projectDir"
+  // totalement inchange.
+  async function validateTaskWorktreeTrust(run, task) {
+    if (!task.worktreePath) return { ok: true, applicable: false };
+    const resolved = projectContext.resolveTaskProjectContext(task, run);
+    if (!resolved.ok) {
+      return { ok: false, code: stateValidator.REASON_CODES.WORKTREE_UNTRUSTED, detail: resolved.code };
+    }
+    const trust = await worktreeService.validateWorktreeTrust({
+      projectDir: resolved.context.root,
+      worktreePath: task.worktreePath,
+      branchName: task.branchName,
+      worktreesRoot,
+    });
+    if (!trust.ok) {
+      return { ok: false, code: stateValidator.REASON_CODES.WORKTREE_UNTRUSTED, detail: trust.code };
+    }
+    return { ok: true, applicable: true };
+  }
+
   // Cree REELLEMENT le worktree (jamais appelee si task.worktreePath est deja
   // pose — voir prepareAndDispatchTask, qui revalide au lieu de recreer).
   async function prepareTaskWorktree(run, task) {
@@ -712,16 +812,18 @@ function createTeamService(deps) {
         // Deja tente au moins une fois (reprise apres failover P1.4, retry
         // manuel, ou reprise apres redemarrage) : ne JAMAIS recreer — voir
         // le principe "ne fais pas confiance au chemin persiste" (audit
-        // P1.5, section 7/8).
-        const inspection = await worktreeService.inspectWorktree({ projectDir, worktreePath: task.worktreePath });
-        if (!inspection.ok || !inspection.registered) {
+        // P1.5, section 7/8 ; SEC-P0.6B : ce n'est plus une simple
+        // verification "Git le reconnait" mais l'AUTORITE complete —
+        // confinement, branche attendue, distinction avec le project root).
+        const trust = await validateTaskWorktreeTrust(run, task);
+        if (!trust.ok) {
           task.worktreeStatus = "error";
           blockTaskForReason(
             run,
             task,
             agent,
-            "Le worktree de cette tache n'est plus reconnu par Git (verifie a la reprise) : aucune re-creation automatique.",
-            "worktree_invalid_on_resume"
+            `Le worktree de cette tache n'est plus digne de confiance (verifie a la reprise, ${trust.detail}) : aucune re-creation/reprise automatique.`,
+            `state_worktree_untrusted:${trust.detail}`
           );
           return;
         }
@@ -747,14 +849,17 @@ function createTeamService(deps) {
         return;
       }
       if (resolved.source) {
-        const inspection = await worktreeService.inspectWorktree({ projectDir, worktreePath: resolved.source.worktreePath });
-        if (!inspection.ok || !inspection.registered) {
+        // SEC-P0.6B : meme autorite complete que ci-dessus, jamais une
+        // deuxieme logique — resolved.source est une tache a part entiere
+        // (meme run), validateTaskWorktreeTrust fonctionne identiquement.
+        const trust = await validateTaskWorktreeTrust(run, resolved.source);
+        if (!trust.ok) {
           blockTaskForReason(
             run,
             task,
             agent,
-            "Le worktree de la tache mutative verifiee n'est plus reconnu par Git : verification refusee plutot que faite sur le mauvais arbre.",
-            "worktree_invalid_for_verification"
+            `Le worktree de la tache mutative verifiee n'est plus digne de confiance (${trust.detail}) : verification refusee plutot que faite sur le mauvais arbre.`,
+            `state_worktree_untrusted:${trust.detail}`
           );
           return;
         }
@@ -887,6 +992,33 @@ function createTeamService(deps) {
   // apres avoir retrouve un candidat FRAIS sous verrou (voir
   // runIntegrationBatch) plutot que de faire confiance a un instantane
   // perime.
+
+  // SEC-P0.6B-FIX2 : canonicalisation ALIGNEE sur worktreeService.samePath
+  // (realpath, resout symlinks/jonctions, comparaison insensible a la casse
+  // Windows) — jamais une comparaison plus faible en parallele (l'audit
+  // independant a releve que canIntegrateTask comparait avec un simple
+  // path.resolve, plus faible que validateWorktreeTrust). Fonction LOCALE,
+  // jamais worktreeService injecte : canIntegrateTask/hasPendingIntegration
+  // restent volontairement synchrones et ne sont de toute facon PAS la
+  // frontiere de securite reelle (voir commitWorktreeChanges, qui revalide
+  // integralement et independamment via validateWorktreeTrust juste avant
+  // tout commit — passer par le worktreeService injectable ici forcerait ces
+  // deux fonctions a devenir asynchrones, sans le moindre gain de securite
+  // reel puisque la frontiere authoritative est ailleurs). N'evite qu'une
+  // chose : presenter comme "eligible" un candidat trivialement egal au
+  // project root via un alias canonique, avant d'etre de toute facon rejete
+  // plus loin par la vraie frontiere.
+  function sameCanonicalPath(a, b) {
+    function real(p) {
+      try {
+        return fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    }
+    return real(a).toLowerCase() === real(b).toLowerCase();
+  }
+
   function canIntegrateTask(run, task) {
     if (run.status !== "executing") return false;
     if (!task || task.runId !== run.id) return false;
@@ -894,10 +1026,18 @@ function createTeamService(deps) {
     if (task.status !== "completed") return false;
     if (!taskManager.requiresFileVerification(task.taskType)) return false;
     if (!task.worktreePath) return false;
+    // SEC-P0.6B-FIX2 : canIntegrateTask reste un PRE-FILTRE d'eligibilite,
+    // jamais la frontiere de securite (voir commitWorktreeChanges, qui
+    // revalide integralement et independamment juste avant tout commit) —
+    // mais un candidat sans branchName exploitable n'a de toute facon aucun
+    // sens a etre presente comme "eligible" (voir l'audit independant,
+    // finding CRITICAL : une branchName absente/vide/espaces ne doit JAMAIS
+    // etre traitee comme "pas de contrainte de branche").
+    if (typeof task.branchName !== "string" || !task.branchName.trim()) return false;
     const resolved = projectContext.resolveRunProjectContext(run);
     if (!resolved.ok) return false;
     const projectDir = resolved.context.root;
-    if (path.resolve(task.worktreePath) === path.resolve(projectDir)) return false;
+    if (sameCanonicalPath(task.worktreePath, projectDir)) return false;
     if (task.worktreeStatus !== "ready") return false;
     const status = task.integrationStatus || "none";
     if (status === "integrated" || status === "integrating" || status === "conflict" || status === "failed") return false;
@@ -928,10 +1068,13 @@ function createTeamService(deps) {
     if (task.status !== "completed") return false;
     if (!taskManager.requiresFileVerification(task.taskType)) return false;
     if (!task.worktreePath) return false;
+    // SEC-P0.6B-FIX2 : meme principe que canIntegrateTask ci-dessus, jamais
+    // une logique divergente.
+    if (typeof task.branchName !== "string" || !task.branchName.trim()) return false;
     const resolved = projectContext.resolveRunProjectContext(run);
     if (!resolved.ok) return false;
     const projectDir = resolved.context.root;
-    if (path.resolve(task.worktreePath) === path.resolve(projectDir)) return false;
+    if (sameCanonicalPath(task.worktreePath, projectDir)) return false;
     const status = task.integrationStatus || "none";
     if (status !== "awaiting_integration" && status !== "integrating") return false;
     const latestMember = findLatestIntegrationUnitMember(run, task);
@@ -1334,6 +1477,43 @@ function createTeamService(deps) {
       return;
     }
     const dir = task.worktreePath || executionContext.context.root;
+
+    // SEC-P0.6B — fenetre TOCTOU : prepareAndDispatchTask a deja valide ce
+    // worktree AVANT de mettre la tache en file (voir dispatcher.schedule
+    // plus haut), mais du temps reel peut s'ecouler avant que cette
+    // executeTask() soit reellement invoquee (provider occupe par une autre
+    // tache, file d'attente...) — le filesystem/Git peuvent changer entre
+    // les deux (worktree supprime/remplace/reoriente). La validation au
+    // demarrage (init()/prepareAndDispatchTask) n'est donc jamais suffisante
+    // a elle seule : REVALIDATION AUTORITAIRE, ICI, IMMEDIATEMENT AVANT tout
+    // usage reel de `dir` (verrouillage de fichiers, empreinte, et surtout
+    // runOnce ci-dessous) — jamais de confiance dans la validation deja
+    // faite plus haut dans la pile d'appel. Seulement si task.worktreePath
+    // est reellement une claim (sinon `dir` est deja executionContext.context.root,
+    // jamais une valeur a revalider).
+    if (task.worktreePath) {
+      const trust = await validateTaskWorktreeTrust(run, task);
+      if (!trust.ok) {
+        taskManager.forceFail(task, {
+          interrupted: false,
+          recoveryRequired: true,
+          agentNotes: `Le worktree de cette tache n'est plus digne de confiance juste avant l'execution (${trust.detail}) : aucun agent lance (NO TRUSTED WORKTREE -> NO AGENT EXECUTION).`,
+        });
+        agent.status = "error";
+        agent.currentTaskId = null;
+        decisions.logEvent(run.id, "state_task_quarantined", {
+          taskId: task.id,
+          code: stateValidator.REASON_CODES.WORKTREE_UNTRUSTED,
+          reason: trust.detail,
+          applied: true,
+        });
+        persistNow();
+        scheduleReadyTasks(run.id);
+        maybeFinishRun(run.id);
+        return;
+      }
+    }
+
     const lock = fileLocks.acquire(dir, task.id, agent.id, task.files);
     if (!lock.ok) {
       taskManager.forceFail(task, { interrupted: false, agentNotes: lock.error });
@@ -1799,8 +1979,15 @@ function createTeamService(deps) {
   // raison EXPLICITE, journalisee comme decision ET comme evenement —
   // jamais une transition silencieuse. Idempotent : sans effet sur un run
   // deja termine/arrete/en revue.
-  function escalateToHumanReview(run, reason) {
-    if (!ACTIVE_RUN_STATUSES.includes(run.status)) return;
+  // SEC-P0.6A : `force` (jamais utilise par un appelant existant — tous
+  // continuent sans ce 3e argument, comportement identique) permet a
+  // applyStateValidation ci-dessous d'escalader un run dont le CHAMP status
+  // lui-meme est invalide/inconnu (donc absent de ACTIVE_RUN_STATUSES par
+  // construction) : sans ce contournement explicite, un run structurellement
+  // invalide resterait bloque dans un statut illisible au lieu d'etre
+  // clairement marque needs_human_review.
+  function escalateToHumanReview(run, reason, { force = false } = {}) {
+    if (!force && !ACTIVE_RUN_STATUSES.includes(run.status)) return;
     run.status = "needs_human_review";
     run.completedAt = new Date().toISOString();
     for (const agent of agentsForRun(run.id)) {

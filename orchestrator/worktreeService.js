@@ -567,6 +567,78 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
   };
 }
 
+// --- SEC-P0.6B : autorite de confiance d'un worktree AVANT dispatch --------
+//
+// Une valeur persistee comme task.worktreePath est une CLAIM, jamais une
+// preuve : seul le filesystem/Git font autorite au moment de l'utiliser
+// comme cwd d'un agent (voir l'audit SEC-P0.6, section 7.1 — un
+// task.worktreePath trafique/perime pouvait jusqu'ici passer la seule
+// verification "registered" et faire tourner un agent Bash directement sur
+// le vrai dossier du projet). Cette fonction ne fait QUE composer des
+// primitives DEJA existantes — inspectTaskWorktreeGitState ci-dessus (donc
+// confinement sous worktreesRoot avec resolution symlink/jonction, existence
+// disque, autorite Git via "git worktree list --porcelain" execute depuis
+// PROJECTDIR, branche reellement checkoutee, aucun merge/rebase/cherry-pick
+// en cours) — en y ajoutant la SEULE verification qui manquait : le
+// worktree doit etre REELLEMENT DISTINCT du dossier principal du projet.
+// Jamais une deuxieme implementation concurrente de ces controles.
+//
+// Volontairement AUCUNE notion de baseCommit/ancetre ici (baseCommit=null
+// passe a inspectTaskWorktreeGitState) : ce garde-fou autorise ou refuse
+// uniquement un cwd d'execution, il ne juge jamais l'integration Git
+// (P1.5C2, deja gere ailleurs par commitWorktreeChanges/cherryPickIntoMain).
+async function validateWorktreeTrust({ projectDir, worktreePath, branchName, worktreesRoot }) {
+  if (typeof worktreePath !== "string" || !worktreePath) {
+    return { ok: false, code: "WORKTREE_PATH_MISSING" };
+  }
+  if (typeof projectDir !== "string" || !projectDir) {
+    return { ok: false, code: "PROJECT_DIR_INVALID" };
+  }
+
+  // SEC-P0.6B-FIX1 : un worktreePath present sans branchName EXPLOITABLE
+  // (null/absent/vide/uniquement des espaces) ne doit JAMAIS desactiver
+  // silencieusement la verification de branche plus bas — voir l'audit
+  // independant SEC-P0.6B, finding CRITICAL. inspectTaskWorktreeGitState()
+  // (fonction Git generale, PARTAGEE avec commitWorktreeChanges/P1.5C2, ou
+  // aucun appelant existant ne passe jamais une branchName absente
+  // aujourd'hui) n'est PAS modifiee ici : son contrat general reste
+  // "branchName absente = pas de contrainte de branche exprimee par
+  // l'appelant". C'est ICI, a la frontiere de securite P0.6B, que
+  // l'invariant devient OBLIGATOIRE et FAIL-CLOSED — aucun appelant de
+  // validateWorktreeTrust ne peut jamais obtenir {ok:true} pour un
+  // worktreePath present sans fournir une branchName reelle. Verifie AVANT
+  // meme l'egalite avec le project root : peu importe l'ordre reel des
+  // rejets, mais celui-ci ne doit jamais etre contournable en amont.
+  if (typeof branchName !== "string" || !branchName.trim()) {
+    return { ok: false, code: "BRANCH_NAME_MISSING" };
+  }
+
+  // Verification EXPLICITE et directe, AVANT tout le reste : le scenario le
+  // plus critique (voir l'audit) est qu'un worktree trafique pointe
+  // EXACTEMENT vers le dossier principal du projet. Jamais suppose couvert
+  // implicitement par le seul confinement sous worktreesRoot ci-dessous
+  // (qui suffirait deja en pratique, mais defense en profondeur : cette
+  // egalite doit etre rejetee de facon inconditionnelle et lisible,
+  // independamment de toute configuration de worktreesRoot). samePath()
+  // resout deja symlinks/jonctions ET la casse Windows — "..'/traversal et
+  // separateurs sont normalises par path.resolve() en amont dans
+  // realpathOrSelf()/samePath() (voir plus haut dans ce fichier).
+  if (samePath(worktreePath, projectDir)) {
+    return { ok: false, code: "WORKTREE_EQUALS_PROJECT_ROOT" };
+  }
+
+  const inspection = await inspectTaskWorktreeGitState({
+    projectDir,
+    worktreePath,
+    branchName,
+    baseCommit: null,
+    worktreesRoot,
+  });
+  if (!inspection.ok) return inspection;
+
+  return { ok: true, worktreePath: inspection.worktreePath, branch: inspection.branch };
+}
+
 // Cree le commit Dashboard dans un worktree DEJA valide (voir
 // inspectTaskWorktreeGitState ci-dessus, appelee integralement ici — jamais
 // une seconde logique de validation qui pourrait diverger). Message de
@@ -580,8 +652,30 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
 // suivre un chemin hors de cette racine avec cette commande, quel que soit
 // le contenu du disque a cote (verifie par test, voir
 // test/worktreeService.test.js).
+//
+// SEC-P0.6B-FIX2 : commitWorktreeChanges est le POINT D'ENTREE reel vers une
+// mutation Git IRREVERSIBLE (commit, puis cherry-pick vers main via
+// l'appelant) — il doit rester INDEPENDAMMENT sur, meme appele directement
+// (tests, code futur), sans jamais dependre du fait que l'appelant
+// (teamService.integrateOneTask/canIntegrateTask) ait deja verifie quoi que
+// ce soit. C'est pourquoi il commence par validateWorktreeTrust — la MEME
+// primitive authoritative que le garde-fou de dispatch (SEC-P0.6B/FIX1),
+// jamais une deuxieme logique de validation qui pourrait diverger : worktree
+// distinct du project root (canonicalise), confine sous worktreesRoot,
+// reellement enregistre par Git pour CE projet, ET — le point precis du
+// finding CRITICAL de l'audit independant — une branchName REELLEMENT non
+// vide/non-espaces qui doit correspondre exactement a la branche checkoutee.
+// Une branchName absente/null/vide/espaces ne signifie JAMAIS "ne verifie pas
+// la branche" : validateWorktreeTrust la rejette inconditionnellement AVANT
+// que quoi que ce soit ici ne touche a Git en ecriture. Revalide l'etat REEL
+// juste avant le commit (ferme la fenetre TOCTOU entre canIntegrateTask, qui
+// n'est qu'un pre-filtre d'eligibilite, et cette fonction, qui est la vraie
+// frontiere de securite).
 async function commitWorktreeChanges({ projectDir, worktreePath, branchName, baseCommit, taskId, worktreesRoot }) {
   if (!isValidRunOrTaskId(taskId)) return { ok: false, code: "INVALID_TASK_ID" };
+
+  const trust = await validateWorktreeTrust({ projectDir, worktreePath, branchName, worktreesRoot });
+  if (!trust.ok) return trust;
 
   const inspection = await inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot });
   if (!inspection.ok) return inspection;
@@ -762,6 +856,7 @@ module.exports = {
   resolveExecutionDir,
   isValidExecutionDir,
   inspectTaskWorktreeGitState,
+  validateWorktreeTrust,
   commitWorktreeChanges,
   inspectMainIntegrationState,
   cherryPickIntoMain,

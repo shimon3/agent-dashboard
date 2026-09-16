@@ -12,8 +12,19 @@ const DEFAULT_STATE_FILE = path.join(os.homedir(), ".agent-dashboard", "orchestr
 
 const COLLECTIONS = ["projects", "agents", "tasks", "runs", "reviews", "decisions"];
 
+// SEC-P0.6A : marqueur explicite de version du format persiste. Un etat
+// FRAIS (fichier absent, voir loadState ENOENT plus bas) est le SEUL cas ou
+// on pose directement CURRENT_SCHEMA_VERSION — un etat CHARGE depuis un
+// fichier existant ne l'obtient QUE si le fichier le portait deja lui-meme
+// (voir sanitizeState) : jamais invente pour un fichier plus ancien qui ne
+// l'a jamais ecrit. C'est orchestrator/stateValidator.js qui decide ensuite
+// si un schemaVersion absent (0) peut quand meme etre prouve sur, jamais ce
+// module — persistence.js reste volontairement ignorant de ce que "sur"
+// veut dire.
+const CURRENT_SCHEMA_VERSION = 1;
+
 function defaultState() {
-  const state = {};
+  const state = { schemaVersion: CURRENT_SCHEMA_VERSION };
   for (const key of COLLECTIONS) state[key] = [];
   return state;
 }
@@ -26,6 +37,10 @@ function sanitizeState(parsed) {
   const base = defaultState();
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const result = {};
+  // 0 signifie explicitement "version inconnue/anterieure a ce marqueur" —
+  // jamais confondu avec CURRENT_SCHEMA_VERSION, jamais invente au-dela de ce
+  // que le fichier portait reellement.
+  result.schemaVersion = Number.isInteger(parsed.schemaVersion) && parsed.schemaVersion >= 0 ? parsed.schemaVersion : 0;
   for (const key of COLLECTIONS) {
     result[key] = Array.isArray(parsed[key]) ? parsed[key] : base[key];
   }
@@ -83,4 +98,4 @@ function quarantine(file) {
   return { state: defaultState(), recovered: true, corruptPath };
 }
 
-module.exports = { DEFAULT_STATE_FILE, COLLECTIONS, defaultState, sanitizeState, saveState, loadState };
+module.exports = { DEFAULT_STATE_FILE, COLLECTIONS, CURRENT_SCHEMA_VERSION, defaultState, sanitizeState, saveState, loadState };

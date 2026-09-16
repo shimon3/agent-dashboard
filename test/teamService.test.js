@@ -111,6 +111,14 @@ function makeFakeWorktreeService() {
       baseCommit: "0".repeat(40),
     }),
     inspectWorktree: async () => ({ ok: true, registered: true }),
+    // SEC-P0.6B : meme principe que inspectWorktree ci-dessus (voir l'entete
+    // de cette fonction) — ce faux service ne teste jamais l'autorite Git
+    // reelle d'un worktree (containment/branche/distinction avec le project
+    // root), reservee aux tests dedies avec le VRAI worktreeService (voir
+    // test/worktreeTrust*.test.js et la section P1.5B de ce fichier) : fait
+    // confiance sans condition, exactement comme avant l'ajout de ce
+    // garde-fou.
+    validateWorktreeTrust: async () => ({ ok: true }),
   };
 }
 function tempStateFile() {
@@ -3494,6 +3502,14 @@ test("getRunDetail : refuse un run en planning (RUN_NOT_FOUND) — meme si aucun
   const stateFile = tempStateFile();
   const projectId = projectIdFor(projectDir);
   const persistence = require("../orchestrator/persistence");
+  // SEC-P0.6A : projectContext valide REQUIS ici — sinon
+  // stateValidator.validateState() (appele par init(), AVANT ce test)
+  // escaladerait ce run "planning" (actif, sans contexte projet verifiable)
+  // vers needs_human_review, qui EST un TERMINAL_RUN_STATUSES et rendrait ce
+  // test sans objet (getRunDetail le trouverait alors normalement). Ce test
+  // veut specifiquement couvrir le garde-fou TERMINAL_RUN_STATUSES de
+  // getRunDetail lui-meme, pas la validation d'etat restaure.
+  const { captureProjectContext } = require("../orchestrator/projectContext");
   const oldState = persistence.defaultState();
   oldState.runs.push({
     id: "run-planning",
@@ -3504,6 +3520,7 @@ test("getRunDetail : refuse un run en planning (RUN_NOT_FOUND) — meme si aucun
     startedAt: "2026-01-01T00:00:00.000Z",
     completedAt: null,
     remediationCycles: 0,
+    projectContext: captureProjectContext(projectDir).context,
   });
   persistence.saveState(oldState, stateFile);
 

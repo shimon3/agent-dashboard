@@ -66,6 +66,11 @@ function makeFakeWorktreeService() {
       baseCommit: "0".repeat(40),
     }),
     inspectWorktree: async () => ({ ok: true, registered: true }),
+    // SEC-P0.6B : meme principe que inspectWorktree ci-dessus — ce faux
+    // service ne teste jamais l'isolation Git reelle (voir l'entete), donc
+    // fait confiance sans condition, exactement comme avant l'ajout de ce
+    // garde-fou.
+    validateWorktreeTrust: async () => ({ ok: true }),
   };
 }
 
