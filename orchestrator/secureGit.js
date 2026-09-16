@@ -12,6 +12,7 @@ const BLOCKED_ENV_NAMES = new Set([
   "GIT_PAGER", "PAGER", "GIT_TERMINAL_PROMPT",
 ]);
 let emptyGlobalConfigPath;
+let trustedHooksPath;
 
 function getEmptyGlobalConfigPath() {
   if (emptyGlobalConfigPath) return emptyGlobalConfigPath;
@@ -21,6 +22,19 @@ function getEmptyGlobalConfigPath() {
   if (!fs.existsSync(file)) fs.writeFileSync(file, "", { flag: "wx" });
   emptyGlobalConfigPath = file;
   return file;
+}
+
+function getTrustedHooksPath() {
+  if (trustedHooksPath) return trustedHooksPath;
+  const dir = path.join(os.tmpdir(), "agent-dashboard-git", "hooks");
+  fs.mkdirSync(dir, { recursive: true });
+  if (fs.readdirSync(dir).length !== 0) {
+    const error = new Error("Trusted Git hooks directory is not empty");
+    error.category = "secure_git_environment_failed";
+    throw error;
+  }
+  trustedHooksPath = dir;
+  return dir;
 }
 
 function buildSecureGitEnv(parentEnv = process.env) {
@@ -45,6 +59,21 @@ function buildSecureGitEnv(parentEnv = process.env) {
   return env;
 }
 
+function safetyArguments() {
+  return [
+    "-c", `core.hooksPath=${getTrustedHooksPath()}`,
+    "-c", "core.fsmonitor=false",
+    "-c", "commit.gpgSign=false",
+    "-c", "tag.gpgSign=false",
+    "-c", "core.pager=cat",
+    "-c", "pager.status=false",
+    "-c", "pager.diff=false",
+    "-c", "diff.external=",
+    "-c", "credential.helper=",
+    "-c", "core.sshCommand=",
+  ];
+}
+
 function runSecureGit(args, {
   cwd,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -53,9 +82,16 @@ function runSecureGit(args, {
   resolveExecutable = resolveTrustedExecutable,
 } = {}) {
   return new Promise((resolve) => {
+    if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
+      resolve({ code: -1, stdout: "", stderr: "Git arguments must be an array of strings.", category: "git_spawn_failed" });
+      return;
+    }
     let env;
     try {
       env = buildSecureGitEnv(parentEnv);
+      // B1 safety overrides are applied to every invocation. Filter and
+      // attribute execution remains explicitly deferred to SEC-P0.5B2.
+      args = [...safetyArguments(), ...args];
     } catch (error) {
       resolve({ code: -1, stdout: "", stderr: error.message, category: "secure_git_environment_failed" });
       return;
@@ -63,10 +99,6 @@ function runSecureGit(args, {
     const gitPath = resolveExecutable("git", { env, pathEnv: env.PATH });
     if (!gitPath || !path.isAbsolute(gitPath)) {
       resolve({ code: -1, stdout: "", stderr: "Trusted git executable unavailable.", category: "git_spawn_failed" });
-      return;
-    }
-    if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
-      resolve({ code: -1, stdout: "", stderr: "Git arguments must be an array of strings.", category: "git_spawn_failed" });
       return;
     }
     let child;
@@ -96,4 +128,4 @@ function runSecureGit(args, {
   });
 }
 
-module.exports = { DEFAULT_TIMEOUT_MS, BLOCKED_ENV_NAMES, buildSecureGitEnv, runSecureGit };
+module.exports = { DEFAULT_TIMEOUT_MS, BLOCKED_ENV_NAMES, buildSecureGitEnv, getTrustedHooksPath, safetyArguments, runSecureGit };

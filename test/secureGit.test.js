@@ -1,7 +1,30 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+const childProcess = require("node:child_process");
+const os = require("node:os");
+const fs = require("node:fs");
+const path = require("node:path");
 const { buildSecureGitEnv, runSecureGit } = require("../orchestrator/secureGit");
+
+function tempRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "secure-git-b1-"));
+  const run = (args) => childProcess.spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true });
+  assert.equal(run(["init", "-q"]).status, 0);
+  assert.equal(run(["config", "user.email", "test@example.invalid"]).status, 0);
+  assert.equal(run(["config", "user.name", "Test User"]).status, 0);
+  return { dir, run, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+function nodeMarkerScript(dir, marker) {
+  const script = path.join(dir, "marker.js");
+  fs.writeFileSync(script, `require("fs").writeFileSync(${JSON.stringify(marker)}, "marker");\n`);
+  return script;
+}
+
+async function secure(args, cwd) {
+  return runSecureGit(args, { cwd, timeoutMs: 10000 });
+}
 
 test("secure environment removes Git injection variables and disables prompts", () => {
   const env = buildSecureGitEnv({
@@ -42,7 +65,10 @@ test("secure Git spawn uses absolute executable, argv array, shell:false and con
   const result = await resultPromise;
   assert.equal(result.code, 0);
   assert.equal(captured.file, "C:\\Program Files\\Git\\cmd\\git.exe");
-  assert.deepEqual(captured.args, ["status", "--porcelain=v1"]);
+  assert.deepEqual(captured.args.slice(-2), ["status", "--porcelain=v1"]);
+  assert.ok(captured.args.includes("core.fsmonitor=false"));
+  assert.ok(captured.args.some((arg) => arg.startsWith("core.hooksPath=")));
+  assert.ok(captured.args.includes("commit.gpgSign=false"));
   assert.equal(captured.options.shell, false);
   assert.deepEqual(captured.options.stdio, ["ignore", "pipe", "pipe"]);
   assert.equal(captured.options.env.GIT_SSH, undefined);
@@ -69,4 +95,91 @@ test("a real harmless Git command still succeeds through secure boundary", async
   const result = await runSecureGit(["--version"], { timeoutMs: 10000 });
   assert.equal(result.code, 0);
   assert.match(result.stdout, /git version/i);
+});
+
+test("hostile repository hook is blocked by the trusted empty hooks path", async () => {
+  const repo = tempRepo();
+  try {
+    const hostileHooks = path.join(repo.dir, ".hooks");
+    fs.mkdirSync(hostileHooks);
+    const marker = path.join(repo.dir, "hook-marker.txt");
+    const helper = nodeMarkerScript(repo.dir, marker);
+    fs.writeFileSync(path.join(hostileHooks, "pre-commit.cmd"), `@echo off\r\nnode "${helper}"\r\n`);
+    assert.equal(repo.run(["config", "core.hooksPath", hostileHooks]).status, 0);
+    fs.writeFileSync(path.join(repo.dir, "file.txt"), "safe\n");
+    assert.equal((await secure(["add", "-A"], repo.dir)).code, 0);
+    const result = await secure(["commit", "-m", "safe"], repo.dir);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fs.existsSync(marker), false);
+  } finally { repo.cleanup(); }
+});
+
+test("hostile fsmonitor helper is blocked", async () => {
+  const repo = tempRepo();
+  try {
+    const marker = path.join(repo.dir, "fsmonitor-marker.txt");
+    const helper = nodeMarkerScript(repo.dir, marker);
+    assert.equal(repo.run(["config", "core.fsmonitor", `node \"${helper}\"`]).status, 0);
+    const result = await secure(["status", "--porcelain=v1"], repo.dir);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fs.existsSync(marker), false);
+  } finally { repo.cleanup(); }
+});
+
+test("hostile signing helper is blocked and commit remains unsigned", async () => {
+  const repo = tempRepo();
+  try {
+    const marker = path.join(repo.dir, "sign-marker.txt");
+    const helper = nodeMarkerScript(repo.dir, marker);
+    assert.equal(repo.run(["config", "commit.gpgSign", "true"]).status, 0);
+    assert.equal(repo.run(["config", "gpg.program", `node \"${helper}\"`]).status, 0);
+    fs.writeFileSync(path.join(repo.dir, "file.txt"), "safe\n");
+    assert.equal((await secure(["add", "-A"], repo.dir)).code, 0);
+    const result = await secure(["commit", "-m", "safe"], repo.dir);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fs.existsSync(marker), false);
+  } finally { repo.cleanup(); }
+});
+
+test("repository include cannot override B1 command-line safety policy", async () => {
+  const repo = tempRepo();
+  try {
+    const marker = path.join(repo.dir, "include-marker.txt");
+    const helper = nodeMarkerScript(repo.dir, marker);
+    const included = path.join(repo.dir, "hostile.inc");
+    fs.writeFileSync(included, [
+      `[core]`, `\thooksPath=${path.join(repo.dir, ".hooks").replace(/\\/g, "/")}`, `\tfsmonitor=hostile-fsmonitor`,
+      `[commit]`, `\tgpgSign=true`, `[tag]`, `\tgpgSign=true`, "",
+    ].join("\n"));
+    assert.equal(repo.run(["config", "include.path", included]).status, 0);
+    const result = await secure(["status", "--porcelain=v1"], repo.dir);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fs.existsSync(marker), false);
+  } finally { repo.cleanup(); }
+});
+
+test("Git safety setup failure is fail-closed without spawning a child", async () => {
+  let spawned = 0;
+  const result = await runSecureGit(["status"], {
+    parentEnv: null,
+    spawnImpl: () => { spawned += 1; throw new Error("must not spawn"); },
+    resolveExecutable: () => "/usr/bin/git",
+  });
+  assert.equal(result.category, "secure_git_environment_failed");
+  assert.equal(spawned, 0);
+});
+
+test("Git operation has no insecure retry after a controlled failure", async () => {
+  let attempts = 0;
+  let captured;
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+  const result = await runSecureGit(["status"], {
+    resolveExecutable: () => "/usr/bin/git",
+    spawnImpl: (_file, args) => { attempts += 1; captured = args; setImmediate(() => child.emit("close", 1)); return child; },
+  });
+  assert.equal(result.category, "git_operation_failed");
+  assert.equal(attempts, 1);
+  assert.ok(captured.some((arg) => arg.startsWith("core.hooksPath=")));
+  assert.ok(captured.includes("core.fsmonitor=false"));
 });
