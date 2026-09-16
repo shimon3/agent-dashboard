@@ -888,6 +888,7 @@ function createTeamService(deps) {
   // runIntegrationBatch) plutot que de faire confiance a un instantane
   // perime.
   function canIntegrateTask(run, task) {
+    if (run.status !== "executing") return false;
     if (!task || task.runId !== run.id) return false;
     if (task.integrationOwnerTaskId) return false;
     if (task.status !== "completed") return false;
@@ -992,6 +993,9 @@ function createTeamService(deps) {
   // run.status passe a "needs_human_review" : jamais de run "executing" qui
   // attendrait indefiniment une integration qui ne peut plus progresser.
   function failIntegration(run, task, resultLike, { humanReview = false } = {}) {
+    if (["UNSUPPORTED_EXECUTABLE_ATTRIBUTE", "UNSUPPORTED_GIT_LFS_REQUIRED", "ATTRIBUTE_CHECK_FAILED"].includes(resultLike.code)) {
+      humanReview = true;
+    }
     task.integrationStatus = "failed";
     task.integrationError = { code: resultLike.code || "UNKNOWN", message: resultLike.message || null };
     const eventType = humanReview ? "integration_human_review" : "integration_failed";
@@ -1028,18 +1032,20 @@ function createTeamService(deps) {
     if (!restored) {
       task.integrationStatus = "failed";
       task.integrationError = {
-        code: "CHERRY_PICK_ABORT_FAILED",
+        code: abortResult.code === "UNSUPPORTED_EXECUTABLE_ATTRIBUTE" ||
+          abortResult.code === "UNSUPPORTED_GIT_LFS_REQUIRED" ||
+          abortResult.code === "ATTRIBUTE_CHECK_FAILED" ? abortResult.code : "CHERRY_PICK_ABORT_FAILED",
         critical: true,
         message: abortResult.message || null,
       };
-      decisions.logEvent(run.id, "integration_failed", { taskId: task.id, code: "CHERRY_PICK_ABORT_FAILED", critical: true });
+      decisions.logEvent(run.id, "integration_failed", { taskId: task.id, code: task.integrationError.code, critical: true });
       broadcast({ type: "task-update", runId: run.id, task });
       escalateToHumanReview(
         run,
         `Echec critique : impossible de restaurer proprement le depot principal apres un conflit de cherry-pick pour la tache "${task.title}" — intervention manuelle immediate requise, aucune autre reparation automatique ne sera tentee.`
       );
       persistNow();
-      return { integrated: false, taskId: task.id, code: "CHERRY_PICK_ABORT_FAILED", stopBatch: true };
+      return { integrated: false, taskId: task.id, code: task.integrationError.code, stopBatch: true };
     }
 
     task.integrationStatus = "conflict";
@@ -1151,6 +1157,7 @@ function createTeamService(deps) {
   // handleCherryPickFailure) : aucune tentative supplementaire sur ce meme
   // run tant qu'un humain n'a pas repris la main.
   async function runIntegrationBatch(run) {
+    if (run.status !== "executing") return { outcomes: [] };
     const resolved = projectContext.resolveRunProjectContext(run);
     if (!resolved.ok) return { outcomes: [{ integrated: false, code: resolved.code }] };
     const projectDir = resolved.context.root;

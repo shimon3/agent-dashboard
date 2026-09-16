@@ -26,6 +26,11 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { runSecureGit } = require("./secureGit");
+const { inspectGitExecutionAttributes } = require("./gitAttributeGuard");
+
+function guardFailure(guard) {
+  return { ok: false, code: guard.reason, details: guard.details };
+}
 
 const BRANCH_PREFIX = "agent-dashboard";
 // UUID v4 standard (crypto.randomUUID()) : seule forme jamais acceptee pour
@@ -95,6 +100,9 @@ async function inspectRepository(projectDir) {
     return { isGitRepo: false };
   }
 
+  const attributes = await inspectGitExecutionAttributes({ projectDir });
+  if (!attributes.safe) return { isGitRepo: true, attributeGuard: guardFailure(attributes) };
+
   const [toplevelRes, gitDirRes, branchRes, headRes, statusRes] = await Promise.all([
     runGit(["rev-parse", "--show-toplevel"], { cwd: projectDir }),
     runGit(["rev-parse", "--git-dir"], { cwd: projectDir }),
@@ -102,6 +110,7 @@ async function inspectRepository(projectDir) {
     runGit(["rev-parse", "HEAD"], { cwd: projectDir }),
     runGit(["status", "--porcelain=v1"], { cwd: projectDir }),
   ]);
+  if (statusRes.code !== 0) return { isGitRepo: true, attributeGuard: { ok: false, code: "GIT_STATUS_FAILED" } };
 
   const gitDir = gitDirRes.code === 0 ? path.resolve(projectDir, gitDirRes.stdout) : null;
   const detached = branchRes.code !== 0; // pas de ref symbolique -> HEAD detache
@@ -166,6 +175,7 @@ async function inspectRepository(projectDir) {
 // afficher (ex: un rebase EN COURS detache aussi HEAD — signaler
 // REBASE_IN_PROGRESS est plus actionnable que DETACHED_HEAD dans ce cas).
 function evaluateCreateSupport(info) {
+  if (info.attributeGuard) return { supported: false, reason: info.attributeGuard.code };
   if (!info.isGitRepo) return { supported: false, reason: "NOT_GIT_REPOSITORY" };
   if (!info.head) return { supported: false, reason: "NO_HEAD_COMMIT" };
   if (info.mergeInProgress) return { supported: false, reason: "MERGE_IN_PROGRESS" };
@@ -294,6 +304,9 @@ async function createWorktree({ projectDir, projectId, runId, taskId, worktreesR
   const support = evaluateCreateSupport(info);
   if (!support.supported) return { ok: false, code: support.reason };
 
+  const sourceGuard = await inspectGitExecutionAttributes({ projectDir, commitSha: info.head });
+  if (!sourceGuard.safe) return guardFailure(sourceGuard);
+
   const branchName = buildBranchName(runId, taskId);
   if (!branchName || !isValidBranchName(branchName)) return { ok: false, code: "INVALID_BRANCH_NAME" };
 
@@ -309,6 +322,10 @@ async function createWorktree({ projectDir, projectId, runId, taskId, worktreesR
   // Cree uniquement le PARENT du worktree (ex: .../worktrees/<projectId>/<runShort>/)
   // — le dossier final est cree par `git worktree add` lui-meme, jamais par nous.
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+
+  // Recheck the tree and local config immediately before population.
+  const finalGuard = await inspectGitExecutionAttributes({ projectDir, commitSha: info.head });
+  if (!finalGuard.safe) return guardFailure(finalGuard);
 
   // Commit explicite (info.head), jamais le symbole "HEAD" : reproductible
   // et independant d'un changement de HEAD survenant entre l'inspection et
@@ -398,6 +415,9 @@ async function removeWorktree({ projectDir, worktreePath, worktreesRoot }) {
   if (!check.ok) return check;
   if (!check.registered) return { ok: false, code: "NOT_A_REGISTERED_WORKTREE" };
 
+  const guard = await inspectGitExecutionAttributes({ projectDir: resolvedTarget });
+  if (!guard.safe) return guardFailure(guard);
+
   const res = await runGit(["worktree", "remove", resolvedTarget], { cwd: projectDir });
   if (res.code !== 0) {
     return { ok: false, code: "GIT_WORKTREE_REMOVE_FAILED", message: res.stderr || res.stdout };
@@ -482,6 +502,7 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
   if (!registration.existsOnDisk) return { ok: false, code: "WORKTREE_MISSING_ON_DISK" };
 
   const info = await inspectRepository(resolvedWorktreePath);
+  if (info.attributeGuard) return info.attributeGuard;
   if (!info.isGitRepo) return { ok: false, code: "WORKTREE_NOT_GIT" };
 
   // Ordre delibere (meme principe que evaluateCreateSupport, P1.5A) : un
@@ -510,7 +531,10 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
     agentCreatedCommits = commitsSinceBase > 0;
   }
 
+  const statusGuard = await inspectGitExecutionAttributes({ projectDir: resolvedWorktreePath });
+  if (!statusGuard.safe) return guardFailure(statusGuard);
   const statusRes = await runGit(["status", "--porcelain=v1"], { cwd: resolvedWorktreePath });
+  if (statusRes.code !== 0) return { ok: false, code: "GIT_STATUS_FAILED" };
   const lines = statusRes.code === 0 ? statusRes.stdout.split("\n").filter(Boolean) : [];
   let additions = 0;
   let deletions = 0;
@@ -579,6 +603,9 @@ async function commitWorktreeChanges({ projectDir, worktreePath, branchName, bas
     return { ok: true, noChanges: true };
   }
 
+  const addGuard = await inspectGitExecutionAttributes({ projectDir: inspection.worktreePath });
+  if (!addGuard.safe) return guardFailure(addGuard);
+
   const addRes = await runGit(["add", "-A"], { cwd: inspection.worktreePath });
   if (addRes.code !== 0) return { ok: false, code: "GIT_ADD_FAILED", message: addRes.stderr || addRes.stdout };
 
@@ -604,6 +631,7 @@ async function commitWorktreeChanges({ projectDir, worktreePath, branchName, bas
 // une raison de refuser a ce niveau.
 async function inspectMainIntegrationState({ projectDir, expectedBranch }) {
   const info = await inspectRepository(projectDir);
+  if (info.attributeGuard) return info.attributeGuard;
   if (!info.isGitRepo) return { ok: false, code: "NOT_GIT_REPOSITORY" };
   // Ordre delibere, meme principe que evaluateCreateSupport/
   // inspectTaskWorktreeGitState : un merge/rebase/cherry-pick EN COURS
@@ -637,6 +665,13 @@ async function cherryPickIntoMain({ projectDir, commitSha, expectedBranch }) {
   const exists = await runGit(["cat-file", "-e", `${commitSha}^{commit}`], { cwd: projectDir });
   if (exists.code !== 0) return { ok: false, code: "COMMIT_NOT_FOUND" };
 
+  // Cherry-pick can materialize paths from the incoming tree, while the
+  // existing main tree/config can differ from the task worktree.
+  const sourceGuard = await inspectGitExecutionAttributes({ projectDir, commitSha, includeWorkingTreePaths: true });
+  if (!sourceGuard.safe) return guardFailure(sourceGuard);
+  const targetGuard = await inspectGitExecutionAttributes({ projectDir });
+  if (!targetGuard.safe) return guardFailure(targetGuard);
+
   const res = await runGit(["cherry-pick", "-x", commitSha], { cwd: projectDir });
   if (res.code !== 0) {
     const gitDirRes = await runGit(["rev-parse", "--git-dir"], { cwd: projectDir });
@@ -669,9 +704,26 @@ async function abortCherryPick({ projectDir }) {
     return { ok: false, code: "NO_CHERRY_PICK_IN_PROGRESS" };
   }
 
+  // Abort restores worktree files too. Refuse if current attributes or
+  // configuration have become unsafe; recovery then requires human review.
+  const abortGuard = await inspectGitExecutionAttributes({ projectDir });
+  if (!abortGuard.safe) return guardFailure(abortGuard);
+
+  // --abort restores the pre-pick HEAD tree. Its attributes may differ from
+  // the conflicted worktree, and current config may have changed meanwhile.
+  const restoreHead = await runGit(["rev-parse", "HEAD"], { cwd: projectDir });
+  if (restoreHead.code !== 0 || !isValidCommitSha(restoreHead.stdout)) {
+    return { ok: false, code: "ATTRIBUTE_CHECK_FAILED" };
+  }
+  const restoreGuard = await inspectGitExecutionAttributes({ projectDir, commitSha: restoreHead.stdout,
+    includeWorkingTreePaths: true });
+  if (!restoreGuard.safe) return guardFailure(restoreGuard);
+
   const abortRes = await runGit(["cherry-pick", "--abort"], { cwd: projectDir });
 
   const stillPresent = fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"));
+  const restoredGuard = await inspectGitExecutionAttributes({ projectDir });
+  if (!restoredGuard.safe) return guardFailure(restoredGuard);
   const statusRes = await runGit(["status", "--porcelain=v1"], { cwd: projectDir });
   const mainClean = statusRes.code === 0 && statusRes.stdout.trim() === "";
   const headRes = await runGit(["rev-parse", "HEAD"], { cwd: projectDir });

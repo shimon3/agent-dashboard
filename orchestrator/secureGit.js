@@ -2,6 +2,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const spawn = require("cross-spawn");
+const { StringDecoder } = require("string_decoder");
 const { resolveTrustedExecutable } = require("./execResolver");
 
 const DEFAULT_TIMEOUT_MS = 120000;
@@ -76,6 +77,8 @@ function safetyArguments() {
 
 function runSecureGit(args, {
   cwd,
+  input,
+  preserveStdout = false,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   parentEnv = process.env,
   spawnImpl = spawn,
@@ -84,6 +87,10 @@ function runSecureGit(args, {
   return new Promise((resolve) => {
     if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
       resolve({ code: -1, stdout: "", stderr: "Git arguments must be an array of strings.", category: "git_spawn_failed" });
+      return;
+    }
+    if (input !== undefined && typeof input !== "string") {
+      resolve({ code: -1, stdout: "", stderr: "Invalid Git input.", category: "git_spawn_failed" });
       return;
     }
     let env;
@@ -103,13 +110,15 @@ function runSecureGit(args, {
     }
     let child;
     try {
-      child = spawnImpl(gitPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: false });
+      child = spawnImpl(gitPath, args, { cwd, env, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], shell: false });
     } catch (error) {
       resolve({ code: -1, stdout: "", stderr: error.message, category: "git_spawn_failed" });
       return;
     }
     let stdout = "";
     let stderr = "";
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let settled = false;
     const finish = (result) => {
       if (settled) return;
@@ -121,9 +130,17 @@ function runSecureGit(args, {
       try { child.kill(); } catch {}
       finish({ code: -1, stdout, stderr, category: "git_timeout" });
     }, timeoutMs);
-    child.stdout?.on("data", (data) => { stdout += data.toString(); });
-    child.stderr?.on("data", (data) => { stderr += data.toString(); });
-    child.on("close", (code) => finish({ code, stdout: stdout.trim(), stderr: stderr.trim(), category: code === 0 ? null : "git_operation_failed" }));
+    child.stdout?.on("data", (data) => { stdout += stdoutDecoder.write(data); });
+    child.stderr?.on("data", (data) => { stderr += stderrDecoder.write(data); });
+    if (input !== undefined) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    }
+    child.on("close", (code) => {
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
+      finish({ code, stdout: preserveStdout ? stdout : stdout.trim(), stderr: stderr.trim(), category: code === 0 ? null : "git_operation_failed" });
+    });
     child.on("error", (error) => finish({ code: -1, stdout, stderr: error.message, category: "git_spawn_failed" }));
   });
 }
