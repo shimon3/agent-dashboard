@@ -26,6 +26,7 @@ const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
 const worktreeService = require("./orchestrator/worktreeService");
 const { resolveTrustedExecutable } = require("./orchestrator/execResolver");
+const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -219,11 +220,11 @@ const AGENT_COMMANDS = {
   // -c (accepte aussi bien par `exec` que par `exec resume`) plutot que par
   // le raccourci -s/--sandbox, qui n'existe que sur `exec` et fait echouer
   // `exec resume` ("unexpected argument").
-  codex: (prompt, _tools, continueSession) => [
+  codex: (prompt, capabilities, continueSession) => [
     "codex",
     continueSession
-      ? ["exec", "resume", "--last", "-c", "sandbox_mode=\"workspace-write\"", "--skip-git-repo-check", prompt]
-      : ["exec", "-c", "sandbox_mode=\"workspace-write\"", "--skip-git-repo-check", prompt],
+      ? ["exec", "resume", "--last", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", prompt]
+      : ["exec", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", prompt],
   ],
 };
 
@@ -741,9 +742,24 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       effectivePrompt = `Lis le fichier ${promptFile} (encodage utf-8) : il contient ta tache ou le message a traiter. Traite-le comme si on te l'avait ecrit directement, et reponds en consequence, sans recopier le contenu du fichier.`;
     }
 
-    const toolsWithRead = tools && tools.split(",").includes("Read") ? tools : `Read${tools ? "," + tools : ""}`;
+    const requestedPermissions = typeof tools === "string"
+      ? tools.split(",").map((p) => p.trim()).filter(Boolean)
+      : [];
+    const capabilities = resolveProviderCapabilities(cliAgent, requestedPermissions);
+    if (capabilities.compatible === false || (cliAgent === "codex" && !capabilities.sandboxMode)) {
+      if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
+      resolve({ code: -1, output: "", error: `Permissions incompatibles avec le provider ${cliAgent}.` });
+      return;
+    }
+    const toolsWithRead = capabilities.effective.includes("Read")
+      ? capabilities.effective.join(",")
+      : `Read${capabilities.effective.length ? "," + capabilities.effective.join(",") : ""}`;
 
-    const [cmd, args] = AGENT_COMMANDS[cliAgent](effectivePrompt, toolsWithRead, !!continueSession);
+    const [cmd, args] = AGENT_COMMANDS[cliAgent](
+      effectivePrompt,
+      cliAgent === "codex" ? capabilities : toolsWithRead,
+      !!continueSession
+    );
     // SEC-P0.1 : executionDir (cwd ci-dessous) peut etre un worktree isole
     // (voir P1.5) DANS le dossier de projet de l'utilisateur — jamais de
     // confiance au meme titre que PATH (voir execResolver.js). cwd continue

@@ -38,6 +38,28 @@ test("validateTeamProposal accepte une proposition valide", () => {
   assert.equal(result.value.tasks.length, 2);
 });
 
+test("SEC-P0.2 : le planner ne peut pas depasser le plafond security-reviewer", () => {
+  const proposal = {
+    complexity: "simple",
+    agents: [{ id: "a1", role: "security-reviewer", provider: "claude", permissions: ["Read", "Write", "Edit", "Bash"] }],
+    tasks: [{ id: "t1", title: "Revue", assignedAgentId: "a1", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.agents[0].permissions, ["Read"]);
+});
+
+test("SEC-P0.2 : un role inconnu explicite sans permission effective est vide", () => {
+  const proposal = {
+    complexity: "simple",
+    agents: [{ id: "a1", role: "invented-role", provider: "codex", permissions: ["Bash", "Write"] }],
+    tasks: [{ id: "t1", title: "Analyse", assignedAgentId: "a1", dependencies: [], files: [] }],
+  };
+  const result = validateTeamProposal(JSON.stringify(proposal));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.agents[0].permissions, []);
+});
+
 test("validateTeamProposal rejette un provider inconnu", () => {
   const bad = { ...VALID_PROPOSAL, agents: [{ id: "a1", role: "backend", provider: "gpt4" }] };
   const result = validateTeamProposal(JSON.stringify(bad));

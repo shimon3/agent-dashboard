@@ -47,14 +47,15 @@ test("sanitizePermissions ignore les valeurs inconnues venues du LLM", () => {
   assert.deepEqual(cleaned, ["Read", "Bash"]);
 });
 
-test("sanitizePermissions retombe sur les defauts du role si tout est invalide", () => {
+test("sanitizePermissions ferme l'acces si tout est explicitement invalide", () => {
   const cleaned = sanitizePermissions(["DropDatabase"], "qa");
-  assert.deepEqual(cleaned, permissionsForRole("qa"));
+  assert.deepEqual(cleaned, []);
 });
 
-test("resolveProviderCapabilities signale la limite Codex Read+Bash sans Write", () => {
-  const { sandboxNote } = resolveProviderCapabilities("codex", ["Read", "Bash"]);
-  assert.match(sandboxNote, /workspace-write/);
+test("resolveProviderCapabilities garde Codex Read+Bash en read-only", () => {
+  const capabilities = resolveProviderCapabilities("codex", ["Read", "Bash"]);
+  assert.equal(capabilities.sandboxMode, "read-only");
+  assert.deepEqual(capabilities.effective, ["Read", "Bash"]);
 });
 
 test("resolveProviderCapabilities ne signale rien pour Claude (permissions independantes)", () => {
@@ -88,4 +89,31 @@ test("disableAgent marque le statut et la date de desactivation", () => {
   disableAgent(agent);
   assert.equal(agent.status, "stopped");
   assert.ok(agent.disabledAt);
+});
+
+test("SEC-P0.2 : security-reviewer ne peut pas depasser son plafond", () => {
+  assert.deepEqual(sanitizePermissions(["Read", "Write", "Edit", "Bash"], "security-reviewer"), ["Read"]);
+});
+
+test("SEC-P0.2 : un role inconnu explicitement prive reste vide", () => {
+  assert.deepEqual(sanitizePermissions(["Bash", "Write"], "role-invente"), []);
+});
+
+test("SEC-P0.2 : QA conserve uniquement son plafond Read+Bash", () => {
+  assert.deepEqual(sanitizePermissions(["Read", "Write", "Edit", "Bash"], "qa"), ["Read", "Bash"]);
+});
+
+test("SEC-P0.2 : developer conserve ses permissions legitimes", () => {
+  assert.deepEqual(sanitizePermissions(["Read", "Write", "Edit", "Bash"], "developer"), ["Read", "Write", "Edit", "Bash"]);
+});
+
+test("SEC-P0.2 : Codex writable seulement si Write/Edit sont effectifs", () => {
+  assert.equal(resolveProviderCapabilities("codex", ["Read"]).sandboxMode, "read-only");
+  assert.equal(resolveProviderCapabilities("codex", ["Read", "Write"]).sandboxMode, "workspace-write");
+});
+
+test("SEC-P0.2 : undefined signifie absence, null et [] sont explicites", () => {
+  assert.deepEqual(sanitizePermissions(undefined, "developer"), permissionsForRole("developer"));
+  assert.deepEqual(sanitizePermissions(null, "developer"), []);
+  assert.deepEqual(sanitizePermissions([], "developer"), []);
 });

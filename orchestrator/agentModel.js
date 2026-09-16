@@ -69,9 +69,11 @@ function permissionsForRole(role) {
 // que les valeurs reconnues, et retombe sur les permissions par defaut du
 // role si la liste fournie est vide ou entierement invalide.
 function sanitizePermissions(requested, role) {
-  if (!Array.isArray(requested)) return permissionsForRole(role);
+  const ceiling = permissionsForRole(role);
+  if (requested === undefined) return [...ceiling];
+  if (!Array.isArray(requested)) return [];
   const cleaned = requested.filter((p) => ALL_PERMISSIONS.includes(p));
-  return cleaned.length ? cleaned : permissionsForRole(role);
+  return cleaned.filter((p) => ceiling.includes(p));
 }
 
 // Codex n'expose que 2 niveaux de sandbox (read-only / workspace-write), pas
@@ -84,18 +86,19 @@ function sanitizePermissions(requested, role) {
 // afficher cette note plutot que de pretendre que "Read+Bash uniquement" est
 // applique tel quel pour Codex.
 function resolveProviderCapabilities(provider, permissions) {
+  const effective = Array.isArray(permissions)
+    ? [...new Set(permissions.filter((p) => ALL_PERMISSIONS.includes(p)))]
+    : [];
   if (provider === "codex") {
-    const needsWrite = permissions.includes("Write") || permissions.includes("Edit");
-    const needsBash = permissions.includes("Bash");
-    if (needsBash && !needsWrite) {
-      return {
-        effective: permissions,
-        sandboxNote:
-          "Codex n'a pas de mode 'lecture + execution sans ecriture' distinct : le bac a sable sera 'workspace-write' des que Bash est demande, meme sans Write/Edit explicite.",
-      };
-    }
+    const needsWrite = effective.includes("Write") || effective.includes("Edit");
+    return {
+      effective,
+      sandboxMode: needsWrite ? "workspace-write" : "read-only",
+      sandboxNote: null,
+    };
   }
-  return { effective: permissions, sandboxNote: null };
+  if (provider === "claude") return { effective, sandboxMode: null, sandboxNote: null };
+  return { effective, sandboxMode: null, sandboxNote: null, compatible: false };
 }
 
 // P1.4 (failover) : les permissions viennent du ROLE, jamais du provider
@@ -106,7 +109,11 @@ function resolveProviderCapabilities(provider, permissions) {
 // d'extension nomme pour un futur role qui exigerait une capacite propre a
 // un seul provider — pas parce qu'un tel cas existe deja.
 function isProviderCompatible(role, permissions, targetProvider) {
-  return isValidProvider(targetProvider);
+  if (!isValidProvider(targetProvider)) return false;
+  const ceiling = permissionsForRole(role);
+  const effective = sanitizePermissions(permissions, role).filter((p) => ceiling.includes(p));
+  const capabilities = resolveProviderCapabilities(targetProvider, effective);
+  return capabilities.compatible !== false;
 }
 
 function createAgent({ name, role, provider, objective, permissions, projectId, runId, parentAgentId = null }) {

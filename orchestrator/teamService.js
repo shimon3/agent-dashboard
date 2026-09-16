@@ -1266,6 +1266,20 @@ function createTeamService(deps) {
   }
 
   async function executeTask(run, task, agent) {
+    // SEC-P0.2 : l'etat de permission persiste est revalide au dernier point
+    // avant dispatch, afin qu'aucun planner/failover/retry ne puisse elargir
+    // les droits au-dela du plafond statique du role.
+    agent.permissions = agentModel.sanitizePermissions(agent.permissions, agent.role);
+    if (!agent.permissions.length) {
+      blockTaskForReason(
+        run,
+        task,
+        agent,
+        "Aucune permission effective autorisee pour la politique demandee.",
+        "permissions_empty_intersection"
+      );
+      return;
+    }
     taskManager.transition(task, "working");
     agent.status = "working";
     agent.currentTaskId = task.id;

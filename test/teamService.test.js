@@ -171,13 +171,13 @@ const COMPLEX_PROPOSAL = JSON.stringify({
   ],
 });
 
-function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"], taskType, acceptanceCriteria } = {}) {
+function buildSingleTaskProposal({ role = "backend", provider = "codex", files = ["out.txt"], taskType, acceptanceCriteria, permissions } = {}) {
   const task = { id: "t1", title: "Ecrire out.txt", assignedAgentId: "a1", dependencies: [], files };
   if (taskType !== undefined) task.taskType = taskType; // omis => teste le repli sans taskType (retro-compat)
   if (acceptanceCriteria !== undefined) task.acceptanceCriteria = acceptanceCriteria; // omis => [] (QA Guard 2 inactif, retro-compat)
   return JSON.stringify({
     complexity: "simple",
-    agents: [{ id: "a1", role, provider }],
+    agents: [{ id: "a1", role, provider, ...(permissions === undefined ? {} : { permissions }) }],
     tasks: [task],
   });
 }
@@ -266,6 +266,24 @@ test("analyze accepte un objectif complexe avec plusieurs agents/providers", asy
   assert.equal(result.proposal.complexity, "complex");
   assert.equal(result.proposal.agents.length, 2);
   assert.deepEqual(result.proposal.agents.map((a) => a.provider).sort(), ["claude", "codex"]);
+});
+
+test("SEC-P0.2 : intersection vide bloque avant tout dispatch provider", async () => {
+  for (const [role, permissions] of [["developer", ["Invalid"]], ["security-reviewer", ["Write"]], ["qa", ["Write"]]]) {
+    const runOnce = makeQueuedRunOnce([async () => ({
+      code: 0,
+      output: buildSingleTaskProposal({ role, provider: "claude", files: [], taskType: "verify", permissions }),
+    })]);
+    const service = createTeamService(baseDeps({ runOnce }));
+    const proposal = await service.analyze({ goal: "verifie" });
+    service.start({ proposalId: proposal.proposalId });
+    await settle(8);
+    const state = service.getState();
+    assert.deepEqual(state.agents[0].permissions, []);
+    assert.equal(runOnce.calls.length, 1);
+    assert.equal(state.tasks[0].status, "blocked");
+    assert.equal(state.tasks[0].result.blockedReason, "permissions_empty_intersection");
+  }
 });
 
 // --- start --------------------------------------------------------------
@@ -3572,6 +3590,25 @@ test("P1.4 : un incident structurel (code -1) declenche une bascule vers l'autre
 
   // Un failover reussi ne doit JAMAIS produire de task_failed artificiel.
   assert.equal(state.decisions.filter((e) => e.type === "task_failed").length, 0);
+});
+
+test("SEC-P0.2 : un failover conserve les permissions Read-only", async () => {
+  const projectDir = tempProjectDir();
+  const proposal = buildSingleTaskProposal({ role: "security-reviewer", provider: "claude", files: [], taskType: "verify" });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: -1, output: "", error: "spawn ENOENT" }),
+    async () => ({ code: 0, output: '{"taskResult":{"verdict":"passed","summary":"ok","checks":[]}}' }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "verification" });
+  service.start({ proposalId: p.proposalId });
+  await settle(12);
+  const state = service.getState();
+  assert.equal(state.tasks[0].status, "completed");
+  assert.deepEqual(state.agents[0].permissions, ["Read"]);
+  assert.equal(runOnce.calls[1].tools, "Read");
+  assert.equal(runOnce.calls[2].tools, "Read");
 });
 
 test("P1.4 : un verdict structure 'failed' (echec de contenu) ne declenche jamais de bascule", async () => {
