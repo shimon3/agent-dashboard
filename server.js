@@ -1505,16 +1505,46 @@ app.post("/api/stop-all", (req, res) => {
 // exposerait un controle total de la machine a n'importe quel autre appareil
 // du meme reseau (wifi partage, reseau d'entreprise...). On restreint donc
 // explicitement a 127.0.0.1.
-const serverReady = new Promise((resolve) => server.listen(PORT, "127.0.0.1", () => {
-  console.log(`Agent Dashboard sur http://localhost:${PORT}`);
-  console.log(`Dossier de projet actuel: ${projectDir}`);
-  if (projectUnavailable) {
-    console.log(`Attention : le dernier projet actif est introuvable (${projectUnavailable.path}) — en attente d'un nouveau choix.`);
-  }
-  const browserCode = localAuth.createBootstrap();
-  console.log(`Code de jumelage navigateur (valable 5 minutes) : ${browserCode}`);
-  resolve(server);
-}));
+//
+// SEC-P1.6 : `server` est un EventEmitter — sans ce handler, une erreur de
+// listen() (ex: EADDRINUSE si le port est deja pris par une autre instance
+// d'Agent Dashboard deja lancee) est un evenement 'error' JAMAIS ecoute, que
+// Node relance alors en exception non interceptee : ca plante tout le
+// process, y compris le process Electron principal qui a require() ce
+// module directement (voir main.js) — avant meme que le .catch() pose sur
+// serverReady par l'appelant ait la moindre chance de s'executer. On la
+// transforme ici en simple rejet de cette promesse, deja gere proprement par
+// main.js (dialog.showErrorBox + app.quit()).
+let serverListenSettled = false;
+const serverReady = new Promise((resolve, reject) => {
+  server.on("error", (err) => {
+    if (serverListenSettled) return;
+    serverListenSettled = true;
+    reject(err);
+  });
+  server.listen(PORT, "127.0.0.1", () => {
+    if (serverListenSettled) return;
+    serverListenSettled = true;
+    console.log(`Agent Dashboard sur http://localhost:${PORT}`);
+    console.log(`Dossier de projet actuel: ${projectDir}`);
+    if (projectUnavailable) {
+      console.log(`Attention : le dernier projet actif est introuvable (${projectUnavailable.path}) — en attente d'un nouveau choix.`);
+    }
+    const browserCode = localAuth.createBootstrap();
+    console.log(`Code de jumelage navigateur (valable 5 minutes) : ${browserCode}`);
+    resolve(server);
+  });
+});
+// Filet de securite pour l'usage web pur (`npm start`, sans Electron pour
+// consommer cette promesse) : Node termine le process sur un rejet de
+// promesse jamais observe (unhandledRejection) depuis Node 15 — ce .catch()
+// ne fait qu'ajouter un message clair avant cette fin de process deja
+// inevitable (deux serveurs ne peuvent de toute facon pas partager le meme
+// port). N'empeche jamais main.js d'observer independamment ce meme rejet
+// (une promesse peut avoir plusieurs consommateurs .then()/.catch()).
+serverReady.catch((err) => {
+  console.error(`Agent Dashboard : impossible de demarrer le serveur local (${err.message}).`);
+});
 
 // Trusted Electron main-process hook. This is intentionally not an HTTP route:
 // only code that already loaded this server module can request a session.
@@ -1522,4 +1552,14 @@ function createElectronSession() {
   return localAuth.createSession("electron");
 }
 
-module.exports = { app, server, serverReady, createElectronSession, localAuth, SESSION_COOKIE };
+// Arret propre reutilisable par un appelant EN PROCESS (voir main.js, avant
+// app.quit()) : reutilise EXACTEMENT la meme logique que POST /api/stop-all
+// (teamService.stopAll) — jamais une deuxieme implementation qui pourrait
+// diverger. Tue tout sous-processus claude/codex encore vivant (currentChild,
+// partage par reference avec le mode classique maitre/esclave, voir plus
+// haut), vide la file du dispatcher, interrompt les runs Equipe actifs.
+function stopAllChildren() {
+  return teamService.stopAll({ requestId: crypto.randomUUID() });
+}
+
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, localAuth, SESSION_COOKIE };
