@@ -172,10 +172,20 @@ wss.on("connection", (ws) => {
 let workspaceState = workspaceService.loadState();
 let projectUnavailable = null;
 let projectDir = process.cwd();
+// HIST-V1A : distingue une VRAIE restauration (l'utilisateur avait deja
+// choisi ce dossier, il est toujours valide) du simple repli process.cwd()
+// (aucun projet jamais choisi, ou dernier projet actif introuvable) — seul
+// le premier cas doit enregistrer une ouverture dans le registre de projets
+// (voir l'appel a teamService.registerProjectOpen plus bas, apres
+// teamService.init() : teamService n'existe pas encore a ce point du
+// fichier). Jamais process.cwd() lui-meme, qui n'est pas un choix reel de
+// l'utilisateur et polluerait le registre.
+let restoredActiveProject = false;
 if (workspaceState.activeProjectPath) {
   const restored = workspaceService.validateProjectPath(workspaceState.activeProjectPath);
   if (restored.ok) {
     projectDir = restored.path;
+    restoredActiveProject = true;
   } else {
     projectUnavailable = { path: workspaceState.activeProjectPath };
   }
@@ -573,6 +583,14 @@ app.post("/api/config", (req, res) => {
   const previousProjectDir = projectDir;
   projectDir = attempt.path;
   projectUnavailable = null;
+  // HIST-V1A : enregistre cette ouverture explicite dans le registre de
+  // projets (state.projects) — chemin deja valide par attemptProjectSwitch
+  // ci-dessus, teamService deja pret (cette route ne peut s'executer
+  // qu'apres teamService.init(), voir l'ordre du fichier). N'a AUCUN rapport
+  // avec workspaceState/recentProjects juste en dessous : deux registres
+  // distincts (voir l'audit "Workspace History Discovery" section 3), aucun
+  // des deux ne remplace l'autre.
+  teamService.registerProjectOpen(projectDir);
   startWatcher(projectDir);
   // Cliquer sur "Utiliser" repart sur une session neuve pour ce dossier :
   // --continue / resume est scope par dossier de toute facon, et ca donne un
@@ -1237,6 +1255,15 @@ const teamService = createTeamService({
 // Recharge l'etat persiste et reconcilie toute tache restee "working" d'un
 // serveur precedent (aucun processus CLI n'est plus reellement en vie).
 teamService.init();
+// HIST-V1A : enregistre l'ouverture du projet restaure au demarrage (voir
+// `restoredActiveProject` plus haut) — DOIT venir apres teamService.init()
+// (state.projects n'existe/n'est charge qu'a partir de la, teamService
+// n'existait meme pas encore au moment ou projectDir a ete restaure). Jamais
+// appele pour le repli process.cwd() (restoredActiveProject reste false dans
+// ce cas).
+if (restoredActiveProject) {
+  teamService.registerProjectOpen(projectDir);
+}
 
 // Reports V1 : couche de lecture seule au-dessus de teamService, aucun
 // nouvel etat (voir orchestrator/reportService.js).

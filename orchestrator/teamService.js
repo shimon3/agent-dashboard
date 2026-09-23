@@ -22,6 +22,7 @@ const { createDispatcher } = require("./dispatcher");
 const defaultWorktreeService = require("./worktreeService");
 const projectContext = require("./projectContext");
 const stateValidator = require("./stateValidator");
+const projectRegistry = require("./projectRegistry");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -381,9 +382,70 @@ function createTeamService(deps) {
       escalateToHumanReview(run, `Etat restaure invalide (${code}:${reason}) : revue humaine requise avant toute reprise.`, { force: true });
       decisions.logEvent(typeof run?.id === "string" ? run.id : null, "state_run_quarantined", { code, reason });
     }
-    if (validation.invalidTasks.length || validation.invalidAgents.length || validation.invalidRuns.length || validation.legacy) {
+    // HIST-V1A : un enregistrement projects[] invalide n'a pas d'equivalent
+    // forceFail/disableAgent/escalateToHumanReview (un projet ne participe
+    // jamais a une planification/execution) — la SEULE consequence sure est
+    // de ne jamais l'exposer via le registre : retire de state.projects,
+    // jamais reecrit/reendevine (voir stateValidator.validateProjectShape,
+    // "jamais recalcule/corrige ici"). Le champ malforme original reste
+    // journalise (code/reason) pour diagnostic, jamais silencieusement perdu.
+    if (validation.invalidProjects && validation.invalidProjects.length) {
+      const invalidSet = new Set(validation.invalidProjects.map(({ project }) => project));
+      state.projects = state.projects.filter((p) => !invalidSet.has(p));
+      for (const { project, code, reason } of validation.invalidProjects) {
+        decisions.logEvent(null, "state_project_quarantined", {
+          projectId: typeof project?.projectId === "string" ? project.projectId : null,
+          code,
+          reason,
+        });
+      }
+    }
+    if (
+      validation.invalidTasks.length ||
+      validation.invalidAgents.length ||
+      validation.invalidRuns.length ||
+      (validation.invalidProjects && validation.invalidProjects.length) ||
+      validation.legacy
+    ) {
       persistNow();
     }
+  }
+
+  // HIST-V1A : POINT D'ENTREE UNIQUE pour enregistrer l'ouverture reelle d'un
+  // projet dans le registre persiste (state.projects) — jamais une deuxieme
+  // facon d'ecrire dans cette collection. Toute la decision (nouveau vs
+  // reouverture, calcul du projectId canonique) vit dans
+  // orchestrator/projectRegistry.js (module pur, teste isolement) ; cette
+  // fonction ne fait qu'appliquer le resultat a state et persister, exactement
+  // comme pour toute autre mutation de ce fichier. Appelee par server.js aux
+  // DEUX points ou projectDir change reellement pour de bon (switch explicite
+  // /api/config, restauration au demarrage APRES teamService.init()) — jamais
+  // pour le repli process.cwd() quand aucun projet n'a jamais ete choisi ou
+  // que le dernier projet actif est introuvable (voir server.js).
+  //
+  // Echoue silencieusement (jamais une exception qui romprait le flux
+  // appelant, dont la responsabilite reelle — changer/restaurer projectDir —
+  // est deja accomplie avant cet appel) : meme principe de robustesse que
+  // persistNow() plus haut. `dir` invalide/introuvable => rien n'est
+  // enregistre, jamais un projet devine pour un chemin qu'on ne peut pas
+  // resoudre reellement.
+  function registerProjectOpen(dir, now = Date.now()) {
+    const result = projectRegistry.registerProjectOpen(state.projects, dir, now);
+    if (!result.ok) {
+      logDebug("error", `Registre de projets : ouverture non enregistree (${result.code}).`);
+      return null;
+    }
+    state.projects = result.projects;
+    persistNow();
+    return result.projectId;
+  }
+
+  // Lecture seule — copie defensive (jamais la reference interne de state.projects,
+  // pour qu'un appelant ne puisse jamais muter le registre en dehors de
+  // registerProjectOpen). Ordre non garanti : un appelant qui a besoin d'un
+  // ordre precis (le plus recent d'abord, etc.) trie lui-meme.
+  function getProjects() {
+    return state.projects.map((p) => ({ ...p }));
   }
 
   function findAgent(agentId) {
@@ -3047,6 +3109,9 @@ function createTeamService(deps) {
     retryTask,
     stopAll,
     requestAgent,
+    // HIST-V1A : registre de projets (voir orchestrator/projectRegistry.js).
+    registerProjectOpen,
+    getProjects,
     // Expose pour l'inspection dans les tests uniquement.
     _dispatcher: dispatcher,
     _attemptIntegrations: attemptIntegrations,

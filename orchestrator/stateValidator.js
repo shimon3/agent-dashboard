@@ -139,6 +139,36 @@ function validateTaskShape(task) {
   return OK;
 }
 
+// HIST-V1A : validation de FORME + coherence interne d'un enregistrement
+// projects[] — jamais une resolution disque (pas de fs.realpathSync ici,
+// contrairement a validateRunProjectContext plus bas) : un dossier de projet
+// deplace/supprime depuis l'ecriture de cet enregistrement ne doit JAMAIS le
+// faire mettre en quarantaine (voir la discussion V1 "missing/moved
+// project" — la joignabilite est une question de LECTURE, jamais de
+// validite structurelle). Seule la coherence INTERNE est verifiee : le
+// projectId enregistre doit correspondre exactement a
+// projectContext.computeProjectId(SON PROPRE path stocke) — un ecart ne peut
+// venir que d'un JSON trafique/corrompu, jamais d'un dossier deplace (deplacer
+// un dossier ne change ni le path ni le projectId DEJA enregistres, seule une
+// PROCHAINE ouverture recalculerait un projectId different pour le nouveau
+// chemin — voir projectRegistry.registerProjectOpen).
+function validateProjectShape(project) {
+  if (!project || typeof project !== "object" || Array.isArray(project)) return issue(REASON_CODES.SCHEMA_INVALID, "project_not_object");
+  if (!isNonEmptyString(project.projectId)) return issue(REASON_CODES.SCHEMA_INVALID, "project_projectId");
+  if (!isNonEmptyString(project.path)) return issue(REASON_CODES.SCHEMA_INVALID, "project_path");
+  if (!isNonEmptyString(project.displayName)) return issue(REASON_CODES.SCHEMA_INVALID, "project_displayName");
+  if (!isNonEmptyString(project.firstOpenedAt)) return issue(REASON_CODES.SCHEMA_INVALID, "project_firstOpenedAt");
+  if (!isNonEmptyString(project.lastOpenedAt)) return issue(REASON_CODES.SCHEMA_INVALID, "project_lastOpenedAt");
+  // Jamais recalcule/corrige ici : une incoherence est DETECTEE, jamais
+  // reparee (voir l'entete du fichier — ce module decide, teamService.js
+  // applique la consequence, toujours une quarantaine, jamais une reecriture
+  // silencieuse d'un champ qui deviendrait une identite devinee).
+  if (projectContext.computeProjectId(project.path) !== project.projectId) {
+    return issue(REASON_CODES.PROJECT_CONTEXT_INVALID, "project_projectId_mismatch");
+  }
+  return OK;
+}
+
 function validateRunShape(run, { activeRunStatuses, terminalRunStatuses }) {
   if (!run || typeof run !== "object" || Array.isArray(run)) return issue(REASON_CODES.SCHEMA_INVALID, "run_not_object");
   if (!isNonEmptyString(run.id)) return issue(REASON_CODES.SCHEMA_INVALID, "run_id");
@@ -284,6 +314,7 @@ function validateState(state, options = {}) {
   const runs = Array.isArray(state.runs) ? state.runs : [];
   const tasks = Array.isArray(state.tasks) ? state.tasks : [];
   const agents = Array.isArray(state.agents) ? state.agents : [];
+  const projects = Array.isArray(state.projects) ? state.projects : [];
 
   // 0 = jamais ecrit par une version qui posait ce marqueur (voir
   // persistence.sanitizeState) : traite comme "legacy", jamais comme
@@ -294,6 +325,7 @@ function validateState(state, options = {}) {
   const invalidRuns = new Map(); // objet run (reference) -> issue
   const invalidTasks = new Map();
   const invalidAgents = new Map();
+  const invalidProjects = new Map();
 
   function markRun(run, iss) {
     if (run && !invalidRuns.has(run)) invalidRuns.set(run, iss);
@@ -303,6 +335,9 @@ function validateState(state, options = {}) {
   }
   function markAgent(agent, iss) {
     if (agent && !invalidAgents.has(agent)) invalidAgents.set(agent, iss);
+  }
+  function markProject(project, iss) {
+    if (project && !invalidProjects.has(project)) invalidProjects.set(project, iss);
   }
 
   // 1) Forme + contexte projet de chaque run — UNIQUEMENT pour les runs qui
@@ -344,6 +379,31 @@ function validateState(state, options = {}) {
     if (!relevant) continue;
     const shape = validateAgentShape(agent);
     if (!shape.ok) markAgent(agent, shape);
+  }
+
+  // HIST-V1A : forme + coherence de chaque enregistrement projects[] —
+  // TOUJOURS verifie (pas de notion de "schedulable" pour un registre pur,
+  // contrairement aux runs/taches/agents ci-dessus : un projet ne participe
+  // jamais a l'ordonnancement). Un projectId duplique est egalement une
+  // incoherence structurelle (deux enregistrements pretendant etre le meme
+  // projet, avec potentiellement des firstOpenedAt/lastOpenedAt divergents) —
+  // detecte ici plutot que par validateGraph (qui reste dedie a
+  // runs/tasks/agents) pour ne pas melanger deux graphes independants.
+  const projectIdCounts = new Map();
+  for (const project of projects) {
+    if (isNonEmptyString(project?.projectId)) {
+      projectIdCounts.set(project.projectId, (projectIdCounts.get(project.projectId) || 0) + 1);
+    }
+  }
+  for (const project of projects) {
+    const shape = validateProjectShape(project);
+    if (!shape.ok) {
+      markProject(project, shape);
+      continue;
+    }
+    if ((projectIdCounts.get(project.projectId) || 0) > 1) {
+      markProject(project, issue(REASON_CODES.GRAPH_INVALID, "duplicate_project_id"));
+    }
   }
 
   // 4) Graphe : IDs et relations. Detecte sur l'INTEGRALITE de tasks/runs/
@@ -399,6 +459,7 @@ function validateState(state, options = {}) {
     invalidRuns: [...invalidRuns.entries()].map(([run, iss]) => ({ run, code: iss.code, reason: iss.reason })),
     invalidTasks: [...invalidTasks.entries()].map(([task, iss]) => ({ task, code: iss.code, reason: iss.reason })),
     invalidAgents: [...invalidAgents.entries()].map(([agent, iss]) => ({ agent, code: iss.code, reason: iss.reason })),
+    invalidProjects: [...invalidProjects.entries()].map(([project, iss]) => ({ project, code: iss.code, reason: iss.reason })),
   };
 }
 
@@ -410,6 +471,7 @@ module.exports = {
   validateAgentShape,
   validateTaskShape,
   validateRunShape,
+  validateProjectShape,
   validateRunProjectContext,
   validateGraph,
   validateState,

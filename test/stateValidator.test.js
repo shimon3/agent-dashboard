@@ -392,3 +392,63 @@ test("les taches d'un run deja termine ne sont jamais revalidees en profondeur",
   const result = stateValidator.validateState(state({ runs: [run], tasks: [task] }));
   assert.deepEqual(result.invalidTasks, []);
 });
+
+// --- 17. HIST-V1A : validateProjectShape / registre de projets --------------
+
+function makeProject(overrides = {}) {
+  const ctx = realProjectContext();
+  return {
+    projectId: ctx.projectId,
+    path: ctx.root,
+    displayName: "demo",
+    firstOpenedAt: "2026-01-01T00:00:00.000Z",
+    lastOpenedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+test("un enregistrement projects[] bien forme et coherent (projectId == hash de son propre path) est accepte", () => {
+  const project = makeProject();
+  const result = stateValidator.validateState({ schemaVersion: 1, runs: [], tasks: [], agents: [], projects: [project] });
+  assert.deepEqual(result.invalidProjects, []);
+});
+
+test("un enregistrement projects[] sans projectId est mis en quarantaine (STATE_SCHEMA_INVALID), jamais devine", () => {
+  const project = makeProject();
+  delete project.projectId;
+  const result = stateValidator.validateState({ schemaVersion: 1, runs: [], tasks: [], agents: [], projects: [project] });
+  assert.equal(result.invalidProjects.length, 1);
+  assert.equal(result.invalidProjects[0].code, stateValidator.REASON_CODES.SCHEMA_INVALID);
+});
+
+test("un enregistrement projects[] dont le projectId ne correspond pas a son propre path (trafique) est mis en quarantaine, jamais corrige", () => {
+  const project = makeProject({ projectId: "0000000000000000" });
+  const result = stateValidator.validateState({ schemaVersion: 1, runs: [], tasks: [], agents: [], projects: [project] });
+  assert.equal(result.invalidProjects.length, 1);
+  assert.equal(result.invalidProjects[0].code, stateValidator.REASON_CODES.PROJECT_CONTEXT_INVALID);
+});
+
+test("un dossier de projet devenu introuvable sur disque n'est PAS, a lui seul, un enregistrement invalide (joignabilite = concept de lecture, jamais de validite structurelle)", () => {
+  // Contrairement a validateRunProjectContext (qui refait un vrai realpath),
+  // validateProjectShape ne touche jamais le disque : un projet dont le
+  // path stocke correspond toujours a SON PROPRE projectId reste valide,
+  // meme si ce chemin n'existe plus reellement au moment de la validation.
+  const project = { projectId: "abc123", path: "C:\\ce\\chemin\\n-existe-plus", displayName: "demo", firstOpenedAt: "x", lastOpenedAt: "x" };
+  // On force ici un projectId coherent avec son propre path pour isoler
+  // exactement ce qu'on teste (le cas "chemin absent du disque" n'est
+  // structurellement pas different d'un chemin present, pour ce validateur) :
+  const { computeProjectId } = require("../orchestrator/projectContext");
+  project.projectId = computeProjectId(project.path);
+  const result = stateValidator.validateState({ schemaVersion: 1, runs: [], tasks: [], agents: [], projects: [project] });
+  assert.deepEqual(result.invalidProjects, []);
+});
+
+test("deux enregistrements projects[] partageant le meme projectId sont tous deux mis en quarantaine (GRAPH_INVALID)", () => {
+  const project = makeProject();
+  const duplicate = { ...project, path: project.path }; // meme projectId, meme path — doublon structurel
+  const result = stateValidator.validateState({ schemaVersion: 1, runs: [], tasks: [], agents: [], projects: [project, duplicate] });
+  assert.equal(result.invalidProjects.length, 2);
+  for (const { code } of result.invalidProjects) {
+    assert.equal(code, stateValidator.REASON_CODES.GRAPH_INVALID);
+  }
+});

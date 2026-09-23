@@ -2,6 +2,16 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
+// HIST-V1A : extrait de captureProjectContext (comportement/sortie
+// strictement inchanges) pour que orchestrator/stateValidator.js puisse
+// verifier la coherence interne d'un enregistrement projects[] (projectId
+// recalcule a partir de SON PROPRE path stocke, jamais un second acces
+// disque/realpath) sans jamais dupliquer la formule sha256(...).slice(0,16)
+// ailleurs — un seul et unique endroit definit ce que "projectId" signifie.
+function computeProjectId(root) {
+  return crypto.createHash("sha256").update(root).digest("hex").slice(0, 16);
+}
+
 function captureProjectContext(dir) {
   if (typeof dir !== "string" || !path.isAbsolute(dir)) return { ok: false, code: "PROJECT_CONTEXT_UNAVAILABLE" };
   let root;
@@ -11,7 +21,7 @@ function captureProjectContext(dir) {
   } catch {
     return { ok: false, code: "PROJECT_CONTEXT_UNAVAILABLE" };
   }
-  const projectId = crypto.createHash("sha256").update(root).digest("hex").slice(0, 16);
+  const projectId = computeProjectId(root);
   return { ok: true, context: { projectId, root } };
 }
 
@@ -31,4 +41,4 @@ function resolveTaskProjectContext(task, run) {
   return resolveRunProjectContext(run);
 }
 
-module.exports = { captureProjectContext, resolveRunProjectContext, resolveTaskProjectContext };
+module.exports = { captureProjectContext, computeProjectId, resolveRunProjectContext, resolveTaskProjectContext };
