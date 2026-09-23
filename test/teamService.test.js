@@ -1271,7 +1271,7 @@ test("stopRun pendant une tache en cours la marque failed+interrupted, jamais wo
 });
 
 test("STOP ALL pendant une tache Equipe reellement en cours la marque failed+interrupted (jamais working)", async () => {
-  const currentChild = { claude: null, codex: null };
+  const activeExecutions = { claude: null, codex: null };
   const stopRequested = { claude: false, codex: false };
   const busy = { claude: false, codex: false };
   const taskDeferred = deferred();
@@ -1279,31 +1279,42 @@ test("STOP ALL pendant une tache Equipe reellement en cours la marque failed+int
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
     async (provider) => {
-      // Reproduit le comportement du vrai runOnce : pose currentChild, et
-      // kill() resout avec stoppedByUser: true (voir server.js).
+      // Reproduit le comportement REEL de runOnce/executionOwnership
+      // (SEC-P0.7B-FIX1 + SEC-P0.7C) : une execution TRACKEE, jamais un
+      // ChildProcess brut avec .kill() (ce chemin a ete retire de
+      // teamService.stopAll en SEC-P0.7C — aucun appelant de production ne
+      // le peuplait plus).
       busy[provider] = true;
-      currentChild[provider] = {
-        kill: () => taskDeferred.resolve({ code: 1, output: "", stoppedByUser: true }),
-      };
+      activeExecutions[provider] = { executionId: "t1", provider, ownershipId: "own-t1", state: "running", stopRequested: false };
       const res = await taskDeferred.promise;
       busy[provider] = false;
-      currentChild[provider] = null;
+      activeExecutions[provider] = null;
       return res;
     },
   ]);
 
-  const service = createTeamService(baseDeps({ runOnce, currentChild, stopRequested, busy }));
+  const getExecution = (provider) => activeExecutions[provider];
+  const stopExecution = async (provider) => {
+    const execution = activeExecutions[provider];
+    if (!execution) return { outcome: "not_running" };
+    stopRequested[provider] = true;
+    taskDeferred.resolve({ code: 1, output: "", stoppedByUser: true });
+    return { outcome: "stopped" };
+  };
+
+  const service = createTeamService(baseDeps({ runOnce, activeExecutions, getExecution, stopExecution, stopRequested, busy }));
   const proposal = await service.analyze({ goal: "ecris un fichier" });
   service.start({ proposalId: proposal.proposalId });
   await settle();
 
   assert.equal(service.getState().tasks[0].status, "working");
 
-  const stopResult = service.stopAll({ requestId: "stop-all-1" });
+  const stopResult = await service.stopAll({ requestId: "stop-all-1" });
   assert.deepEqual(stopResult.killedProcesses, ["codex"]);
+  assert.deepEqual(stopResult.terminated, ["codex"]);
   assert.equal(stopRequested.codex, true);
 
-  await settle(6); // laisse le kill() se propager a travers executeTask()
+  await settle(6); // laisse le stop se propager a travers executeTask()
 
   const snap = service.getState();
   assert.equal(snap.tasks[0].status, "failed");
@@ -1312,19 +1323,19 @@ test("STOP ALL pendant une tache Equipe reellement en cours la marque failed+int
   assert.equal(snap.run.status, "stopped");
 
   // Idempotence : un second STOP ALL ne trouve plus rien a arreter.
-  const secondStop = service.stopAll({ requestId: "stop-all-2" });
+  const secondStop = await service.stopAll({ requestId: "stop-all-2" });
   assert.deepEqual(secondStop.killedProcesses, []);
   assert.equal(secondStop.runsInterrupted, 0);
   assert.equal(secondStop.tasksInterrupted, 0);
 });
 
-test("STOP ALL sans rien en cours ne fait rien et ne plante pas (idempotent des le depart)", () => {
+test("STOP ALL sans rien en cours ne fait rien et ne plante pas (idempotent des le depart)", async () => {
   const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
-  const result = service.stopAll({ requestId: "r1" });
+  const result = await service.stopAll({ requestId: "r1" });
   assert.deepEqual(result.killedProcesses, []);
   assert.equal(result.runsInterrupted, 0);
   assert.equal(result.tasksInterrupted, 0);
-  assert.doesNotThrow(() => service.stopAll({ requestId: "r2" }));
+  await assert.doesNotReject(() => service.stopAll({ requestId: "r2" }));
 });
 
 // --- requestAgent -----------------------------------------------------------
@@ -1810,10 +1821,18 @@ test("une tache de correction qui echoue => needs_human_review, jamais de run co
 
 test("STOP ALL pendant une remediation en cours => arret propre, aucune tache ready/working/pending restante", async () => {
   const projectDir = tempProjectDir();
-  const currentChild = { claude: null, codex: null };
+  const activeExecutions = { claude: null, codex: null };
   const stopRequested = { claude: false, codex: false };
   const busy = { claude: false, codex: false };
   const backendCorrectionDeferred = deferred();
+  const getExecution = (provider) => activeExecutions[provider];
+  const stopExecution = async (provider) => {
+    const execution = activeExecutions[provider];
+    if (!execution) return { outcome: "not_running" };
+    stopRequested[provider] = true;
+    backendCorrectionDeferred.resolve({ code: 1, output: "", stoppedByUser: true });
+    return { outcome: "stopped" };
+  };
 
   const runOnce = async (provider, prompt) => {
     if (prompt.includes("Analyse la complexite")) return { code: 0, output: buildRemediationProposal() };
@@ -1837,13 +1856,20 @@ test("STOP ALL pendant une remediation en cours => arret propre, aucune tache re
       return { code: 0, output: "ok" };
     }
     if (prompt.includes("Ta tache (type: modify) : Corriger") && prompt.includes("Fichiers concernes : backend.js")) {
-      currentChild.claude = { kill: () => backendCorrectionDeferred.resolve({ code: 1, output: "", stoppedByUser: true }) };
-      return backendCorrectionDeferred.promise;
+      // Reproduit le comportement REEL de runOnce/executionOwnership
+      // (SEC-P0.7B-FIX1 + SEC-P0.7C) : une execution TRACKEE, jamais un
+      // ChildProcess brut avec .kill() (retire de teamService.stopAll).
+      busy.claude = true;
+      activeExecutions.claude = { executionId: "backend-correction", provider: "claude", ownershipId: "own-backend-correction", state: "running", stopRequested: false };
+      const res = await backendCorrectionDeferred.promise;
+      busy.claude = false;
+      activeExecutions.claude = null;
+      return res;
     }
     throw new Error(`prompt inattendu pendant STOP ALL : ${prompt.slice(0, 200)}`);
   };
 
-  const service = createTeamService(baseDeps({ projectDir, runOnce, currentChild, stopRequested, busy }));
+  const service = createTeamService(baseDeps({ projectDir, runOnce, activeExecutions, getExecution, stopExecution, stopRequested, busy }));
   const proposal = await service.analyze({ goal: "backend + frontend + qa" });
   service.start({ proposalId: proposal.proposalId });
   // P1.2 : backend (owner du premier fichier de l'issue) se bloque sur le
@@ -1860,7 +1886,7 @@ test("STOP ALL pendant une remediation en cours => arret propre, aucune tache re
   assert.equal(backendCorrection.status, "working");
   assert.equal(frontendCorrection.status, "pending"); // follower jamais demarre, en attente de l'owner
 
-  service.stopAll({ requestId: "stop-during-remediation" });
+  await service.stopAll({ requestId: "stop-during-remediation" });
   await settle(6);
 
   const finalState = service.getState();
@@ -2920,7 +2946,7 @@ test("retryTask puis STOP ALL : la tache reprise et en cours est bien forcee fai
   state = service.getState();
   assert.equal(state.tasks[0].status, "working"); // le retry a bien relance une execution reelle
 
-  const result = service.stopAll({ requestId: "stop-after-retry" });
+  const result = await service.stopAll({ requestId: "stop-after-retry" });
   assert.equal(result.tasksInterrupted, 1);
   await settle();
   state = service.getState();
@@ -3186,7 +3212,7 @@ test("resumeRun + STOP ALL : STOP ALL est un no-op sur un run deja needs_human_r
   await settle();
   assert.equal(service.getState().run.status, "needs_human_review");
 
-  const stopResult = service.stopAll({ requestId: "stop-while-nhr" });
+  const stopResult = await service.stopAll({ requestId: "stop-while-nhr" });
   // "needs_human_review" n'est pas dans ACTIVE_RUN_STATUSES (["planning","executing"]) :
   // STOP ALL ne considere pas ce run comme actif, donc ne le touche pas.
   assert.equal(stopResult.runsInterrupted, 0);
@@ -3223,7 +3249,7 @@ test("resumeRun puis STOP ALL : la tache reprise et en cours est bien forcee fai
   await settle();
   assert.equal(service.getState().tasks[0].status, "working"); // la reprise a bien relance une execution reelle
 
-  const result = service.stopAll({ requestId: "stop-after-resume" });
+  const result = await service.stopAll({ requestId: "stop-after-resume" });
   assert.equal(result.tasksInterrupted, 1);
   await settle();
   const state = service.getState();
@@ -3906,8 +3932,12 @@ test("P1.4 : un STOP ALL survenant PENDANT la sonde async du provider cible aban
   let service;
   const checkCodexAuth = async () => {
     // Simule un STOP ALL qui arrive PENDANT l'attente de la sonde cible :
-    // il doit s'appliquer AVANT que le code de failover ne reprenne la main.
-    service.stopAll({ requestId: "race-stop-all" });
+    // ses effets SYNCHRONES (etat des runs/taches, file du dispatcher —
+    // voir teamService.stopAll) doivent s'appliquer AVANT que le code de
+    // failover ne reprenne la main, meme sans attendre la promesse (seul le
+    // resultat VERIFIE des executions trackees, hors sujet ici, necessite
+    // reellement d'attendre — voir SEC-P0.7C).
+    service.stopAll({ requestId: "race-stop-all" }).catch(() => {});
     return { connected: true };
   };
   service = createTeamService(baseDeps({ projectDir, runOnce, checkCodexAuth }));

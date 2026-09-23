@@ -482,7 +482,7 @@ test("STOP ALL : tache marquee failed+interrupted, worktree CONSERVE (jamais sup
   assert.equal(state.tasks[0].status, "working");
   assert.ok(fs.existsSync(worktreePath));
 
-  service.stopAll({ requestId: "stop-1" });
+  service.stopAll({ requestId: "stop-1" }).catch(() => {});
 
   state = service.getState();
   assert.equal(state.tasks[0].status, "failed");

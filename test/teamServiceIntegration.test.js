@@ -92,6 +92,32 @@ function makeQueuedRunOnce(handlers) {
   return fn;
 }
 
+// Comme makeQueuedRunOnce, mais route CHAQUE appel par provider — une
+// identite stable et reellement observee par le mock depuis ce que runOnce
+// recoit (son 1er argument, agent.provider), plutot que par ordre global
+// d'appel. Necessaire des qu'un test fait courir deux taches independantes
+// EN CONCURRENCE REELLE sans ordre garanti entre elles (SEC-P0.7C : un
+// index global etait incorrect pour ce cas precis et provoquait des echecs
+// intermittents ~50% du temps sur un test par ailleurs correct — voir
+// l'audit "STUCK RUN"). Ne cree aucune identite artificielle : le provider
+// est deja ce que teamService.js transmet reellement a runOnce.
+function makeProviderRoutedRunOnce(handlersByProvider) {
+  const calls = [];
+  const nextIndex = {};
+  const fn = async (provider, prompt, tools, continueSession, options) => {
+    calls.push({ provider, prompt, tools, continueSession, options });
+    const list = handlersByProvider[provider];
+    const idx = nextIndex[provider] || 0;
+    if (!list || idx >= list.length) {
+      throw new Error(`runOnce appele plus de fois que prevu pour le provider ${provider} (appel n°${idx + 1})`);
+    }
+    nextIndex[provider] = idx + 1;
+    return list[idx](provider, prompt, tools, continueSession, options);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
 function baseDeps(overrides = {}) {
   const projectDir = overrides.projectDir || tempGitProjectDir();
   return {
@@ -330,17 +356,21 @@ test("deux taches independantes (agents/providers differents) : jamais deux cher
   // differents, files independants) pour que leurs deux completions —
   // et donc leurs deux attemptIntegrations — arrivent le plus possible au
   // meme instant reel.
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "backend.txt"), "backend ok", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "frontend ok", "utf8");
-      return { code: 0, output: "ok" };
-    },
-  ]);
+  const runOnce = makeProviderRoutedRunOnce({
+    claude: [
+      async () => ({ code: 0, output: proposal }),
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "frontend ok", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+    codex: [
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "backend.txt"), "backend ok", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+  });
   const service = createTeamService(baseDeps({ projectDir, runOnce, worktreeService: instrumentedWorktreeService }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
@@ -361,6 +391,79 @@ test("deux taches independantes (agents/providers differents) : jamais deux cher
   assert.equal(fs.readFileSync(path.join(projectDir, "backend.txt"), "utf8"), "backend ok");
   assert.equal(fs.readFileSync(path.join(projectDir, "frontend.txt"), "utf8"), "frontend ok");
   assert.equal(service.getState().run.status, "done");
+});
+
+// --- SEC-P0.7C : exception brute echappee d'executeTask ---------------------
+//
+// Reproduit le vrai boundary qui etait defectueux (audit "STUCK RUN") :
+// dispatcher.schedule(...).catch(...) recevant une exception BRUTE (pas un
+// {ok:false} structure) echappee d'executeTask. Avant le correctif, ce
+// boundary se contentait de journaliser silencieusement — la tache restait
+// "working" et le run restait "executing" pour toujours, sans echec ni
+// escalade visible. N'appelle jamais un helper de recovery en isolation :
+// c'est le vrai runOnce (via le mock) qui leve, exactement comme en
+// production un spawn CLI/une erreur disque inattendue le ferait.
+test("SEC-P0.7C : une exception brute echappee d'executeTask fait echouer la tache et converger le run, jamais un blocage silencieux en executing", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "frontend", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Backend", assignedAgentId: "a1", dependencies: [], files: ["backend.txt"], taskType: "create" },
+      { id: "t2", title: "Frontend", assignedAgentId: "a2", dependencies: [], files: ["frontend.txt"], taskType: "create" },
+    ],
+  });
+  // Route par provider (pas par ordre d'appel) : l'exception est liee de
+  // facon deterministe a Backend/codex, independamment de l'ordre reel
+  // d'arrivee des deux appels concurrents.
+  const runOnce = makeProviderRoutedRunOnce({
+    claude: [
+      async () => ({ code: 0, output: proposal }),
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "frontend ok", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+    codex: [
+      async () => {
+        throw new Error("panne simulee : exception brute inattendue");
+      },
+    ],
+  });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  // La convergence est synchrone une fois l'exception recue (voir le
+  // correctif) : budget deliberement court, pour que ce test echoue vite
+  // si la regression (blocage en "executing") reapparait un jour.
+  await waitUntil(() => service.getState().run.status !== "executing", { timeoutMs: 5000 });
+
+  const state = service.getState();
+  assert.equal(state.run.status, "failed", "le run doit converger vers failed (une tache a reellement echoue), jamais rester bloque executing");
+
+  const backend = findTaskByTitle(state, "Backend");
+  assert.equal(backend.status, "failed", "la tache dont l'execution a leve une exception brute doit finir failed, jamais rester working");
+  assert.ok(
+    backend.result && /panne simulee/.test(backend.result.agentNotes || ""),
+    "l'exception d'origine doit rester tracee dans le resultat de la tache"
+  );
+  assert.equal(backend.integrationStatus, "none", "aucune integration fantome pour une tache qui n'a jamais reellement complete");
+
+  const agentA = state.agents.find((a) => a.id === backend.assignedAgentId);
+  assert.ok(agentA, "l'agent assigne a Backend doit exister dans l'etat");
+  assert.equal(agentA.currentTaskId, null, "l'agent ne doit jamais rester attribue a une tache dont l'execution a plante");
+
+  // L'AUTRE tache, independante, ne doit pas etre corrompue par l'echec de
+  // Backend : elle complete et s'integre normalement.
+  await waitUntil(() => findTaskByTitle(service.getState(), "Frontend").integrationStatus === "integrated", { timeoutMs: 10000 });
+  const frontend = findTaskByTitle(service.getState(), "Frontend");
+  assert.equal(frontend.status, "completed");
+  assert.equal(frontend.integrationStatus, "integrated");
+  assert.equal(fs.readFileSync(path.join(projectDir, "frontend.txt"), "utf8"), "frontend ok");
 });
 
 test("SEC-P0.3 : integration apres changement de workspace utilise le depot lie au run", async () => {
@@ -477,7 +580,39 @@ test("commit cree par l'agent dans le worktree (AGENT_CREATED_COMMITS) : aucune 
 
 // --- 7 : conflit reel de cherry-pick ------------------------------------------
 
-test("conflit reel de cherry-pick : abort restaure main EXACTEMENT, HEAD identique, aucun CHERRY_PICK_HEAD, worktree source intact", async () => {
+const CHERRY_PICK_CONFLICT_CONTENTS = Object.freeze({
+  Premiere: "version de la premiere tache\n",
+  Seconde: "version incompatible de la seconde tache\n",
+});
+
+function removeOwnedConflictFixturePath(targetPath, expectedPrefix) {
+  const resolved = path.resolve(targetPath);
+  const tempRoot = path.resolve(os.tmpdir());
+  assert.equal(path.dirname(resolved), tempRoot, `cleanup refuse hors de la racine temporaire : ${resolved}`);
+  assert.ok(path.basename(resolved).startsWith(expectedPrefix), `cleanup refuse un chemin inattendu : ${resolved}`);
+  fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  assert.equal(fs.existsSync(resolved), false, `cleanup incomplet : ${resolved}`);
+}
+
+function registerConflictFixtureCleanup(t, { projectDir, worktreesRoot, stateFile }) {
+  t.after(() => {
+    const failures = [];
+    for (const [targetPath, prefix] of [
+      [worktreesRoot, "wt-integ-root-"],
+      [stateFile, "wt-integ-state-"],
+      [projectDir, "wt-integ-git-"],
+    ]) {
+      try {
+        removeOwnedConflictFixturePath(targetPath, prefix);
+      } catch (err) {
+        failures.push(err);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Echec du cleanup de la fixture cherry-pick");
+  });
+}
+
+async function runRealCherryPickConflictScenario(t, { preparationFirst = null } = {}) {
   const projectDir = tempGitProjectDirWithFile("shared.txt", "ligne originale\n");
   const headBefore = git(["rev-parse", "HEAD"], projectDir).stdout;
   const proposal = JSON.stringify({
@@ -488,45 +623,150 @@ test("conflit reel de cherry-pick : abort restaure main EXACTEMENT, HEAD identiq
       { id: "t2", title: "Seconde", assignedAgentId: "a1", dependencies: [], files: ["shared.txt"], taskType: "modify" },
     ],
   });
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "shared.txt"), "version de la premiere tache\n", "utf8");
-      return { code: 0, output: "ok" };
+  const taskIdByWorktree = new Map();
+  const writtenContentByTaskId = new Map();
+  const preparationOrder = [];
+  const preparationGate = preparationFirst ? deferred() : null;
+  let planningPending = true;
+  let service;
+
+  async function waitForPreparationGate() {
+    let timer;
+    try {
+      await Promise.race([
+        preparationGate.promise,
+        new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`Preparation ${preparationFirst} non observee dans le delai borne`)), 10000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const instrumentedWorktreeService = {
+    ...worktreeService,
+    createWorktree: async (args) => {
+      const task = service.getState().tasks.find((candidate) => candidate.id === args.taskId);
+      assert.ok(task, `identite de tache introuvable pour ${args.taskId}`);
+      if (preparationGate && task.title !== preparationFirst) await waitForPreparationGate();
+
+      let created;
+      try {
+        created = await worktreeService.createWorktree(args);
+      } finally {
+        if (preparationGate && task.title === preparationFirst) preparationGate.resolve();
+      }
+      if (created.ok) {
+        const worktreePath = path.resolve(created.worktreePath);
+        taskIdByWorktree.set(worktreePath, args.taskId);
+        preparationOrder.push(task.title);
+      }
+      return created;
     },
-    async (provider, prompt, tools, continueSession, options) => {
-      // Ecrit dans SON PROPRE worktree (isole depuis la MEME base initiale) :
-      // une modification differente et incompatible du meme fichier.
-      fs.writeFileSync(path.join(options.cwd, "shared.txt"), "version incompatible de la seconde tache\n", "utf8");
-      return { code: 0, output: "ok" };
-    },
-  ]);
-  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  };
+
+  const runOnce = async (provider, prompt, tools, continueSession, options) => {
+    if (planningPending) {
+      planningPending = false;
+      return { code: 0, output: proposal };
+    }
+
+    const taskId = taskIdByWorktree.get(path.resolve(options.cwd));
+    assert.ok(taskId, `aucune tache associee au worktree reel ${options.cwd}`);
+    const task = service.getState().tasks.find((candidate) => candidate.id === taskId);
+    assert.ok(task, `tache ${taskId} absente de l'etat`);
+    const content = CHERRY_PICK_CONFLICT_CONTENTS[task.title];
+    assert.ok(content, `contenu de scenario absent pour ${task.title}`);
+    writtenContentByTaskId.set(taskId, content);
+    fs.writeFileSync(path.join(options.cwd, "shared.txt"), content, "utf8");
+    return { code: 0, output: "ok" };
+  };
+
+  const deps = baseDeps({ projectDir, runOnce, worktreeService: instrumentedWorktreeService });
+  registerConflictFixtureCleanup(t, {
+    projectDir,
+    worktreesRoot: deps.worktreesRoot,
+    stateFile: deps.stateFile,
+  });
+  service = createTeamService(deps);
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-  await waitUntil(() => service.getState().run.status === "needs_human_review");
+  assert.equal(
+    await waitUntil(() => service.getState().run.status === "needs_human_review"),
+    true,
+    "le scenario doit converger vers needs_human_review"
+  );
 
   const state = service.getState();
-  const first = findTaskByTitle(state, "Premiere");
-  const second = findTaskByTitle(state, "Seconde");
-  // La premiere s'integre normalement ; la seconde entre en conflit.
-  assert.equal(first.integrationStatus, "integrated");
-  assert.equal(second.integrationStatus, "conflict");
-  assert.equal(second.integrationError.code, "CHERRY_PICK_CONFLICT");
+  const scenarioTasks = [findTaskByTitle(state, "Premiere"), findTaskByTitle(state, "Seconde")];
+  const integratedTasks = scenarioTasks.filter((task) => task.integrationStatus === "integrated");
+  const conflictedTasks = scenarioTasks.filter((task) => task.integrationStatus === "conflict");
+  assert.equal(integratedTasks.length, 1, "exactement une tache doit etre integree");
+  assert.equal(conflictedTasks.length, 1, "exactement une tache doit etre en conflit");
+  const integrated = integratedTasks[0];
+  const conflicted = conflictedTasks[0];
+  assert.notEqual(integrated.id, conflicted.id, "les taches integree et conflictuelle doivent etre distinctes");
+  assert.ok(integrated.integratedCommit, "la tache integree doit exposer son commit main");
+  assert.equal(integrated.integrationError, null);
+  assert.equal(conflicted.integratedCommit, null);
+  assert.equal(conflicted.integrationError.code, "CHERRY_PICK_CONFLICT");
+  assert.equal(state.run.status, "needs_human_review");
 
   const headAfter = git(["rev-parse", "HEAD"], projectDir).stdout;
-  assert.equal(headAfter, first.integratedCommit, "main reste exactement au commit de la premiere integration reussie");
+  assert.equal(headAfter, integrated.integratedCommit, "main reste exactement au commit effectivement integre");
+  assert.equal(git(["rev-parse", "HEAD^"], projectDir).stdout, headBefore, "le commit integre reste directement base sur le HEAD initial");
   assert.equal(git(["status", "--porcelain"], projectDir).stdout, "", "depot principal propre apres l'abort");
-  assert.ok(!fs.existsSync(path.join(projectDir, ".git", "CHERRY_PICK_HEAD")));
-  assert.ok(fs.existsSync(second.worktreePath), "le worktree source de la seconde tache n'est jamais touche");
+  assert.equal(git(["ls-files", "--unmerged"], projectDir).stdout, "", "aucun etat de conflit ne reste dans l'index");
+  const gitDir = git(["rev-parse", "--git-dir"], projectDir).stdout;
+  assert.ok(!fs.existsSync(path.resolve(projectDir, gitDir, "CHERRY_PICK_HEAD")));
+
+  const integratedContent = writtenContentByTaskId.get(integrated.id);
+  const conflictedContent = writtenContentByTaskId.get(conflicted.id);
+  assert.ok(integratedContent && conflictedContent, "les deux contenus doivent etre associes a leur identite de tache");
+  assert.notEqual(integratedContent, conflictedContent);
+  assert.equal(fs.readFileSync(path.join(projectDir, "shared.txt"), "utf8"), integratedContent);
+  assert.notEqual(
+    fs.readFileSync(path.join(projectDir, "shared.txt"), "utf8"),
+    conflictedContent,
+    "aucune modification de la tache conflictuelle ne doit fuir dans main"
+  );
+
+  assert.ok(fs.existsSync(conflicted.worktreePath), "le worktree source de la tache conflictuelle n'est jamais touche");
   assert.equal(
-    fs.readFileSync(path.join(second.worktreePath, "shared.txt"), "utf8"),
-    "version incompatible de la seconde tache\n",
+    fs.readFileSync(path.join(conflicted.worktreePath, "shared.txt"), "utf8"),
+    conflictedContent,
     "le contenu du worktree en conflit reste exactement celui produit par l'agent"
+  );
+  assert.equal(git(["status", "--porcelain"], conflicted.worktreePath).stdout, "", "le worktree conflictuel reste propre apres son commit source");
+  const conflictedSourceCommit = git(["rev-parse", "HEAD"], conflicted.worktreePath).stdout;
+  assert.notEqual(conflictedSourceCommit, conflicted.baseCommit, "le commit source conflictuel doit toujours exister");
+  assert.equal(git(["rev-parse", "HEAD^"], conflicted.worktreePath).stdout, conflicted.baseCommit);
+  assert.equal(git(["cat-file", "-e", `${conflictedSourceCommit}^{commit}`], projectDir).code, 0);
+  assert.equal(
+    git(["merge-base", "--is-ancestor", conflictedSourceCommit, headAfter], projectDir).code,
+    1,
+    "le commit conflictuel ne doit pas avoir ete integre dans main"
   );
 
   const events = decisions.getEvents(state.run.id);
-  assert.ok(events.find((e) => e.type === "integration_conflict" && e.payload.taskId === second.id));
+  assert.ok(events.find((e) => e.type === "integration_conflict" && e.payload.taskId === conflicted.id));
+  return { integrated, conflicted, preparationOrder };
+}
+
+test("conflit reel de cherry-pick : abort restaure main EXACTEMENT, HEAD identique, aucun CHERRY_PICK_HEAD, worktree source intact", async (t) => {
+  await runRealCherryPickConflictScenario(t);
+});
+
+test("fixture conflit cherry-pick : les deux ordres de preparation produisent le meme rollback correct", async (t) => {
+  await t.test("Premiere termine sa preparation en premier", async (scenario) => {
+    const result = await runRealCherryPickConflictScenario(scenario, { preparationFirst: "Premiere" });
+    assert.equal(result.preparationOrder[0], "Premiere");
+  });
+  await t.test("Seconde termine sa preparation en premier", async (scenario) => {
+    const result = await runRealCherryPickConflictScenario(scenario, { preparationFirst: "Seconde" });
+    assert.equal(result.preparationOrder[0], "Seconde");
+  });
 });
 
 // --- 8 : retry manuel avant integration -> meme worktree, integre ensuite ---
@@ -847,7 +1087,7 @@ test("STOP ALL pendant qu'une tache travaille encore : la tache interrompue n'es
   service.start({ proposalId: p.proposalId });
   await waitUntil(() => findTaskByTitle(service.getState(), "Dev").status === "working");
 
-  service.stopAll({ requestId: "stop-1" });
+  service.stopAll({ requestId: "stop-1" }).catch(() => {});
   await new Promise((r) => setTimeout(r, 400));
 
   const task = findTaskByTitle(service.getState(), "Dev");
@@ -890,7 +1130,7 @@ test("STOP ALL pendant qu'une integration Git est deja en cours : l'operation at
   // STOP ALL pendant que l'integration est retenue en plein milieu de sa
   // section critique : la tache est deja "completed" (terminale), donc
   // interruptRun/forceFail ne peut structurellement rien lui faire.
-  service.stopAll({ requestId: "stop-mid-integration" });
+  service.stopAll({ requestId: "stop-mid-integration" }).catch(() => {});
   assert.equal(findTaskByTitle(service.getState(), "Dev").status, "completed", "STOP ALL ne change jamais le statut d'une tache deja completed");
 
   releaseCommit.resolve();

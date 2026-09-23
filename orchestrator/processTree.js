@@ -1,0 +1,1108 @@
+// orchestrator/processTree.js — SEC-P0.7A (+ SEC-P0.7A-FIX1) : fondation
+// d'appartenance de process-tree (Windows), isolee et testee independamment
+// de tout provider ("claude"/"codex") et de Team mode. Ce module ne connait
+// ni runOnce, ni server.js, ni teamService.js — il expose une primitive
+// generale : lancer un processus + tous ses descendants comme UNE UNITE
+// nommee (ownershipId), et arreter CETTE UNITE et seulement elle. Jamais par
+// nom d'executable, jamais par PID nu, jamais par un `taskkill /IM ...`
+// large (voir l'audit SEC-P0.7 et son incident documente dans
+// teamService.js).
+//
+// Mecanisme Windows retenu : Windows Job Object (CreateJobObjectW +
+// AssignProcessToJobObject), pilote via un harnais PowerShell (P/Invoke) —
+// AUCUNE dependance npm/native nouvelle (le projet n'a aucune infrastructure
+// de build native existante : pas de node-gyp, pas d'electron-rebuild ;
+// package.json ne liste que chokidar/cross-spawn/express/ws). Le harnais
+// est un script PowerShell FIXE (jamais construit a partir d'une entree
+// utilisateur), transmis via `-EncodedCommand` (jamais ecrit sur disque,
+// jamais de construction de ligne de commande shell a partir de donnees
+// variables) ; seules `command`/`args`/`cwd`/`env` circulent en JSON via son
+// stdin, exactement comme n'importe quel autre appel spawn() du projet.
+//
+// L'arret reel passe par un appel EXPLICITE et VERIFIE a TerminateJobObject
+// (envoye au harnais via un protocole stdin/stdout JSON), jamais par la
+// simple fermeture implicite du handle du job : des essais empiriques ont
+// montre que `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ne se declenche PAS de
+// facon fiable quand le processus harnais est tue de l'exterieur. Ce flag
+// reste pose en filet de securite best-effort pour le seul cas ou le
+// harnais meurt de facon inattendue (crash), mais n'est JAMAIS le mecanisme
+// d'arret verifie de ce module.
+//
+// Propriete cle de conception (invariants #1/#2/#3/#9) : ce module ne
+// contient AUCUN appel qui cible un PID pour le tuer. La seule primitive de
+// terminaison est TerminateJobObject sur le handle du job cree pour CETTE
+// execution. Les PID ne servent jamais qu'a VERIFIER un etat (vivant/mort),
+// jamais a choisir une cible — une reutilisation de PID ne peut donc jamais
+// provoquer la terminaison d'un processus non lie : structurellement, aucun
+// chemin de code de ce module n'emet de kill-par-PID.
+//
+// --- SEC-P0.7A-FIX1 : distinction control-plane / data-plane -------------
+//
+// La revue independante SEC-P0.7A a demontre qu'un simple TIMEOUT de
+// reponse JSON (control-plane) etait traite comme une preuve que le Job
+// Object (data-plane, la seule capacite reelle de terminer l'arbre) etait
+// perdu : le code tuait alors le harnais lui-meme, detruisant la seule
+// capacite de terminaison, puis figeait l'ownership dans un etat terminal
+// d'echec pour toujours — aucun retry possible, alors meme que le harnais
+// (et son Job Object) etait probablement encore parfaitement utilisable.
+//
+// Ce module distingue desormais explicitement :
+//   - un TIMEOUT de reponse (le harnais n'a pas repondu a temps a UNE
+//     commande) : jamais une preuve que le harnais/job est mort. Le harnais
+//     n'est JAMAIS tue sur cette seule base. L'ownership reste RECUPERABLE
+//     ("stop_unconfirmed") — un stopTracked ulterieur retente sur EXACTEMENT
+//     le meme harnais/job, jamais un nouveau.
+//   - une mort CONFIRMEE du harnais (evenement `exit` reellement recu) :
+//     seule preuve acceptee que la capacite de terminaison est perdue
+//     ("ownership_lost", terminal, irrecuperable — aucun retry possible,
+//     jamais compense par taskkill/PID/nom).
+//
+// Machine a etats : starting -> running -> stopping -> {stopped |
+// stop_unconfirmed | ownership_lost}. Seuls "stopped" et "ownership_lost"
+// sont terminaux. "stop_unconfirmed" autorise un nouvel appel a
+// stopTracked() a re-tenter (renvoie a "stopping"), scope a l'identique
+// ownershipId/harnais/job — jamais un mecanisme de repli plus large.
+//
+// Cote harnais : Do-Terminate ne fait plus sortir le script PowerShell tant
+// que la terminaison n'est pas CONFIRMEE reussie (pidsAfter vide). Un essai
+// infructueux laisse le harnais et son Job Object ouverts, prets pour une
+// nouvelle commande "terminate" — c'est ce qui rend le retry possible sans
+// jamais recreer de job ni toucher un PID hors de ce job.
+//
+// Chaque message porte desormais un `id` de correlation (genere par Node,
+// echo par le harnais) : necessaire des qu'un timeout peut laisser une
+// reponse "en retard" arriver apres qu'une commande suivante a deja ete
+// envoyee sur le meme flux — sans cela, une reponse tardive au PREMIER essai
+// pourrait etre confondue avec la reponse au retry. Une reponse dont l'id ne
+// correspond a aucune commande encore en attente est silencieusement
+// ignoree (jamais traitee comme confusion de protocole).
+
+const path = require("path");
+const crypto = require("crypto");
+const readline = require("readline");
+const spawn = require("cross-spawn");
+const execResolver = require("./execResolver");
+
+const IS_WINDOWS = process.platform === "win32";
+
+const REASON_CODES = {
+  ALREADY_EXITED: "PROCESS_TREE_ALREADY_EXITED",
+  STOP_TIMEOUT: "PROCESS_TREE_STOP_TIMEOUT",
+  UNTRACKED: "PROCESS_TREE_UNTRACKED",
+  KILL_FAILED: "PROCESS_TREE_KILL_FAILED",
+  PARTIAL: "PROCESS_TREE_PARTIAL",
+  UNSUPPORTED_PLATFORM: "PROCESS_TREE_UNSUPPORTED_PLATFORM",
+  SPAWN_FAILED: "PROCESS_TREE_SPAWN_FAILED",
+  SPAWN_RECONCILING: "PROCESS_TREE_SPAWN_RECONCILING",
+  NOT_STARTED: "PROCESS_TREE_NOT_STARTED",
+  HARNESS_LOST: "PROCESS_TREE_HARNESS_LOST",
+  INVALID_COMMAND: "PROCESS_TREE_INVALID_COMMAND",
+};
+
+// Etats terminaux : plus aucune commande n'est jamais envoyee au harnais.
+const TERMINAL_STATES = new Set(["stopped", "ownership_lost"]);
+const SPAWN_PHASES = new Set(["not_started", "owned_suspended", "owned_running", "spawn_reconciling", "terminated_verified", "ownership_lost"]);
+
+// Script PowerShell FIXE du harnais. Ne JAMAIS construire ce texte a partir
+// d'une entree variable : `command`/`args`/`cwd`/`env` ne voyagent que comme
+// DONNEES JSON, jamais interpolees dans ce script. Ne JAMAIS non plus
+// allonger ce texte pour y ajouter de la documentation/des commentaires
+// explicatifs : chaque caractere ici est transmis via `-EncodedCommand`
+// (voir getEncodedCommandSize()/le garde-fou de test/processTree.test.js —
+// revue independante SEC-P0.7B, marge deja etroite sous la limite Windows
+// CreateProcess). Toute note sur le fonctionnement du harnais doit vivre
+// ICI, dans le fichier .js, jamais a l'interieur du gabarit ci-dessous.
+//
+// SEC-P0.7B-FIX1 (finding LOW #5, revue independante SEC-P0.7B) : Dispose()
+// explicite sur PTTrackedProcess.Proc (classe C# ci-dessous) evalue et
+// delibérement NON ajoute. Raisons : (1) un seul PTTrackedProcess/Proc
+// existe pour toute la duree de vie d'UNE instance de harnais (un
+// powershell.exe par ownershipId) ; des que Do-Terminate() reussit, le
+// harnais ferme le Job Object puis termine lui-meme tout son processus —
+// l'OS recupere alors DE TOUTE FACON tous les handles .NET du harnais,
+// Dispose() explicite ou non, donc aucune fuite reelle entre deux
+// executions. (2) Process.Dispose() n'attend pas la fin des threads de
+// lecture asynchrones (BeginOutputReadLine/BeginErrorReadLine) : l'appeler
+// pendant qu'un OutputDataReceived/ErrorDataReceived est encore en vol est
+// un risque de course documente (ObjectDisposedException dans un delegate
+// asynchrone, non rattrapable proprement dans ce harnais) — un crash non
+// structure a ce moment ressemblerait a un nouveau cas HARNESS_LOST,
+// strictement pire que l'absence de Dispose(). Le benefice (aucun) ne
+// justifie ni ce risque ni l'octet supplementaire dans la charge transmise.
+//
+// SEC-P0.7A-FIX1 (Unicode, finding MEDIUM) : `[Console]::In`/`[Console]::Out`
+// dependent de `[Console]::InputEncoding`/`OutputEncoding`, qui restent au
+// codepage OEM/ANSI par defaut MEME apres avoir pose OutputEncoding = UTF8 —
+// constate empiriquement peu fiable pour un processus PowerShell 5.1
+// entierement redirige (pipes, non-interactif). Le fix contourne
+// entierement la classe Console pour le protocole : on ouvre les flux
+// stdin/stdout bruts (`OpenStandardInput`/`OpenStandardOutput`) et on les
+// enveloppe explicitement dans un StreamReader/StreamWriter UTF-8 SANS BOM
+// (un BOM au milieu d'un flux ligne-par-ligne continu serait invalide) —
+// decodage/encodage alors garanti par construction, independant de toute
+// configuration de console ambiante.
+const HARNESS_SCRIPT = `
+$ErrorActionPreference = "Stop"
+Add-Type -Namespace PT -Name Win32 -MemberDefinition @"
+[DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr CreateJobObjectW(IntPtr a, string n);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, uint len);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool TerminateJobObject(IntPtr job, uint code);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool QueryInformationJobObject(IntPtr job, int cls, IntPtr info, uint len, out uint retLen);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
+"@
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public struct PT_IO_COUNTERS { public ulong R,W,O,ROP,WOP,OOP; }
+[StructLayout(LayoutKind.Sequential)]
+public struct PT_JOBOBJECT_BASIC_LIMIT_INFORMATION {
+  public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags;
+  public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit;
+  public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass;
+}
+[StructLayout(LayoutKind.Sequential)]
+public struct PT_JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+  public PT_JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation; public PT_IO_COUNTERS IoInfo;
+  public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed;
+}
+"@
+Add-Type -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+public class PTRelayWriter {
+  private readonly StreamWriter writer;
+  private readonly object lockObj = new object();
+  public PTRelayWriter(StreamWriter w) { writer = w; }
+  public void WriteLine(string json) {
+    lock (lockObj) { writer.WriteLine(json); }
+  }
+}
+public class PTLegacyTrackedProcess {
+  public Process Proc;
+  private PTRelayWriter relay;
+  public PTLegacyTrackedProcess(PTRelayWriter r) { relay = r; }
+  private static string Escape(string s) { return s; }
+  public int Start(ProcessStartInfo psi) {
+    psi.UseShellExecute = false;
+    psi.CreateNoWindow = true;
+    psi.RedirectStandardInput = true;
+    psi.RedirectStandardOutput = true;
+    psi.RedirectStandardError = true;
+    psi.StandardOutputEncoding = new UTF8Encoding(false);
+    psi.StandardErrorEncoding = new UTF8Encoding(false);
+    Proc = new Process();
+    Proc.StartInfo = psi;
+    Proc.EnableRaisingEvents = true;
+    Proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) {
+      if (e.Data != null) relay.WriteLine("{\\"type\\":\\"stdout\\",\\"pid\\":" + Proc.Id + ",\\"data\\":\\"" + Escape(e.Data) + "\\"}");
+    };
+    Proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) {
+      if (e.Data != null) relay.WriteLine("{\\"type\\":\\"stderr\\",\\"pid\\":" + Proc.Id + ",\\"data\\":\\"" + Escape(e.Data) + "\\"}");
+    };
+    Proc.Exited += delegate(object s, EventArgs e) {
+      relay.WriteLine("{\\"type\\":\\"exited\\",\\"pid\\":" + Proc.Id + ",\\"code\\":" + Proc.ExitCode + "}");
+    };
+    throw new InvalidOperationException("legacy Process.Start path disabled; use PTTrackedProcess native launcher");
+  }
+}
+"@
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$stdIn = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)
+$stdOut = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8NoBom)
+$stdOut.AutoFlush = $true
+$relay = New-Object PTRelayWriter($stdOut)
+
+function ConvertTo-WindowsArgumentString($argList) {
+  $parts = @()
+  foreach ($a in $argList) {
+    $s = [string]$a
+    if ($s.Length -gt 0 -and $s -notmatch '[\\s"]') {
+      $parts += $s
+      continue
+    }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $i = 0
+    while ($i -lt $s.Length) {
+      $numBackslashes = 0
+      while ($i -lt $s.Length -and $s[$i] -eq '\\') { $numBackslashes++; $i++ }
+      if ($i -eq $s.Length) {
+        [void]$sb.Append('\\' * ($numBackslashes * 2))
+        break
+      } elseif ($s[$i] -eq '"') {
+        [void]$sb.Append('\\' * ($numBackslashes * 2 + 1))
+        [void]$sb.Append('"')
+        $i++
+      } else {
+        [void]$sb.Append('\\' * $numBackslashes)
+        [void]$sb.Append($s[$i])
+        $i++
+      }
+    }
+    [void]$sb.Append('"')
+    $parts += $sb.ToString()
+  }
+  return [string]::Join(" ", $parts)
+}
+
+function Write-Msg($obj) {
+  $line = ($obj | ConvertTo-Json -Compress -Depth 6)
+  $relay.WriteLine($line)
+}
+
+function Get-JobPids($job) {
+  $capacity = 512
+  $bufLen = 8 + (8 * $capacity)
+  $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($bufLen)
+  try {
+    [Runtime.InteropServices.Marshal]::WriteInt32($buf, 0, $capacity)
+    [Runtime.InteropServices.Marshal]::WriteInt32($buf, 4, 0)
+    $retLen = 0
+    $ok = [PT.Win32]::QueryInformationJobObject($job, 3, $buf, [uint32]$bufLen, [ref]$retLen)
+    if (-not $ok) { return [long[]]@() }
+    $nInList = [Runtime.InteropServices.Marshal]::ReadInt32($buf, 4)
+    $result = [long[]]::new($nInList)
+    for ($i = 0; $i -lt $nInList; $i++) {
+      $result[$i] = [Runtime.InteropServices.Marshal]::ReadInt64($buf, 8 + ($i * 8))
+    }
+    return , $result
+  } finally {
+    [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+  }
+}
+
+$job = [PT.Win32]::CreateJobObjectW([IntPtr]::Zero, $null)
+if ($job -eq [IntPtr]::Zero) {
+  Write-Msg @{ type = "error"; id = $null; reasonCode = "PROCESS_TREE_JOB_CREATE_FAILED"; win32Error = [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+  exit 1
+}
+
+$info = New-Object PT_JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+$info.BasicLimitInformation.LimitFlags = [uint32]0x00002000
+$len = [Runtime.InteropServices.Marshal]::SizeOf([type][PT_JOBOBJECT_EXTENDED_LIMIT_INFORMATION])
+$ptr = [Runtime.InteropServices.Marshal]::AllocHGlobal($len)
+[Runtime.InteropServices.Marshal]::StructureToPtr($info, $ptr, $false)
+$setOk = [PT.Win32]::SetInformationJobObject($job, 9, $ptr, [uint32]$len)
+[Runtime.InteropServices.Marshal]::FreeHGlobal($ptr)
+if (-not $setOk) {
+  Write-Msg @{ type = "error"; id = $null; reasonCode = "PROCESS_TREE_JOB_CONFIG_FAILED"; win32Error = [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+  [PT.Win32]::CloseHandle($job) | Out-Null
+  exit 1
+}
+
+$requestLine = $stdIn.ReadLine()
+if ($null -eq $requestLine) {
+  [PT.Win32]::CloseHandle($job) | Out-Null
+  exit 1
+}
+$request = $requestLine | ConvertFrom-Json
+$requestId = $request.id
+$launcherSourcePath = [string]$request.launcherSourcePath
+if ([string]::IsNullOrWhiteSpace($launcherSourcePath) -or -not [IO.Path]::IsPathRooted($launcherSourcePath) -or -not [IO.File]::Exists($launcherSourcePath)) {
+  Write-Msg @{ type = "error"; id = $requestId; reasonCode = "PROCESS_TREE_LAUNCHER_UNAVAILABLE" }
+  [PT.Win32]::CloseHandle($job) | Out-Null
+  exit 1
+}
+try { Add-Type -Path $launcherSourcePath -ErrorAction Stop } catch {
+  Write-Msg @{ type = "error"; id = $requestId; reasonCode = "PROCESS_TREE_LAUNCHER_COMPILE_FAILED"; message = $_.Exception.Message }
+  [PT.Win32]::CloseHandle($job) | Out-Null
+  exit 1
+}
+$relay = New-Object PTNativeRelay($stdOut)
+
+$tracked = New-Object PTTrackedProcess($relay)
+try {
+  $overrides = @{}
+  if ($null -ne $request.env) { foreach ($prop in $request.env.PSObject.Properties) { $overrides[[string]$prop.Name] = [string]$prop.Value } }
+  $hooks = $request.testHooks
+  $readyPath = if ($null -ne $hooks) { [string]$hooks.preResumeReadyPath } else { $null }
+  $releasePath = if ($null -ne $hooks) { [string]$hooks.preResumeReleasePath } else { $null }
+  $forceAssociationFailure = $false; $forceResumeFailure = $false; $dropSpawned = $false; $delaySpawnedMs = 0; $exitBeforeSpawned = $false; $forceNotStarted = $false
+  if ($null -ne $hooks) { $forceAssociationFailure=[bool]$hooks.forceAssociationFailure; $forceResumeFailure=[bool]$hooks.forceResumeFailure; $dropSpawned=[bool]$hooks.dropSpawned; $delaySpawnedMs=[int]$hooks.delaySpawnedMs; $exitBeforeSpawned=[bool]$hooks.exitBeforeSpawned; $forceNotStarted=[bool]$hooks.forceNotStarted }
+  if ($forceNotStarted) { throw [InvalidOperationException]::new("injected pre-CreateProcess failure") }
+  [void]$tracked.Start($job, [string]$request.command, @($request.args), [string]$request.cwd, $overrides, $readyPath, $releasePath, $forceAssociationFailure, $forceResumeFailure)
+} catch {
+  $failureStage = if ($forceNotStarted) { "not_started" } else { $tracked.StartStage }
+  Write-Msg @{ type = "error"; id = $requestId; reasonCode = "PROCESS_TREE_SPAWN_FAILED"; stage = $failureStage; message = $_.Exception.Message; command = $request.command; cwd = $request.cwd }
+  [PT.Win32]::CloseHandle($job) | Out-Null
+  exit 1
+}
+if ($exitBeforeSpawned) {
+  [PT.Win32]::CloseHandle($job) | Out-Null
+  exit 0
+}
+if ($delaySpawnedMs -gt 0) { Start-Sleep -Milliseconds $delaySpawnedMs }
+if (-not $dropSpawned) { Write-Msg @{ type = "spawned"; id = $requestId; ok = $true; pid = $tracked.Pid } }
+$tracked.PublishSpawned()
+
+function Do-Terminate($id) {
+  $pidsBefore = Get-JobPids $job
+  $termOk = [PT.Win32]::TerminateJobObject($job, 1)
+  $termErr = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  $deadline = (Get-Date).AddMilliseconds(3000)
+  $pidsAfter = Get-JobPids $job
+  while ($pidsAfter.Count -gt 0 -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 50
+    $pidsAfter = Get-JobPids $job
+  }
+  $success = $termOk -and $pidsAfter.Count -eq 0
+  Write-Msg @{ type = "terminated"; id = $id; ok = $success; win32Error = $termErr; pidsBefore = @($pidsBefore); pidsAfter = @($pidsAfter) }
+  return $success
+}
+
+while ($true) {
+  $line = $stdIn.ReadLine()
+  if ($null -eq $line) {
+    Do-Terminate($null) | Out-Null
+    [PT.Win32]::CloseHandle($job) | Out-Null
+    break
+  }
+  $cmd = $null
+  try { $cmd = $line | ConvertFrom-Json } catch { continue }
+  if ($cmd.cmd -eq "status") {
+    Write-Msg @{ type = "status"; id = $cmd.id; pids = @(Get-JobPids $job) }
+  } elseif ($cmd.cmd -eq "terminate") {
+    $success = Do-Terminate($cmd.id)
+    if ($success) {
+      [PT.Win32]::CloseHandle($job) | Out-Null
+      break
+    }
+  }
+}
+`;
+
+let cachedPowerShellPath;
+function resolvePowerShell() {
+  if (cachedPowerShellPath !== undefined) return cachedPowerShellPath;
+  cachedPowerShellPath = execResolver.resolveTrustedExecutable("powershell");
+  return cachedPowerShellPath;
+}
+
+// ownershipId -> record. Un record reste present apres un arret terminal
+// (idempotence de stopTracked/verifyTerminated) jusqu'a un appel explicite
+// a forgetOwnership() — jamais supprime automatiquement.
+const trees = new Map();
+
+function isPidAlive(pid) {
+  if (typeof pid !== "number" || !Number.isFinite(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizePidList(value) {
+  const flat = Array.isArray(value) ? value.flat(Infinity) : [];
+  return flat.map((pid) => Number(pid)).filter((pid) => Number.isFinite(pid) && pid > 0);
+}
+
+// Borne memoire pour le contexte de diagnostic stderr du harnais (SEC-P0.7A
+// FIX1, finding LOW #4). Le harnais n'ecrit jamais intentionnellement de
+// donnee de commande/environnement sur son propre stderr (seul le
+// diagnostic PowerShell/.NET non sollicite peut y atterrir) ; on ne conserve
+// qu'une fenetre bornee, jamais l'integralite, pour eviter toute croissance
+// memoire non bornee ET pour limiter l'exposition si un message .NET venait
+// a echo une partie d'un chemin/argument.
+const STDERR_TAIL_MAX_CHARS = 4096;
+
+// Attache un drain TOUJOURS actif sur le stderr du harnais : le simple fait
+// de mettre le flux en mode "flowing" (listener 'data') garantit par
+// construction (Node.js) qu'aucune pression de buffer OS ne peut jamais
+// bloquer l'ecriture du harnais sur son propre stderr, quel que soit le
+// volume — condition necessaire et suffisante, indépendante de la taille
+// exacte du tampon systeme. Voir test/processTree.test.js pour une
+// demonstration isolee du risque que ceci elimine.
+function attachStderrDrain(record) {
+  record.stderrTail = "";
+  const stream = record.harnessProcess.stderr;
+  if (!stream) return;
+  stream.on("data", (chunk) => {
+    record.stderrTail += chunk.toString("utf8");
+    if (record.stderrTail.length > STDERR_TAIL_MAX_CHARS) {
+      record.stderrTail = record.stderrTail.slice(-STDERR_TAIL_MAX_CHARS);
+    }
+  });
+  stream.on("error", () => {
+    /* le stream disparait avec le processus ; rien a faire de plus */
+  });
+}
+
+// Envoie un objet JSON (une ligne) au harnais et attend la reponse portant
+// le MEME `id` de correlation. Une reponse dont l'id ne correspond a aucune
+// entree en attente est ignoree silencieusement (voir la note de
+// correlation en tete de fichier — necessaire pour un retry sur en-tete
+// timeout sans confondre une reponse tardive au premier essai avec la
+// reponse au second).
+function sendCommandRaw(record, payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    // Course possible (constatee et corrigee pendant SEC-P0.7A-FIX1) :
+    // une confirmation de succes tardive et non appariee (voir
+    // `rl.on("line")`) peut faire passer l'ownership en etat terminal ET
+    // liberer record.harnessProcess (closeHarness) de facon totalement
+    // asynchrone, y compris PENDANT qu'un appel a doStop() en cours est
+    // suspendu entre deux `await`. Sans ce garde, la tentative d'ecriture
+    // suivante plantait sur `record.harnessProcess.stdin` (devenu null).
+    // Ici, on detecte ce cas AVANT toute tentative d'ecriture et on le
+    // signale distinctement (`alreadyTerminal`) pour que l'appelant
+    // renvoie simplement le resultat (reussi) deja mis en cache, plutot
+    // que de le confondre avec un veritable timeout ou une veritable perte
+    // du harnais.
+    if (TERMINAL_STATES.has(record.state)) {
+      const err = new Error("processTree: l'ownership est deja dans un etat terminal.");
+      err.alreadyTerminal = true;
+      reject(err);
+      return;
+    }
+    if (record.harnessExited || !record.harnessProcess) {
+      const err = new Error("processTree: le harnais est deja arrete.");
+      err.reasonCode = REASON_CODES.HARNESS_LOST;
+      reject(err);
+      return;
+    }
+    const id = String(record.nextRequestId++);
+    let settled = false;
+    const entry = {
+      resolve: (msg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        record.pendingResolvers.delete(id);
+        resolve(msg);
+      },
+      reject: (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        record.pendingResolvers.delete(id);
+        reject(err);
+      },
+    };
+    const timer = setTimeout(() => {
+      // IMPORTANT (SEC-P0.7A-FIX1) : ce timeout ne signifie PAS que le
+      // harnais/job est mort. On abandonne l'ATTENTE de cette reponse
+      // precise (elle pourra arriver plus tard et sera alors simplement
+      // ignoree faute d'entree correspondante), mais on NE TOUCHE JAMAIS au
+      // harnais ici — jamais de kill, jamais de fermeture de flux. La seule
+      // preuve acceptee d'une perte reelle de capacite est l'evenement
+      // `exit` du processus harnais lui-meme (voir plus bas).
+      const err = new Error("processTree: le harnais n'a pas repondu dans le delai imparti.");
+      err.reasonCode = REASON_CODES.STOP_TIMEOUT;
+      entry.reject(err);
+    }, timeoutMs);
+
+    record.pendingResolvers.set(id, entry);
+    try {
+      record.harnessProcess.stdin.write(`${JSON.stringify({ ...payload, id })}\n`, "utf8");
+    } catch (err) {
+      entry.reject(err);
+    }
+  });
+}
+
+// Detruit explicitement les flux stdio du harnais. N'est appele que lorsque
+// le harnais est REELLEMENT en train de disparaitre (processus deja sorti,
+// ou volontairement abandonne apres un succes confirme) — jamais en reaction
+// a un simple timeout de reponse (voir sendCommandRaw ci-dessus).
+function destroyHarnessStreams(harnessProcess) {
+  if (!harnessProcess) return;
+  for (const stream of [harnessProcess.stdin, harnessProcess.stdout, harnessProcess.stderr]) {
+    try {
+      if (stream && !stream.destroyed) stream.destroy();
+    } catch {
+      /* deja detruit */
+    }
+  }
+}
+
+function closeHarness(record) {
+  try {
+    record.rl.close();
+  } catch {
+    /* deja ferme */
+  }
+  destroyHarnessStreams(record.harnessProcess);
+  record.harnessProcess = null;
+}
+
+function adoptSpawnedRecord(record, msg) {
+  if (!record || !msg || !msg.ok || !Number.isFinite(Number(msg.pid))) return false;
+  if (record.spawnPhase === "terminated_verified" || record.state === "stopped" || record.state === "ownership_lost") return false;
+  if (record.rootPid !== null && record.rootPid !== Number(msg.pid)) return false;
+  record.rootPid = Number(msg.pid);
+  record.knownPids = record.knownPids.length ? record.knownPids : [record.rootPid];
+  record.spawnPhase = "owned_running";
+  if (record.state === "starting" || record.state === "spawn_reconciling") record.state = "running";
+  return true;
+}
+
+// spawnTracked(command, args, options) -> { ownershipId, rootPid, startedAt }
+//
+// `command` DOIT etre un chemin absolu deja resolu (voir
+// execResolver.resolveTrustedExecutable) — ce module ne fait aucune
+// resolution de nom lui-meme, exactement comme le reste du projet ne spawn
+// jamais un nom nu sur un cwd potentiellement hostile (SEC-P0.1).
+async function spawnTracked(command, args = [], options = {}) {
+  if (!IS_WINDOWS) {
+    const err = new Error(
+      "processTree.spawnTracked: seule la plateforme Windows est prise en charge a ce stade (SEC-P0.7A)."
+    );
+    err.reasonCode = REASON_CODES.UNSUPPORTED_PLATFORM;
+    err.provenNotStarted = true;
+    throw err;
+  }
+  if (typeof command !== "string" || !path.win32.isAbsolute(command)) {
+    const err = new Error(
+      "processTree.spawnTracked: `command` doit etre un chemin absolu deja resolu — jamais un nom nu."
+    );
+    err.reasonCode = REASON_CODES.INVALID_COMMAND;
+    err.provenNotStarted = true;
+    throw err;
+  }
+  if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
+    throw new TypeError("processTree.spawnTracked: `args` doit etre un tableau de chaines.");
+  }
+
+  const powershellPath = resolvePowerShell();
+  if (!powershellPath) {
+    const err = new Error("processTree.spawnTracked: impossible de resoudre powershell.exe via PATH.");
+    err.reasonCode = REASON_CODES.SPAWN_FAILED;
+    err.provenNotStarted = true;
+    throw err;
+  }
+
+  const encoded = Buffer.from(HARNESS_SCRIPT, "utf16le").toString("base64");
+  const harnessProcess = spawn(
+    powershellPath,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+    { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
+  );
+
+  const ownershipId = crypto.randomUUID();
+  const record = {
+    ownershipId,
+    rootPid: null,
+    harnessProcess,
+    harnessPid: harnessProcess.pid,
+    startedAt: Date.now(),
+    state: "starting",
+    spawnPhase: "spawn_reconciling",
+    spawnRequestId: null,
+    spawnReconcilePromise: null,
+    knownPids: [],
+    stopResult: null,
+    commandChain: Promise.resolve(),
+    pendingResolvers: new Map(),
+    nextRequestId: 1,
+    harnessExited: false,
+    harnessExitInfo: null,
+    stderrTail: "",
+    // SEC-P0.7B : relais optionnel de la sortie du processus trackee vers
+    // l'appelant (server.js:runOnce en a besoin pour preserver le
+    // comportement stdout/stderr/exit-code existant). Purement informatif —
+    // ne participe JAMAIS a la machine a etats de l'ownership (voir plus
+    // bas) : un processus qui sort naturellement ne rend pas a lui seul
+    // l'ownership terminale, exactement comme SEC-P0.7A l'a etabli pour un
+    // parent qui sort en laissant des descendants vivants.
+    onStdout: typeof options.onStdout === "function" ? options.onStdout : null,
+    onStderr: typeof options.onStderr === "function" ? options.onStderr : null,
+    onExit: typeof options.onExit === "function" ? options.onExit : null,
+    rl: readline.createInterface({ input: harnessProcess.stdout }),
+  };
+  trees.set(ownershipId, record);
+  attachStderrDrain(record);
+
+  record.rl.on("line", (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    // Messages de relais non sollicites (sans id de correlation, jamais une
+    // reponse a une commande) : dispatch vers les callbacks optionnels de
+    // l'appelant, jamais traites comme une reponse de protocole ni comme un
+    // signal de terminaison. `pid` est celui du processus RACINE trackee
+    // (le seul dont ce module relaie la sortie, exactement comme
+    // cross-spawn ne donnait deja acces qu'a la sortie du processus lance
+    // directement, jamais celle d'un sous-processus).
+    if (msg && msg.type === "stdout") {
+      if (record.onStdout) record.onStdout(msg.data);
+      return;
+    }
+    if (msg && msg.type === "stderr") {
+      if (record.onStderr) record.onStderr(msg.data);
+      return;
+    }
+    if (msg && msg.type === "exited") {
+      if (record.onExit) record.onExit(msg.code);
+      return;
+    }
+    const key = msg && msg.id !== undefined && msg.id !== null ? String(msg.id) : null;
+    if (key === null) return;
+    const resolver = record.pendingResolvers.get(key);
+    if (resolver) {
+      resolver.resolve(msg);
+      return;
+    }
+    if (msg && msg.type === "spawned" && record.spawnRequestId !== null && String(msg.id) === String(record.spawnRequestId)) {
+      adoptSpawnedRecord(record, msg);
+      return;
+    }
+    // Reponse sans correspondance (retard apres un timeout de reponse deja
+    // abandonne cote Node -- voir sendCommandRaw). Ce n'est PAS ignore sans
+    // condition : un burst d'appels stopTracked() rapproches (chacun avec un
+    // timeout trop court) peut legitimement faire reussir une terminaison
+    // "en arriere-plan" du point de vue de Node (le harnais avait deja
+    // confirme le succes et clot lui-meme son job avant que Node n'ait pu
+    // faire correspondre la reponse a un appel encore en attente) -- sans
+    // ceci, ce succes reel serait perdu et l'ownership finirait a tort en
+    // "ownership_lost" au lieu de "stopped" quand le harnais se ferme juste
+    // apres (voir le test "repeated timeout"). Une confirmation de succes
+    // non appariee reste donc appliquee comme verite terrain ; tout le
+    // reste (statut, ou un echec non apparie) est ignore sans effet — cette
+    // donnee provient necessairement de NOTRE PROPRE harnais repondant a
+    // une commande que NOUS avons emise, jamais d'une source externe.
+    if (msg && msg.type === "terminated" && msg.ok === true && !TERMINAL_STATES.has(record.state)) {
+      applyConfirmedTermination(record, msg);
+    }
+  });
+
+  // `close` s'est revele NE PAS toujours se declencher de facon fiable pour
+  // ce processus (constate empiriquement : jamais recu apres un SIGKILL
+  // externe du harnais pendant le developpement de SEC-P0.7A-FIX1, alors
+  // que `exit` se declenche toujours). On s'appuie donc uniquement sur
+  // `exit`, seul evenement garanti.
+  //
+  // `exit` peut neanmoins se declencher AVANT que tout le stdout deja ecrit
+  // par le harnais (ex. un dernier message "terminated" confirmant un
+  // succes) ait fini d'etre lu cote Node. On debloque donc IMMEDIATEMENT
+  // tout appel encore en attente d'une reponse (jamais laisser un appelant
+  // pendre indefiniment), mais on DEFERE d'un tick (`setImmediate`) la
+  // decision finale de l'etat de l'ownership et le nettoyage des flux : ceci
+  // laisse le temps a un evenement `line` deja en file (qui aurait pu, via
+  // applyConfirmedTermination, deja enregistrer un succes reel) de
+  // s'executer avant qu'on ne fige a tort "ownership_lost" — sans cela, un
+  // succes reel mais tardif (burst de stopTracked() rapproches, voir test
+  // "repeated timeout") pouvait occasionnellement etre efface par une
+  // decision prise une fraction de tick trop tot.
+  harnessProcess.on("exit", (code, signal) => {
+    record.harnessExited = true;
+    record.harnessExitInfo = { code, signal };
+    for (const resolver of record.pendingResolvers.values()) {
+      const err = new Error("processTree: le harnais s'est arrete avant de repondre.");
+      err.reasonCode = REASON_CODES.HARNESS_LOST;
+      resolver.reject(err);
+    }
+    record.pendingResolvers.clear();
+
+    setImmediate(() => {
+      if (!TERMINAL_STATES.has(record.state)) {
+        record.state = "ownership_lost";
+        record.spawnPhase = "ownership_lost";
+        record.stopResult = buildOwnershipLostResult(record);
+      }
+      try {
+        record.rl.close();
+      } catch {
+        /* deja ferme */
+      }
+      destroyHarnessStreams(record.harnessProcess);
+    });
+  });
+
+  harnessProcess.stdin.on("error", () => {
+    /* gere via l'evenement exit ci-dessus */
+  });
+
+  const spawnRequest = {
+    command,
+    args,
+    cwd: typeof options.cwd === "string" ? options.cwd : null,
+    env: options.env && typeof options.env === "object" ? options.env : null,
+    launcherSourcePath: path.join(__dirname, "windowsJobLauncher.cs"),
+    testHooks: options.__testHooks && typeof options.__testHooks === "object" ? options.__testHooks : null,
+  };
+
+  let spawnResponse;
+  record.spawnRequestId = record.nextRequestId;
+  try {
+    spawnResponse = await sendCommandRaw(record, spawnRequest, options.spawnTimeoutMs || 10000);
+  } catch (err) {
+    record.spawnPhase = "spawn_reconciling";
+    record.state = record.harnessExited ? "ownership_lost" : "spawn_reconciling";
+    if (record.harnessExited) record.stopResult = buildOwnershipLostResult(record);
+    return { ownershipId, rootPid: record.rootPid, startedAt: record.startedAt, spawnState: record.state === "ownership_lost" ? "ownership_lost" : "spawn_reconciling", reasonCode: err && err.reasonCode };
+  }
+
+  if (spawnResponse && spawnResponse.stage === "not_started") {
+    record.spawnPhase = "not_started";
+    record.state = "stopped";
+    trees.delete(ownershipId);
+    const err = new Error("processTree.spawnTracked: bootstrap prouve sans creation de root");
+    err.reasonCode = REASON_CODES.NOT_STARTED;
+    err.provenNotStarted = true;
+    err.details = { command, args, cwd: options.cwd };
+    throw err;
+  }
+
+  if (spawnResponse && spawnResponse.stage === "terminated_verified") {
+    record.spawnPhase = "terminated_verified";
+    record.state = "stopped";
+    trees.delete(ownershipId);
+    const err = new Error("processTree.spawnTracked: bootstrap termine avant publication de spawned");
+    err.reasonCode = REASON_CODES.ALREADY_EXITED;
+    err.provenTerminated = true;
+    err.details = { command, args, cwd: options.cwd };
+    throw err;
+  }
+
+  if (!spawnResponse || spawnResponse.type !== "spawned" || !spawnResponse.ok) {
+    if (!(spawnResponse && SPAWN_PHASES.has(spawnResponse.stage))) record.spawnPhase = "spawn_reconciling";
+    record.state = record.harnessExited ? "ownership_lost" : "spawn_reconciling";
+    if (record.harnessExited) record.stopResult = buildOwnershipLostResult(record);
+    return { ownershipId, rootPid: record.rootPid, startedAt: record.startedAt, spawnState: record.state === "ownership_lost" ? "ownership_lost" : "spawn_reconciling", reasonCode: (spawnResponse && spawnResponse.reasonCode) || REASON_CODES.SPAWN_RECONCILING };
+  }
+
+  adoptSpawnedRecord(record, spawnResponse);
+  record.state = "running";
+
+  return { ownershipId, rootPid: record.rootPid, startedAt: record.startedAt, spawnState: "owned_running" };
+}
+
+async function reconcileSpawn(ownershipId, options = {}) {
+  const record = trees.get(ownershipId);
+  if (!record) return { ok: false, reasonCode: REASON_CODES.UNTRACKED, ownershipId };
+  if (record.spawnReconcilePromise) return record.spawnReconcilePromise;
+  if (record.spawnPhase === "not_started") return { ok: true, state: "not_started", ownershipId };
+  if (record.state === "stopped" || record.spawnPhase === "terminated_verified") return { ok: true, state: "terminated_verified", ownershipId };
+  if (record.state === "ownership_lost" || record.spawnPhase === "ownership_lost") return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId };
+
+  const budgetMs = options.budgetMs || 3000;
+  const pollMs = options.pollIntervalMs || 100;
+  const commandTimeoutMs = options.commandTimeoutMs || 500;
+  record.spawnPhase = "spawn_reconciling";
+  record.state = "spawn_reconciling";
+  record.spawnReconcilePromise = (async () => {
+    const deadline = Date.now() + budgetMs;
+    while (Date.now() < deadline) {
+      if (record.harnessExited || !record.harnessProcess) {
+        record.spawnPhase = "ownership_lost";
+        record.state = "ownership_lost";
+        record.stopResult = buildOwnershipLostResult(record);
+        return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId };
+      }
+      try {
+        const status = await sendCommandRaw(record, { cmd: "status" }, Math.min(commandTimeoutMs, Math.max(1, deadline - Date.now())));
+        if (status && status.type === "status" && Array.isArray(status.pids)) {
+          const statusPids = normalizePidList(status.pids);
+          if (statusPids.length > 0) {
+            record.rootPid = record.rootPid || statusPids[0];
+            record.knownPids = statusPids;
+            record.spawnPhase = "owned_running";
+            record.state = "running";
+            return { ok: true, state: "owned_running", ownershipId, rootPid: record.rootPid, pids: record.knownPids };
+          }
+          record.spawnPhase = "terminated_verified";
+          const result = applyConfirmedTermination(record, { pidsBefore: [], pidsAfter: [] });
+          record.spawnPhase = "terminated_verified";
+          return { ok: true, state: "terminated_verified", ownershipId, result };
+        }
+      } catch (err) {
+        if (record.harnessExited) {
+          record.spawnPhase = "ownership_lost";
+          record.state = "ownership_lost";
+          record.stopResult = buildOwnershipLostResult(record);
+          return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId };
+        }
+      }
+      await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+    }
+    record.spawnPhase = "ownership_lost";
+    record.state = "ownership_lost";
+    record.stopResult = buildOwnershipLostResult(record);
+    return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.SPAWN_RECONCILING, ownershipId };
+  })();
+  try {
+    return await record.spawnReconcilePromise;
+  } finally {
+    record.spawnReconcilePromise = null;
+  }
+}
+
+// Coeur de stopTracked. SEC-P0.7A-FIX1 : un echec ne fige l'ownership en
+// etat TERMINAL ("ownership_lost") QUE si la mort du harnais est
+// effectivement confirmee (record.harnessExited / rejet HARNESS_LOST).
+// Tout le reste (timeout de reponse, terminaison rapportee incomplete par
+// le harnais lui-meme encore vivant) reste "stop_unconfirmed" : un appel
+// ulterieur re-essaiera sur EXACTEMENT le meme harnais/job.
+async function doStop(record, timeoutMs) {
+  if (TERMINAL_STATES.has(record.state)) return record.stopResult;
+
+  record.state = "stopping";
+
+  let statusMsg;
+  try {
+    statusMsg = await sendCommandRaw(record, { cmd: "status" }, timeoutMs);
+  } catch (err) {
+    if (err.alreadyTerminal) return record.stopResult;
+    return handleStopError(record, err);
+  }
+
+  if (statusMsg && statusMsg.type === "status" && normalizePidList(statusMsg.pids).length === 0) {
+    return applyConfirmedTermination(record, { pidsBefore: [], pidsAfter: [] });
+  }
+
+  let termMsg;
+  try {
+    termMsg = await sendCommandRaw(record, { cmd: "terminate" }, timeoutMs);
+  } catch (err) {
+    if (err.alreadyTerminal) return record.stopResult;
+    return handleStopError(record, err);
+  }
+
+  const pidsBefore = normalizePidList(termMsg && termMsg.pidsBefore);
+  const pidsAfter = normalizePidList(termMsg && termMsg.pidsAfter);
+  // Verification independante cote Node (invariants #6/#7) : ne fait jamais
+  // confiance au seul rapport du harnais — reverifie chaque PID connu via
+  // une primitive OS distincte (process.kill(pid, 0)), jamais une simple
+  // absence d'exception au niveau du harnais.
+  const stillAlive = pidsBefore.filter(isPidAlive);
+  record.knownPids = pidsBefore;
+
+  if (pidsBefore.length === 0 || (termMsg && termMsg.ok && pidsAfter.length === 0 && stillAlive.length === 0)) {
+    return applyConfirmedTermination(record, { pidsBefore, pidsAfter });
+  }
+
+  // Le harnais a repondu (il est donc toujours vivant et son job toujours
+  // ouvert), mais la terminaison n'est PAS confirmee complete. Ce n'est PAS
+  // une preuve de perte de capacite : le harnais lui-meme reste dans sa
+  // boucle de commandes, job ouvert, pret pour un retry. Etat recuperable.
+  const result = stillAlive.length > 0 && stillAlive.length < pidsBefore.length
+    ? { ok: false, reasonCode: REASON_CODES.PARTIAL, ownershipId: record.ownershipId, pidsBefore, pidsAfter, stillAlive }
+    : {
+        ok: false,
+        reasonCode: REASON_CODES.KILL_FAILED,
+        ownershipId: record.ownershipId,
+        pidsBefore,
+        pidsAfter,
+        stillAlive,
+        win32Error: termMsg && termMsg.win32Error,
+      };
+  record.state = "stop_unconfirmed";
+  record.stopResult = result;
+  return result;
+}
+
+// Applique une confirmation de terminaison reussie (pidsBefore vide =
+// ALREADY_EXITED, ou pidsAfter vide apres un "terminate" reussi) : fige
+// l'ownership en etat terminal "stopped" et ferme le harnais cote Node.
+// Partagee entre le flux normal de doStop ET le traitement d'une reponse
+// "terminated" tardive/non appariee (voir le handler `rl.on("line")`) —
+// dans les deux cas, la source est necessairement NOTRE PROPRE harnais.
+function applyConfirmedTermination(record, { pidsBefore, pidsAfter }) {
+  const result = {
+    ok: true,
+    reasonCode: pidsBefore.length === 0 ? REASON_CODES.ALREADY_EXITED : undefined,
+    ownershipId: record.ownershipId,
+    pidsBefore,
+    pidsAfter,
+  };
+  record.knownPids = pidsBefore;
+  record.state = "stopped";
+  record.spawnPhase = "terminated_verified";
+  record.stopResult = result;
+  closeHarness(record);
+  return result;
+}
+
+function buildOwnershipLostResult(record) {
+  return {
+    ok: false,
+    reasonCode: REASON_CODES.HARNESS_LOST,
+    ownershipId: record.ownershipId,
+    message:
+      "Le harnais (et donc le seul handle du Job Object) s'est reellement arrete : capacite de terminaison perdue de facon irrecuperable pour cette ownership. Jamais compense par un mecanisme base sur le PID/nom.",
+  };
+}
+
+// Traite l'echec d'un sendCommandRaw (timeout de reponse OU harnais
+// confirme mort). Les deux cas sont traites tres differemment :
+//   - STOP_TIMEOUT (le harnais n'a pas eu le temps de repondre) : jamais de
+//     kill du harnais ici, jamais d'etat terminal. Recuperable.
+//   - HARNESS_LOST (le processus harnais est REELLEMENT sorti — l'evenement
+//     `exit` a deja mis record.harnessExited a true et bascule l'etat en
+//     "ownership_lost" avant meme d'arriver ici) : terminal, irrecuperable.
+function handleStopError(record, err) {
+  // Re-verification FRAICHE avant d'interpreter quoi que ce soit : entre le
+  // moment ou CET appel a commence (et a vu un etat non-terminal) et celui
+  // ou son propre echec est traite ICI, une confirmation de succes tardive
+  // et non appariee (voir `rl.on("line")`/applyConfirmedTermination) a pu
+  // arriver de facon totalement asynchrone et deja enregistrer un succes
+  // reel. Un succes deja constate ne doit JAMAIS etre ecrase par un echec
+  // qui n'a plus lieu d'etre — race identifiee et corrigee pendant
+  // SEC-P0.7A-FIX1 (voir test "repeated timeout").
+  if (record.state === "stopped") return record.stopResult;
+
+  const reasonCode = (err && err.reasonCode) || REASON_CODES.STOP_TIMEOUT;
+
+  if (reasonCode === REASON_CODES.HARNESS_LOST || record.harnessExited) {
+    // Le handler `exit` a normalement deja positionne record.state /
+    // record.stopResult (voir plus haut) ; on les (re)pose ici aussi par
+    // robustesse, au cas ou ce chemin serait atteint avant que l'evenement
+    // `exit` n'ait fini de se propager.
+    const result = record.stopResult && record.stopResult.reasonCode === REASON_CODES.HARNESS_LOST
+      ? record.stopResult
+      : buildOwnershipLostResult(record);
+    record.state = "ownership_lost";
+    record.stopResult = result;
+    return result;
+  }
+
+  // Simple timeout de reponse : le harnais est presume toujours vivant
+  // (aucune preuve du contraire). On ne le touche pas. Etat recuperable :
+  // un stopTracked ulterieur re-essaiera sur ce meme harnais/job.
+  const result = {
+    ok: false,
+    reasonCode: REASON_CODES.STOP_TIMEOUT,
+    ownershipId: record.ownershipId,
+    message: err && err.message,
+  };
+  record.state = "stop_unconfirmed";
+  record.stopResult = result;
+  return result;
+}
+
+// stopTracked(ownershipId, options) -> { ok, reasonCode?, pidsBefore?, pidsAfter?, ... }
+//
+// Idempotent sur SUCCES (invariant #8) : une fois "stopped", tout appel
+// ulterieur renvoie le meme resultat mis en cache sans jamais re-emettre de
+// commande. Sur un ECHEC recuperable ("stop_unconfirmed"), au contraire, un
+// appel ulterieur RE-ESSAIE reellement (SEC-P0.7A-FIX1) — toujours scope a
+// exactement le meme ownershipId/harnais/job, jamais un mecanisme plus
+// large. Les appels concurrents sur le meme ownership restent serialises
+// via record.commandChain : jamais deux tentatives en vol simultanement sur
+// le meme harnais.
+async function stopTracked(ownershipId, options = {}) {
+  const timeoutMs = options.timeoutMs || 5000;
+  const record = trees.get(ownershipId);
+  if (!record) {
+    return { ok: false, reasonCode: REASON_CODES.UNTRACKED, ownershipId };
+  }
+  const next = record.commandChain.then(
+    () => doStop(record, timeoutMs),
+    () => doStop(record, timeoutMs)
+  );
+  record.commandChain = next;
+  return next;
+}
+
+// verifyTerminated(ownershipId, options) -> { ok, reasonCode?, remainingPids?, checkedPids }
+//
+// Verification INDEPENDANTE de stopTracked : ne parle jamais au harnais
+// (qui peut deja etre mort, ou juste lent a repondre), ne fait que
+// reinterroger l'OS directement pour chaque PID historiquement connu de
+// cette ownership. Utile pour reconfirmer un arret, ou pour attendre une
+// terminaison lente sans reemettre de commande.
+async function verifyTerminated(ownershipId, options = {}) {
+  const timeoutMs = options.timeoutMs || 5000;
+  const pollIntervalMs = options.pollIntervalMs || 100;
+  const record = trees.get(ownershipId);
+  if (!record) {
+    return { ok: false, reasonCode: REASON_CODES.UNTRACKED, ownershipId };
+  }
+
+  const pidsToCheck = record.knownPids.length ? record.knownPids : record.rootPid ? [record.rootPid] : [];
+  const deadline = Date.now() + timeoutMs;
+  let remaining = pidsToCheck.filter(isPidAlive);
+  while (remaining.length > 0 && Date.now() < deadline) {
+    // eslint-disable-next-line no-await-in-loop
+    await sleep(pollIntervalMs);
+    remaining = pidsToCheck.filter(isPidAlive);
+  }
+
+  if (remaining.length === 0) {
+    return { ok: true, ownershipId, checkedPids: pidsToCheck };
+  }
+  return {
+    ok: false,
+    reasonCode: REASON_CODES.STOP_TIMEOUT,
+    ownershipId,
+    remainingPids: remaining,
+    checkedPids: pidsToCheck,
+  };
+}
+
+// getOwnershipState(ownershipId) -> snapshot securise (jamais l'objet
+// ChildProcess brut) ou null si totalement inconnu/oublie. Introspection
+// uniquement — jamais utilise pour decider d'une terminaison.
+function getOwnershipState(ownershipId) {
+  const record = trees.get(ownershipId);
+  if (!record) return null;
+  return {
+    ownershipId: record.ownershipId,
+    state: record.state,
+    spawnPhase: record.spawnPhase,
+    rootPid: record.rootPid,
+    harnessPid: record.harnessPid,
+    harnessAvailable: !record.harnessExited,
+    startedAt: record.startedAt,
+    knownPids: [...record.knownPids],
+  };
+}
+
+// forgetOwnership(ownershipId) -> boolean (true si un enregistrement a ete
+// retire). Nettoyage EXPLICITE et volontaire, jamais automatique : une
+// suppression automatique apres arret casserait l'idempotence de
+// stopTracked/verifyTerminated. Ne fait rien (renvoie false) tant que
+// l'ownership n'est pas dans un etat TERMINAL ("stopped"/"ownership_lost")
+// — en particulier jamais pendant "stop_unconfirmed" (un retry doit encore
+// rester possible) ni pendant une operation en vol. Ne contient aucun appel
+// kill/terminate : une suppression ne peut donc jamais devenir un
+// mecanisme de terminaison non correle.
+function forgetOwnership(ownershipId) {
+  const record = trees.get(ownershipId);
+  if (!record) return false;
+  if (!TERMINAL_STATES.has(record.state)) return false;
+  trees.delete(ownershipId);
+  return true;
+}
+
+// SEC-P0.7B-FIX1 : diagnostic en LECTURE SEULE pour le garde-fou permanent de
+// taille de charge -EncodedCommand (voir test/processTree.test.js, revue
+// independante SEC-P0.7B : ~23% de marge seulement sous la limite Windows
+// CreateProcess). N'ajoute AUCUN comportement a spawnTracked lui-meme —
+// HARNESS_SCRIPT est un gabarit statique (protocole stdin/stdout ; commande
+// et arguments de l'agent ne sont jamais concatenes dans le script), donc un
+// seuil statique est correct ici. Seuil delibérement conservateur (~85% de
+// la limite reelle) : suffisamment sous la limite pour absorber la
+// croissance future du harnais SANS s'en approcher dangereusement.
+const WINDOWS_COMMAND_LINE_LIMIT_CHARS = 32767;
+const MAX_ENCODED_COMMAND_CHARS = 28000;
+function getEncodedCommandSize() {
+  const encoded = Buffer.from(HARNESS_SCRIPT, "utf16le").toString("base64");
+  return {
+    scriptChars: HARNESS_SCRIPT.length,
+    encodedChars: encoded.length,
+    maxEncodedChars: MAX_ENCODED_COMMAND_CHARS,
+    windowsLimitChars: WINDOWS_COMMAND_LINE_LIMIT_CHARS,
+  };
+}
+
+module.exports = {
+  REASON_CODES,
+  spawnTracked,
+  reconcileSpawn,
+  stopTracked,
+  verifyTerminated,
+  getOwnershipState,
+  forgetOwnership,
+  getEncodedCommandSize,
+};

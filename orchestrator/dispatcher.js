@@ -133,9 +133,10 @@ function createDispatcher({ maxConcurrent, isProviderBusy, retryIntervalMs = 250
 
   // Vide la file d'un provider (jobs pas encore demarres) et rejette leurs
   // promesses — utilise par stop-all (M3). Ne touche PAS a un job DEJA en
-  // cours d'execution (active[provider]) : le seul moyen de l'arreter est de
-  // tuer son vrai processus CLI, ce que teamService.js fait via
-  // currentChild[provider], en dehors du dispatcher.
+  // cours d'execution (active[provider]) : le seul moyen de l'arreter est
+  // via l'ownership trackee (executionOwnership.stopExecution), ce que
+  // teamService.js fait en dehors du dispatcher (voir teamService.stopAll,
+  // SEC-P0.7C).
   function clearQueue(provider, reason = "Arrete par l'utilisateur.") {
     assertKnownProvider(provider);
     clearRetry(provider);

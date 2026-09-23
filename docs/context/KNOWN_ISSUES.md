@@ -4,6 +4,40 @@ Chaque entrée : ID, statut, sévérité, description, reproduction, conséquenc
 
 ---
 
+## SEC-P0.7 — checkpoint intermédiaire
+
+Ce checkpoint ne constitue pas la clôture de SEC-P0.7.
+
+**VERIFIED:**
+
+- Condition #1 — SIGINT/SIGTERM ;
+- Condition #2 — validation real-process et `npm test` ×3 ;
+- Blocker #1 HIGH — lancement atomique Windows Job Object ;
+- Blocker #2 HIGH — conservation et réconciliation d'une ownership ambiguë.
+
+**OPEN:**
+
+- Blocker #3 MEDIUM — DESIGN READY, implementation pending ;
+- Blocker #4 MEDIUM — pending.
+
+**NOT DONE:**
+
+- revue globale finale SEC-P0.7 ;
+- validation complète finale ;
+- clean rebuild ;
+- smoke test de l'EXE packagé ;
+- clôture SEC-P0.7.
+
+Invariant Blocker #1 : `CreateProcessW(CREATE_SUSPENDED)` → `PROC_THREAD_ATTRIBUTE_JOB_LIST` → `IsProcessInJob` → `ResumeThread` → `spawned`.
+
+Invariant Blocker #2 : ambiguous spawn → ownership retained → provider locked → bounded reconciliation → release seulement après `not_started` ou `terminated_verified` ; `ownership_lost` reste fail-closed.
+
+Blocker #3 n'est pas implémenté : DESIGN READY / implementation pending.
+
+Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration processTree/server, groupe ambiguous-spawn ×10, processTree ×5, processTreeServerIntegration ×5, executionOwnership ×5, Stop/execution ownership ×5 et stopAllShutdown ×3, tous sans résidu attribuable après correction de la fixture C/D. Le résidu C/D initial provenait de la fixture de test et a été corrigé sans affaiblir `ownership_lost`.
+
+---
+
 ## ISSUE-001 — Remediation pouvait laisser un downstream bloqué indéfiniment sans escalade
 
 **Status:** CLOSED (corrigé et committé, `64704f2`)
@@ -69,6 +103,48 @@ Chaque entrée : ID, statut, sévérité, description, reproduction, conséquenc
 **Related files:** `orchestrator/sessionIds.js`, `orchestrator/teamService.js` (`buildTaskPrompt`).
 
 **Direction proposée :** mesurer d'abord si le cache de tokens via reprise de session PAR AGENT apporte un gain réel avant de l'intégrer — ne pas le câbler par principe.
+
+---
+
+## ISSUE-005 — `npm test` (concurrence par défaut) se bloque indéfiniment quand plusieurs fichiers real-process tournent en parallèle
+
+**Status:** CLOSED côté cause racine (identifiée) et mitigation (appliquée, non commitée) — voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), section "2026-09-22 session", rounds 3-4.
+**Severity:** Élevée pour l'infrastructure de test (empêchait toute preuve fiable de `npm test`), nulle en production par défaut (voir ci-dessous).
+
+**Description:** `node --test test/*.test.js` (concurrence par défaut) se bloquait de façon reproductible (3/3 tentatives) dès qu'assez de fichiers utilisant de vrais sous-processus Windows (harnais PowerShell/Job Object, ou opérations Git réelles) tournaient en parallèle. Une combinaison de ≤3 fichiers réels-process ne bloque jamais ; une combinaison de 6 (`processTree.test.js`, `processTreeServerIntegration.test.js`, `stopAllShutdown.test.js`, `worktreeService.test.js`, `teamServiceWorktree.test.js`, `teamServiceIntegration.test.js`) bloque de façon fiable et rapide.
+
+**Reproduction :** `node --test --test-reporter=spec` sur ces 6 fichiers ensemble ; le worker bloqué reste vivant (`Responding=True`), sans jamais planter ni progresser, pendant des dizaines de minutes sans intervention.
+
+**Cause racine (confiance élevée, ligne de code exacte non isolée) :** contention entre plusieurs harnais PowerShell/Job-Object réels actifs simultanément, chacun dans son propre process worker `node --test`. `orchestrator/processTree.js` (code PRODUCTION) a été relu intégralement : son protocole (`sendCommandRaw`) a toujours des timeouts bornés explicites (10s spawn, 5s stop par défaut) — **l'absence de timeout responsable du blocage n'est pas dans ce module**, elle est ailleurs (teardown de test ou ordonnancement interne de `node --test` sous charge), non isolée précisément. Preuve décisive : `node --test --test-concurrency=1` sur les 31 fichiers **ne bloque jamais** (654 tests, 651 pass, 1 fail sans rapport, 2 skip, ~8min50).
+
+**Consequence :** `npm test` ne pouvait produire aucun résultat exploitable avant cette investigation — pas un défaut du code produit lui-même, mais une incapacité à le prouver testé.
+
+**Related files :** `orchestrator/processTree.js` (lu, non modifié), `package.json` (correctif).
+
+**Direction (appliquée, non commitée) :** `package.json` sépare `test` en `test:ordinary` (24 fichiers légers, concurrence par défaut) + `test:real-process` (les 7 fichiers real-process, `node --test --test-concurrency=1`), chaînés par `npm test = test:ordinary && test:real-process`. Vérifié programmatiquement : les deux listes sont disjointes et couvrent exactement les 31 fichiers du dépôt (pas de glob négatif, deux listes explicites). `--test-timeout` existe et fonctionne sur Node v24.12.0 mais n'a pas été ajouté (hors périmètre du correctif minimal demandé).
+
+**Note pour la production :** `orchestrator/processTree.js`/`executionOwnership.js` sont le MÊME code qu'en production. Le facteur déclenchant (nombre de harnais réels actifs simultanément) est structurellement possible en production sous une configuration à très haute concurrence — mais `orchestrator/dispatcher.js` limite par défaut à 1 exécution par provider (2 providers = 2 harnais max), bien en dessous du seuil de reproduction observé (6). Risque jugé faible en configuration par défaut ; non formellement exclu en configuration à concurrence élevée. Extrapolation raisonnée, jamais observée en pratique.
+
+**Ce qui reste à faire :** la validation finale (3 runs consécutifs de `npm test` tous verts) n'a pas encore été complétée — bloquée par ISSUE-006 ci-dessous. Voir [`CURRENT_STATE.md`](./CURRENT_STATE.md) pour l'état exact et la prochaine étape.
+
+---
+
+## ISSUE-006 — `PING.exe` orphelins laissés par les fixtures de test "bystander" (nettoyage cmd.exe/ping.exe cassé sous Windows)
+
+**Status:** OPEN — 13/14 sites corrigés (non commité), 1 site restant identifié et non corrigé (décision en attente). Voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), rounds 5-6.
+**Severity:** Basse pour la sécurité (voir "Violation de l'ownership ?" ci-dessous — aucune trouvée), moyenne pour l'hygiène de la suite de tests (bloque la validation finale d'ISSUE-005).
+
+**Description :** `npm run test:real-process` peut se terminer proprement (exit 0, tous les tests passent) tout en laissant des `PING.exe` orphelins vivants. Origine identifiée précisément : ~8 fixtures de test délibérées ("bystander", pour prouver qu'un processus non tracké n'est jamais touché) font `spawn(CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"])` puis, en nettoyage, `process.kill(bystander.pid, "SIGTERM")` — mais `bystander.pid` est le PID de **`cmd.exe`**, pas de `ping.exe` (son enfant). Windows n'a pas de cascade de terminaison parent→enfant automatique : tuer `cmd.exe` laisse `ping.exe` orphelin et vivant.
+
+**Reproduction :** exécuter individuellement `test/processTree.test.js`, `test/processTreeServerIntegration.test.js`, `test/stopAllShutdown.test.js` (les 3 seuls fichiers concernés, sur les 7 real-process) avec une capture PID/CreationDate des `PING.exe` avant/après chacun.
+
+**Violation de l'ownership SEC-P0.7 ? Non.** Aucun cas trouvé où `stopTracked`/`executionOwnership.stopExecution` a positivement rapporté un succès sur un processus qui se serait ensuite révélé vivant — ces bystanders ne sont jamais soumis au Job Object par construction du test (c'est justement ce qu'ils vérifient). Le seul cas voisin (`FIX1-D`, qui tue délibérément le harnais tracké pour simuler `HARNESS_LOST`) voit le produit rapporter honnêtement l'échec (`ok:false`, fail-closed) plutôt qu'un faux succès — comportement déjà documenté et accepté, pas une découverte nouvelle.
+
+**Correctif appliqué (13/14 sites, non commité) :** dans les 3 fichiers concernés — (a) 8 spawns bystander changés en `spawn("ping", ["-t","127.0.0.1"])` direct (le PID conservé devient le vrai PID de `ping.exe`) ; (b) 5 cleanups après un scénario `HARNESS_LOST` (qui doivent rester `cmd.exe /c ping -t` car ils passent par la vraie API produit) reçoivent un nouveau helper local `killTreeByPid(pid)` (`taskkill /PID <pid> /T /F`, jamais par nom) au lieu du `process.kill` non cascadant.
+
+**Site restant (non corrigé) :** test **21** de `test/processTreeServerIntegration.test.js` ("la référence partagée `activeExecutions` reste peuplée pendant la réconciliation post-sortie-racine") — ne contient aucun pattern bystander/cleanup ; contrairement au test **4** (qui attend explicitement `reconciled === true` et `verifyTerminated().ok === true`), il vérifie `activeExecutions` juste après la sortie de la racine tracée sans attendre que la réconciliation automatique en arrière-plan du produit ait fini de terminer le descendant détaché. Le fichier se termine probablement avant, laissant `ping.exe` orphelin.
+
+**Direction proposée (non implémentée) :** ajouter une attente explicite de réconciliation avant la fin du test 21, sur le modèle du test 4 — modifie le déroulé temporel du test, pas seulement son nettoyage, d'où la décision explicite en attente plutôt qu'un correctif appliqué unilatéralement.
 
 ---
 

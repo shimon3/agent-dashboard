@@ -5,6 +5,7 @@
 
 const { app, BrowserWindow, shell, dialog, ipcMain } = require("electron");
 const path = require("path");
+const { createShutdownCoordinator } = require("./orchestrator/shutdownCoordinator");
 
 // SEC-P1.6 : empeche plusieurs instances concurrentes d'Agent Dashboard —
 // sans ca, un second double-clic sur l'EXE pendant que l'app tourne deja
@@ -23,7 +24,26 @@ if (!gotSingleInstanceLock) {
   let mainWindow;
   let activePort;
   let localServer = null; // module server.js, une fois require() (voir app.whenReady ci-dessous)
-  let isQuitting = false;
+
+  // SEC-P0.7C : coordinateur d'arret extrait dans un module PRODUCTION
+  // independamment testable (orchestrator/shutdownCoordinator.js) — jamais
+  // une logique d'arret dupliquee ici. Les callbacks ci-dessous restent de
+  // simples adaptateurs vers localServer (assigne plus bas par
+  // app.whenReady) : ils ne sont invoques qu'au moment reel de l'arret,
+  // largement apres que localServer soit deja pret.
+  const shutdownCoordinator = createShutdownCoordinator({
+    stopAllChildren: () => localServer.stopAllChildren(),
+    closeServer: (cb) => localServer.server.close(cb),
+    quit: () => app.quit(),
+    deadlineMs: 5000,
+    logDebug: (level, message) => {
+      try {
+        localServer.logDebug(level, message);
+      } catch {
+        console.error(message);
+      }
+    },
+  });
 
   app.on("second-instance", () => {
     // Un second lancement (double-clic pendant que l'app tourne deja) :
@@ -106,39 +126,22 @@ if (!gotSingleInstanceLock) {
     if (process.platform !== "darwin") app.quit();
   });
 
-  // SEC-P1.6 : arret propre avant que le process ne se termine reellement —
-  // un agent Claude/Codex encore en cours au moment de la fermeture de la
-  // fenetre ne doit jamais survivre en sous-processus orphelin sur Windows
-  // (rien ne rattache automatiquement son cycle de vie a celui du process
-  // parent, a la difference d'un groupe de process POSIX). Reutilise
-  // EXACTEMENT la meme logique que POST /api/stop-all (voir
-  // server.js:stopAllChildren), jamais une deuxieme implementation qui
-  // pourrait diverger. `isQuitting` + preventDefault() evite toute boucle :
-  // le second passage (declenche par notre propre app.quit() ci-dessous)
-  // voit isQuitting deja vrai et laisse la fermeture reelle se produire.
+  // SEC-P1.6 / SEC-P0.7C : arret propre avant que le process ne se termine
+  // reellement — un agent Claude/Codex encore en cours au moment de la
+  // fermeture de la fenetre ne doit jamais survivre en sous-processus
+  // orphelin sur Windows (rien ne rattache automatiquement son cycle de vie
+  // a celui du process parent, a la difference d'un groupe de process
+  // POSIX). Toute la sequence (Stop-All VERIFIE et borne par un delai
+  // explicite, puis fermeture du serveur, puis quit reel) vit dans
+  // orchestrator/shutdownCoordinator.js — un module PRODUCTION
+  // independamment testable, jamais une logique dupliquee ici (voir la
+  // revue independante SEC-P0.7B-FIX1, section 17). La reentrance
+  // (avant-quit qui se declenche plusieurs fois, y compris celui provoque
+  // par notre propre app.quit() final) est geree PAR ce module
+  // (handleBeforeQuit renvoie false et ne fait rien de plus si un arret est
+  // deja en cours).
   app.on("before-quit", (event) => {
-    if (isQuitting || !localServer) return;
-    isQuitting = true;
-    event.preventDefault();
-    (async () => {
-      try {
-        localServer.stopAllChildren();
-      } catch {
-        // Rien de plus a faire cote UI : on quitte quand meme, jamais
-        // bloquer la fermeture de l'app pour un arret de sous-processus qui
-        // echoue.
-      }
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        app.quit();
-      };
-      localServer.server.close(finish);
-      // Filet de securite : si server.close() ne rappelle jamais (ex. une
-      // connexion WebSocket qui ne se termine pas d'elle-meme), ne jamais
-      // bloquer indefiniment la fermeture de l'app.
-      setTimeout(finish, 2000).unref();
-    })();
+    if (!localServer) return;
+    shutdownCoordinator.handleBeforeQuit(event);
   });
 }

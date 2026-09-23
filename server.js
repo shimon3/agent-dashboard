@@ -29,6 +29,8 @@ const projectContext = require("./orchestrator/projectContext");
 const { createLocalAuth, safeAuthEvent, SESSION_COOKIE } = require("./orchestrator/localAuth");
 const { resolveTrustedExecutable } = require("./orchestrator/execResolver");
 const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
+const processTree = require("./orchestrator/processTree");
+const { createExecutionOwnershipController } = require("./orchestrator/executionOwnership");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -138,6 +140,22 @@ wss.on("connection", (ws) => {
   ws.send(JSON.stringify({ type: "config", projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable }));
   ws.send(JSON.stringify({ type: "usage", ...usageTracker.state }));
   for (const entry of debugLog) ws.send(JSON.stringify({ type: "debug", entry }));
+  // SEC-P0.7C : etat ownership_lost/stop_unconfirmed PERSISTANT, pas
+  // seulement un toast au moment de la transition (revue independante
+  // SEC-P0.7B-FIX1, section 3 : "prefer a persistent status derived from
+  // the authoritative execution record"). Un client qui se connecte APRES
+  // coup (page rechargee, nouvel onglet) doit quand meme apprendre qu'un
+  // provider reste indisponible — derive ici directement du record
+  // authoritatif d'executionOwnership, jamais d'un etat reconstruit a la
+  // main. Reutilise le MEME evenement "agent-control" que la diffusion en
+  // temps reel (voir orchestrator/executionOwnership.js) — aucun nouveau
+  // canal.
+  for (const agent of ["claude", "codex"]) {
+    const execution = executionOwnership.getExecution(agent);
+    if (execution && (execution.state === "ownership_lost" || execution.state === "stop_unconfirmed")) {
+      ws.send(JSON.stringify({ type: "agent-control", agent, executionId: execution.executionId, outcome: execution.state }));
+    }
+  }
 });
 
 // --- Etat global ---------------------------------------------------------
@@ -178,6 +196,31 @@ function isValidAgent(agent) {
   return agent === "claude" || agent === "codex";
 }
 
+// SEC-P0.7C (revue independante SEC-P0.7B-FIX1, section 3 "ownership_lost
+// operator visibility") : busy[agent] a lui seul ne distingue pas une
+// occupation ORDINAIRE (temporaire, se resorbe d'elle-meme des que
+// l'execution en cours se termine) d'une ownership_lost (PERMANENTE tant
+// que l'application n'est pas redemarree — voir executionOwnership.js).
+// Utiliser partout le MEME message generique "occupe pour l'instant" pour
+// les deux laisserait a tort croire qu'attendre/reessayer suffira. Jamais
+// d'instruction a tuer un processus par nom d'executable ici, jamais de
+// promesse de recuperation automatique fabriquee.
+function describeProviderUnavailability(agent) {
+  const label = agent === "claude" ? "Claude" : "Codex";
+  const execution = executionOwnership.getExecution(agent);
+  if (execution && execution.state === "ownership_lost") {
+    return {
+      code: "OWNERSHIP_LOST",
+      error:
+        `${label} : le suivi du processus a ete perdu de facon irrecuperable (harnais disparu). ` +
+        `Le processus peut etre encore actif en arriere-plan. Une verification manuelle ` +
+        `(gestionnaire des taches) et/ou un redemarrage complet de l'application peuvent etre ` +
+        `necessaires pour liberer ${label} a nouveau — ceci n'est PAS une occupation temporaire.`,
+    };
+  }
+  return { code: "BUSY", error: `${label} est occupe pour l'instant.` };
+}
+
 // Journal de debogage : trace lisible des evenements significatifs (erreurs,
 // changements de statut, arrets manuels...) independante des consoles brutes
 // claude/codex, pour repondre a "pourquoi ca a echoue ?" sans avoir a
@@ -200,7 +243,52 @@ function logDebug(level, message) {
 // de chat...), jusqu'a ce qu'elle soit levee. L'arret, lui, tue reellement
 // le processus en cours s'il y en a un.
 const agentControl = { claude: { paused: false }, codex: { paused: false } };
-const currentChild = { claude: null, codex: null }; // process actuellement en cours pour cet agent (chat, tache ou sous-tache), pour pouvoir l'arreter
+const busy = { claude: false, codex: false }; // verrou partage : un agent ne fait qu'une chose a la fois
+// SEC-P0.7B-FIX1 : le cycle de vie complet d'une execution runOnce trackee
+// (reservation, ownershipId, sortie naturelle, reconciliation de l'arbre,
+// arret) vit desormais dans UNE SEULE implementation partagee
+// (orchestrator/executionOwnership.js), importee ICI et par les tests —
+// jamais un second miroir manuscrit de cette machine a etats (voir la revue
+// independante SEC-P0.7B : un miroir fidele peut faire passer une suite de
+// tests entiere alors que le vrai code contient un defaut reel).
+//
+// Invariant central (FIX1) : la duree de vie du PROCESSUS RACINE n'est PAS
+// la duree de vie de l'ARBRE POSSEDE. `activeExecutions[provider]` — expose
+// ci-dessous par reference stable pour teamService, comme avant — reste
+// donc peuple tant que l'arbre entier n'est pas confirme vide (ou que la
+// perte du harnais n'est pas confirmee), meme apres que le processus racine
+// a lui-meme quitte.
+const executionOwnership = createExecutionOwnershipController({
+  processTree,
+  busy,
+  logDebug,
+  broadcast,
+});
+const { activeExecutions } = executionOwnership;
+// SEC-P0.7B : currentChild n'est plus une reference a un vrai ChildProcess
+// pour une execution runOnce trackee (processTree.spawnTracked ne rend pas
+// de ChildProcess : le processus reel vit a l'interieur du harnais). Il est
+// conserve ici comme reference d'OBSERVATION uniquement (le record renvoye
+// par executionOwnership.getExecution — jamais un objet possedant .kill()).
+// Mis a jour en miroir d'activeExecutions dans runOnce (voir plus bas) —
+// jamais une deuxieme source de verite independante.
+//
+// SEC-P0.7C : analyse repo-wide (voir le rapport) — AUCUN appelant de
+// production ne peuple plus jamais currentChild avec un vrai ChildProcess
+// depuis SEC-P0.7B ; le branchement `currentChild[provider].kill()` dans
+// teamService.stopAll etait donc une compatibilite dangereuse et morte
+// (jamais empruntee que par un double de test la repeuplant artificiellement)
+// — il a ete retire de stopAll. currentChild n'est donc plus transmis a
+// teamService du tout (voir createTeamService ci-dessous) ; il reste ici
+// uniquement pour d'eventuels diagnostics futurs de ce fichier.
+const currentChild = { claude: null, codex: null };
+// SEC-P0.7B-FIX1 : ce drapeau partage par provider N'EST PLUS l'autorite
+// pour une execution runOnce trackee (voir la revue SEC-P0.7B, defaut
+// MEDIUM "stopRequested leak" — corrige : l'intention d'arret vit desormais
+// sur le record de CHAQUE execution, voir executionOwnership.js). Conserve
+// uniquement pour les chemins non migres (chat/orchestration classique
+// affichent encore ce signal a des fins d'UI/journalisation existantes) —
+// jamais relu par runOnce/executionOwnership pour decider quoi que ce soit.
 const stopRequested = { claude: false, codex: false };
 
 function broadcast(msg) {
@@ -493,22 +581,79 @@ app.post("/api/config", (req, res) => {
 });
 
 // --- Arret / pause manuels d'un agent ---------------------------------------
-app.post("/api/agent/stop", (req, res) => {
+// SEC-P0.7B-FIX1 : toute la decision vit dans executionOwnership.stopExecution
+// (UNE SEULE implementation, partagee avec les tests — voir la revue
+// independante SEC-P0.7B). Cette route ne fait plus que traduire son
+// resultat en reponse HTTP. Invariant central : l'ownership reste
+// adressable ("not_running" n'est jamais renvoye) tant qu'une execution
+// reste enregistree — y compris pendant la reconciliation post-sortie-
+// naturelle et en etat ownership_lost (voir executionOwnership.js) — et
+// PENDING_START ne rapporte plus jamais ok:true avant confirmation reelle
+// (voir SEC-P0.7B, defaut MEDIUM corrige : "STOP_PENDING" ci-dessous).
+app.post("/api/agent/stop", async (req, res) => {
   const { agent } = req.body || {};
   if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
-  const child = currentChild[agent];
-  if (!child) {
-    return res.status(409).json({ ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} ne travaille sur rien actuellement.` });
-  }
-  stopRequested[agent] = true;
+  const label = agent === "claude" ? "Claude" : "Codex";
+
+  let outcome;
   try {
-    child.kill();
+    outcome = await executionOwnership.stopExecution(agent);
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    return res.status(500).json({ ok: false, code: "INTERNAL_ERROR", error: "Erreur interne lors de l'arret." });
   }
-  logDebug("error", `${agent === "claude" ? "Claude" : "Codex"} arrete manuellement par l'utilisateur.`);
-  broadcast({ type: "agent-control", agent, stopped: true });
-  res.json({ ok: true });
+
+  logDebug(
+    "info",
+    `stop-tracked provider=${agent} executionId=${outcome.executionId || "-"} outcome=${outcome.outcome} reasonCode=${(outcome.result && outcome.result.reasonCode) || "-"}`
+  );
+
+  if (outcome.outcome === "not_running") {
+    return res.status(409).json({ ok: false, code: "NOT_RUNNING", error: `${label} ne travaille sur rien actuellement.` });
+  }
+
+  if (outcome.outcome === "pending") {
+    // SEC-P0.7B-FIX1 : jamais ok:true avant confirmation reelle (l'ancien
+    // PENDING_START le faisait a tort — voir la revue SEC-P0.7B). 202
+    // Accepted + ok:false explicite : ni un succes, ni une erreur classique
+    // — l'intention est enregistree sur CETTE execution precise
+    // (executionOwnership.js), sera appliquee des que l'ownership sera
+    // connue, et son resultat final sera diffuse via le meme evenement
+    // WebSocket "agent-control" que STOPPED/OWNERSHIP_LOST/TIMEOUT ci-
+    // dessous (voir executionOwnership.js:performBoundedStop) — jamais un
+    // resultat qui disparait silencieusement.
+    return res.status(202).json({
+      ok: false,
+      code: "STOP_PENDING",
+      pending: true,
+      executionId: outcome.executionId,
+      message: `${label} demarre encore ; l'arret sera applique et confirme des que possible (voir la notification de statut).`,
+    });
+  }
+
+  if (outcome.outcome === "stopped") {
+    logDebug("error", `${label} arrete manuellement par l'utilisateur (ownership terminee et verifiee).`);
+    return res.json({ ok: true, code: "STOPPED" });
+  }
+
+  if (outcome.outcome === "ownership_lost") {
+    logDebug("error", `SEC-P0.7B: ${label} — PROCESS_TREE_HARNESS_LOST, capacite de terminaison perdue. Intervention manuelle possible.`);
+    return res.status(500).json({
+      ok: false,
+      code: "OWNERSHIP_LOST",
+      error: `${label} : la capacite de suivi/arret du processus a ete perdue. Le processus peut rester actif ; une intervention manuelle (gestionnaire des taches) peut etre necessaire.`,
+    });
+  }
+
+  // timeout_exhausted : jamais un succes, ownership INTACTE (voir
+  // executionOwnership.js) — un nouvel appel utilisateur a cette meme route
+  // retentera sur la meme ownership.
+  logDebug("error", `SEC-P0.7B: ${label} — retries de Stop epuises (reasonCode=${outcome.result && outcome.result.reasonCode}).`);
+  return res.status(503).json({
+    ok: false,
+    code: "STOP_TIMEOUT_EXHAUSTED",
+    retryable: true,
+    error: `${label} : l'arret n'a pas pu etre confirme apres plusieurs tentatives. Reessaie.`,
+  });
 });
 
 app.post("/api/agent/pause", (req, res) => {
@@ -691,7 +836,6 @@ setInterval(() => {
 }, 4000);
 
 const chatHistory = { claude: [], codex: [] }; // fils de discussion persistants (en memoire)
-const busy = { claude: false, codex: false }; // verrou partage : un agent ne fait qu'une chose a la fois
 
 app.get("/api/chat/:agent", (req, res) => {
   const { agent } = req.params;
@@ -703,7 +847,10 @@ app.post("/api/chat", async (req, res) => {
   const { agent, message } = req.body || {};
   if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
   if (!message || !message.trim()) return res.status(400).json({ ok: false, error: "Message vide." });
-  if (busy[agent]) return res.status(409).json({ ok: false, error: `${agent} est occupe pour l'instant.` });
+  if (busy[agent]) {
+    const info = describeProviderUnavailability(agent);
+    return res.status(409).json({ ok: false, code: info.code, error: info.error });
+  }
   if (agentControl[agent]?.paused) {
     return res.status(409).json({ ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} est en pause — remets-le en route avant de lui ecrire.` });
   }
@@ -821,48 +968,51 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
       return;
     }
-    let child;
-    try {
-      child = spawn(resolvedPath, args, { cwd: executionDir, stdio: ["ignore", "pipe", "pipe"], shell: false });
-    } catch (err) {
-      if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
-      resolve({ code: -1, output: "", error: err.message });
-      return;
-    }
-    busy[cliAgent] = true;
-    currentChild[cliAgent] = child;
+    // SEC-P0.7B-FIX1 : tout le cycle de vie trackee (reservation
+    // busy/activeExecutions, ownershipId, sortie naturelle de la racine,
+    // reconciliation bornee de l'ARBRE POSSEDE, arret) vit desormais dans
+    // executionOwnership.startExecution — UNE SEULE implementation, partagee
+    // avec /api/agent/stop et les tests (voir la revue independante
+    // SEC-P0.7B : plus de second miroir manuscrit de cette machine a etats).
+    // runOnce ne garde que la preparation specifique au CLI (deja faite
+    // ci-dessus) et l'accumulation locale de la sortie texte pour son propre
+    // appelant (executionOwnership ne connait, lui, que code/stoppedByUser).
     let output = "";
     const cleanup = () => { if (promptFile) try { fs.unlinkSync(promptFile); } catch {} };
-    child.stdout.on("data", (d) => {
-      const text = d.toString();
-      output += text;
-      broadcastLog(cliAgent, text, false);
-    });
-    child.stderr.on("data", (d) => {
-      const text = d.toString();
-      output += text;
-      broadcastLog(cliAgent, text, true);
-    });
-    child.on("close", (code) => {
-      busy[cliAgent] = false;
-      if (currentChild[cliAgent] === child) currentChild[cliAgent] = null;
-      cleanup();
-      const stopped = stopRequested[cliAgent];
-      stopRequested[cliAgent] = false;
-      // Une fois qu'un appel a reussi, les prochains pourront enchainer dessus
-      // avec --continue / resume plutot que de repartir de zero.
-      if (code === 0 && !agentSessionStarted[cliAgent]) {
-        agentSessionStarted[cliAgent] = true;
-        persistSessionState();
-      }
-      resolve({ code, output, stoppedByUser: stopped });
-    });
-    child.on("error", (err) => {
-      busy[cliAgent] = false;
-      if (currentChild[cliAgent] === child) currentChild[cliAgent] = null;
-      cleanup();
-      resolve({ code: -1, output, error: err.message });
-    });
+
+    executionOwnership
+      .startExecution(cliAgent, resolvedPath, args, {
+        cwd: executionDir,
+        onStdout: (line) => {
+          const text = `${line}\n`;
+          output += text;
+          broadcastLog(cliAgent, text, false);
+        },
+        onStderr: (line) => {
+          const text = `${line}\n`;
+          output += text;
+          broadcastLog(cliAgent, text, true);
+        },
+      })
+      .then((result) => {
+        // SEC-P0.7B : reference d'observation/compatibilite uniquement —
+        // partage le MEME objet que executionOwnership.getExecution tant que
+        // la reconciliation post-sortie n'est pas terminee (voir la note plus
+        // haut sur currentChild) ; jamais reutilisee pour decider quoi que ce
+        // soit ici.
+        currentChild[cliAgent] = executionOwnership.getExecution(cliAgent);
+        if (result.code === 0 && !result.error && !agentSessionStarted[cliAgent]) {
+          agentSessionStarted[cliAgent] = true;
+          persistSessionState();
+        }
+        cleanup();
+        resolve({ code: result.code, output: result.error ? "" : output, error: result.error, stoppedByUser: result.stoppedByUser });
+      })
+      .catch((err) => {
+        cleanup();
+        resolve({ code: -1, output: "", error: err.message });
+      });
+    currentChild[cliAgent] = executionOwnership.getExecution(cliAgent);
   });
 }
 
@@ -996,8 +1146,21 @@ const teamService = createTeamService({
   checkClaudeAuth,
   checkCodexAuth,
   busy,
-  currentChild,
   stopRequested,
+  activeExecutions,
+  // SEC-P0.7B-FIX1/SEC-P0.7C : stopAll doit declencher le MEME chemin
+  // d'arret borne (deduplique via record.stopInFlightPromise) que
+  // /api/agent/stop et la reconciliation de sortie naturelle — jamais un
+  // stopTracked() brut independant qui court-circuiterait cette convergence
+  // (voir stopAll ci-dessous, orchestrator/executionOwnership.js).
+  // getExecution reconcilie paresseusement contre l'etat authoritatif de
+  // processTree AVANT toute decision (SEC-P0.7C, revue independante
+  // SEC-P0.7B-FIX1 : "stale ownership_lost state") — stopAll doit lire au
+  // travers de cette fonction, jamais directement `activeExecutions[...]`,
+  // pour ne jamais decider sur une donnee perimee.
+  stopExecution: executionOwnership.stopExecution,
+  getExecution: executionOwnership.getExecution,
+  processTree,
   broadcast,
   logDebug,
   // Cout/tokens par tache (voir teamService.executeTask) : un scan force
@@ -1250,7 +1413,12 @@ app.post("/api/orchestrate", (req, res) => {
     return res.status(409).json({ ok: false, error: "Une orchestration est deja en cours." });
   }
   if (busy.claude || busy.codex) {
-    return res.status(409).json({ ok: false, error: "Un agent est occupe (discussion ou tache en cours) : attends qu'il soit libre." });
+    const stuckAgent = ["claude", "codex"].find((a) => busy[a] && executionOwnership.getExecution(a)?.state === "ownership_lost");
+    if (stuckAgent) {
+      const info = describeProviderUnavailability(stuckAgent);
+      return res.status(409).json({ ok: false, code: info.code, error: info.error });
+    }
+    return res.status(409).json({ ok: false, code: "BUSY", error: "Un agent est occupe (discussion ou tache en cours) : attends qu'il soit libre." });
   }
   const slave = master === "claude" ? "codex" : "claude";
   // L'orchestration a toujours besoin des DEUX agents (maitre + esclave) :
@@ -1487,11 +1655,22 @@ app.post("/api/agent/request", (req, res) => {
 
 // Arret global : chat + orchestration classique + tout run Equipe actif +
 // toute la file du dispatcher (voir teamService.stopAll). Idempotent.
-app.post("/api/stop-all", (req, res) => {
+// SEC-P0.7C : teamService.stopAll est desormais ASYNC et VERIFIE pour les
+// executions trackees (requete d'arret != arret confirme) — cette route
+// attend donc le resultat reel avant de repondre, plutot que de rapporter
+// un succes des la seule initiation. Le corps de reponse reste retro-
+// compatible (`killedProcesses`/`ok:true` inchanges) et gagne des champs
+// additifs (`terminated`/`ownershipLost`/`unconfirmed`/`pending`/
+// `notRunning`/`stopErrors`) — jamais un provider non resolu presente comme
+// "killed".
+app.post("/api/stop-all", async (req, res) => {
   const requestId = crypto.randomUUID();
   try {
-    const result = teamService.stopAll({ requestId });
-    logDebug("info", `STOP ALL declenche (requestId=${requestId}).`);
+    const result = await teamService.stopAll({ requestId });
+    logDebug(
+      "info",
+      `STOP ALL confirme (requestId=${requestId}, terminated=${(result.terminated || []).join(",") || "-"}, ownershipLost=${(result.ownershipLost || []).join(",") || "-"}, unconfirmed=${(result.unconfirmed || []).join(",") || "-"}).`
+    );
     res.json({ ok: true, ...result });
   } catch (err) {
     sendTeamError(res, err, requestId);
@@ -1555,11 +1734,67 @@ function createElectronSession() {
 // Arret propre reutilisable par un appelant EN PROCESS (voir main.js, avant
 // app.quit()) : reutilise EXACTEMENT la meme logique que POST /api/stop-all
 // (teamService.stopAll) — jamais une deuxieme implementation qui pourrait
-// diverger. Tue tout sous-processus claude/codex encore vivant (currentChild,
-// partage par reference avec le mode classique maitre/esclave, voir plus
-// haut), vide la file du dispatcher, interrompt les runs Equipe actifs.
+// diverger. SEC-P0.7C : teamService.stopAll est desormais async et VERIFIE
+// (arret trackee confirme, pas seulement demande) — cette fonction renvoie
+// donc directement cette promesse ; l'appelant (le coordinateur d'arret
+// Electron, voir orchestrator/shutdownCoordinator.js) doit l'attendre (sous
+// un delai borne de son cru) plutot que de la considerer comme fire-and-
+// forget. Termine tout sous-processus claude/codex encore vivant via
+// executionOwnership/processTree (jamais currentChild.kill(), retire —
+// voir teamService.stopAll), vide la file du dispatcher, interrompt les
+// runs Equipe actifs.
 function stopAllChildren() {
   return teamService.stopAll({ requestId: crypto.randomUUID() });
 }
 
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, localAuth, SESSION_COOKIE };
+// SEC-P0.7C : arret verifie egalement pour le mode web/CLI (`npm start` /
+// `node server.js`), qui n'a aucun evenement "before-quit" Electron pour
+// declencher orchestrator/shutdownCoordinator.js. Reutilise EXACTEMENT le
+// meme coordinateur que main.js (stopAllChildren -> teamService.stopAll ->
+// executionOwnership, puis fermeture du serveur, puis sortie du process,
+// borne par le meme deadlineMs par defaut) — jamais une deuxieme
+// implementation d'arret.
+//
+// Cable UNIQUEMENT quand ce module est le point d'entree direct du process
+// (`require.main === module`, c-a-d `node server.js` / `npm start`, voir
+// l'appel plus bas) : sous Electron, main.js fait `require("./server")`
+// depuis son propre module, donc `require.main` reste main.js et ce bloc ne
+// s'execute JAMAIS dans ce cas — le avant-quit d'Electron (via
+// orchestrator/shutdownCoordinator.js, cable dans main.js) reste alors la
+// SEULE voie d'arret, sans risque de doublon. Le cache de module Node
+// garantit par ailleurs qu'un second require() de ce fichier dans le meme
+// process ne peut de toute facon jamais reexecuter ce bloc top-niveau ;
+// `webShutdownSignalsWired` protege explicitement, en plus, tout appel
+// direct repete de wireWebShutdownSignals() elle-meme (utilisee par
+// test/webShutdownSignals.test.js, qui l'appelle manuellement puisqu'un
+// require() non entry-point ne la declenche pas automatiquement).
+let webShutdownSignalsWired = false;
+function wireWebShutdownSignals() {
+  if (webShutdownSignalsWired) return;
+  webShutdownSignalsWired = true;
+  const { createShutdownCoordinator } = require("./orchestrator/shutdownCoordinator");
+  const webShutdownCoordinator = createShutdownCoordinator({
+    // Indirection deliberee via module.exports.stopAllChildren plutot que
+    // l'identifiant local stopAllChildren : en usage reel c'est TOUJOURS la
+    // meme fonction de production (module.exports.stopAllChildren ===
+    // stopAllChildren par defaut), mais ca laisse un test observer/
+    // instrumenter l'appel reel (timing, nombre d'invocations) sans jamais
+    // reimplementer la logique d'arret elle-meme.
+    stopAllChildren: (...args) => module.exports.stopAllChildren(...args),
+    closeServer: (cb) => server.close(cb),
+    quit: () => process.exit(0),
+    deadlineMs: 5000,
+    logDebug,
+  });
+  const onShutdownSignal = (signal) => {
+    logDebug("info", `SEC-P0.7C: signal ${signal} recu (mode web/CLI) — arret verifie en cours.`);
+    webShutdownCoordinator.handleBeforeQuit();
+  };
+  process.on("SIGINT", () => onShutdownSignal("SIGINT"));
+  process.on("SIGTERM", () => onShutdownSignal("SIGTERM"));
+}
+if (require.main === module) {
+  wireWebShutdownSignals();
+}
+
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug };

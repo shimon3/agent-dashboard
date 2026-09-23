@@ -2,8 +2,9 @@
 // (additif, separe du mode maitre/esclave existant qui reste inchange).
 // server.js ne fait QUE traduire HTTP <-> ces fonctions ; la validation, la
 // persistance et l'execution vivent ici. Les dependances "existantes"
-// (runOnce, busy, currentChild, stopRequested, checkClaudeAuth/
-// checkCodexAuth, detectAuthError, broadcast, logDebug) sont injectees par
+// (runOnce, busy, activeExecutions, getExecution, stopExecution,
+// stopRequested, checkClaudeAuth/checkCodexAuth, detectAuthError, broadcast,
+// logDebug) sont injectees par
 // server.js au demarrage (voir createTeamService) — jamais de
 // require("./server") circulaire, jamais de reecriture de ces fonctions.
 
@@ -165,8 +166,50 @@ function createTeamService(deps) {
     checkClaudeAuth,
     checkCodexAuth,
     busy,
-    currentChild,
     stopRequested,
+    // SEC-P0.7B : reference partagee vers les executions runOnce trackees
+    // par orchestrator/processTree.js (via executionOwnership.js).
+    // Optionnelle (defaut {}) pour ne casser aucun test existant qui
+    // n'injecte pas ces deps.
+    //
+    // SEC-P0.7C : `currentChild` N'EST PLUS accepte/lu ici. Analyse
+    // repo-wide (voir le rapport SEC-P0.7C) : depuis SEC-P0.7B, AUCUN
+    // appelant de production ne peuple plus jamais currentChild avec un
+    // vrai ChildProcess — le branchement `currentChild[provider].kill()`
+    // qui existait ici etait donc une compatibilite dangereuse et morte
+    // (jamais empruntee que par un double de test la repeuplant
+    // artificiellement, jamais par le vrai runOnce). Retire plutot que
+    // conserve indefiniment : une execution runOnce trackee ne peut
+    // desormais JAMAIS etre arretee autrement qu'via stopExecutionDep/
+    // processTreeDep.stopTracked ci-dessous — jamais un fallback qui cible
+    // un objet arbitraire simplement parce qu'il possede une methode .kill().
+    activeExecutions = {},
+    // SEC-P0.7C (revue independante SEC-P0.7B-FIX1, defaut "stale
+    // ownership_lost state") : lecture RECONCILIEE d'une execution —
+    // interroge paresseusement processTree.getOwnershipState avant de
+    // renvoyer le record, et ne fait JAMAIS que CONVERGER vers
+    // "ownership_lost" si processTree le sait deja (jamais l'inverse,
+    // jamais un appel qui pourrait lui-meme terminer quoi que ce soit).
+    // Optionnelle (defaut : lecture directe non reconciliee de
+    // activeExecutions, comportement historique) pour ne casser aucun test
+    // existant qui n'injecte pas cette dep. stopAll DOIT lire au travers de
+    // cette fonction quand elle est fournie, jamais directement
+    // `activeExecutions[provider]`, pour ne jamais decider Stop-All sur une
+    // donnee perimee (voir stopAll ci-dessous).
+    getExecution: getExecutionDep = null,
+    // SEC-P0.7B-FIX1 : fonction d'arret borne PARTAGEE (voir
+    // orchestrator/executionOwnership.js:stopExecution) — optionnelle
+    // (defaut null) pour ne casser aucun test existant qui n'injecte pas
+    // cette dep ; dans ce cas stopAll retombe sur son comportement minimal
+    // historique (stopTracked direct) tel quel. Quand elle est fournie,
+    // stopAll l'utilise PLUTOT QUE processTreeDep.stopTracked pour
+    // converger avec toute reconciliation deja en cours pour la meme
+    // ownership (jamais une seconde sequence de retry independante) — ET
+    // stopAll ATTEND desormais (SEC-P0.7C) son resultat VERIFIE avant de
+    // rapporter une execution comme reellement terminee (jamais plus "Stop
+    // demande" confondu avec "Stop confirme").
+    stopExecution: stopExecutionDep = null,
+    processTree: processTreeDep = null,
     broadcast = () => {},
     logDebug = () => {},
     // Cout/tokens par tache/run : optionnels (defaut = pas de tracking) pour
@@ -873,7 +916,44 @@ function createTeamService(deps) {
     }
 
     dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent), { priority: "NORMAL" }).catch((err) => {
-      logDebug("info", `Tache Equipe ${task.id} annulee : ${err.message}`);
+      // SEC-P0.7C : une exception BRUTE (non structuree en {ok:false}) qui
+      // echappe entierement a executeTask ne doit JAMAIS se contenter d'etre
+      // journalisee — sans ceci, la tache reste "working" et le run reste
+      // "executing" pour toujours, silencieusement, sans echec ni escalade
+      // (audit SEC-P0.7C, "run reste bloque executing"). Reutilise EXACTEMENT
+      // le meme mecanisme de terminaison que les autres echecs techniques
+      // d'executeTask (taskManager.forceFail, voir plus haut, ex. l.1562) et
+      // EXACTEMENT la meme sequence de convergence que sa fin normale
+      // (broadcast -> persistNow -> scheduleReadyTasks -> maybeFinishRun ->
+      // attemptIntegrations), jamais une deuxieme implementation. Protege :
+      // une erreur ICI ne doit jamais redevenir un nouvel avalage silencieux.
+      try {
+        logDebug("error", `Tache Equipe ${task.id} : exception inattendue echappee d'executeTask (${err && err.message}).`);
+        agent.currentTaskId = null;
+        agent.status = "error";
+        // forceFail refuse deja toute tache "completed"/"failed" (double
+        // transition impossible) : si une autre voie (STOP ALL concurrent,
+        // etc.) a deja conclu cette tache, applied===false et rien de plus
+        // n'est fait ici — cette autre voie a deja declenche sa propre
+        // sequence de convergence, jamais une deuxieme ici.
+        const applied = taskManager.forceFail(task, {
+          interrupted: false,
+          agentNotes: `Exception inattendue pendant l'execution : ${err && err.message}`,
+        });
+        if (applied) {
+          decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: "exception inattendue" });
+          broadcast({ type: "task-update", runId: run.id, task });
+          broadcast({ type: "agent-update", runId: run.id, agent });
+          persistNow();
+          scheduleReadyTasks(run.id);
+          maybeFinishRun(run.id);
+          attemptIntegrations(run.id).catch((integrationErr) => {
+            logDebug("error", `[Equipe] Integration automatique (run ${run.id}) : erreur inattendue (${integrationErr.message}).`);
+          });
+        }
+      } catch (recoveryErr) {
+        logDebug("error", `Tache Equipe ${task.id} : echec du recovery apres exception inattendue (${recoveryErr && recoveryErr.message}).`);
+      }
     });
   }
 
@@ -2658,19 +2738,110 @@ function createTeamService(deps) {
   // injectees, memes qu'utilisees par /api/agent/stop) + tout run Equipe
   // actif + toute la file du dispatcher. Idempotent par construction : sans
   // rien en cours, chaque etape ne trouve rien a faire.
-  function stopAll({ requestId }) {
-    const killedProcesses = [];
+  //
+  // SEC-P0.7C : cette fonction est desormais ASYNC et VERIFIEE pour les
+  // executions trackees — demander un arret n'est plus confondu avec un
+  // arret confirme (revue independante SEC-P0.7B-FIX1, principe central de
+  // ce correctif). Ordre volontaire a l'interieur de la fonction : TOUT ce
+  // qui est synchrone aujourd'hui (etat des runs/taches Equipe, file du
+  // dispatcher, drapeau stopRequested legacy) reste execute AVANT le
+  // premier `await` — un appelant qui n'attend pas la promesse renvoyee
+  // (comme le faisait deja tout le code existant) voit donc ces effets
+  // s'appliquer immediatement, exactement comme avant ; SEUL le resultat
+  // VERIFIE des executions trackees necessite reellement d'attendre.
+  async function stopAll({ requestId }) {
+    const terminated = [];
+    const ownershipLost = [];
+    const unconfirmed = [];
+    const pending = [];
+    const notRunning = [];
+    const stopErrors = [];
+    const trackedStopPromises = [];
+
     for (const provider of ["claude", "codex"]) {
-      if (currentChild[provider]) {
-        stopRequested[provider] = true;
-        try {
-          currentChild[provider].kill();
-          killedProcesses.push(provider);
-        } catch {
-          // deja mort entre-temps : rien a faire.
-        }
+      // SEC-P0.7C : lecture RECONCILIEE (voir getExecutionDep plus haut) —
+      // jamais une decision Stop-All sur un `.state` potentiellement perime
+      // (revue independante SEC-P0.7B-FIX1, defaut "stale ownership_lost
+      // state"). Repli sur la lecture directe historique si aucune fonction
+      // de reconciliation n'est injectee (tests plus anciens).
+      const execution = getExecutionDep ? getExecutionDep(provider) : activeExecutions[provider];
+      if (!execution) {
+        notRunning.push(provider);
+        continue;
+      }
+
+      stopRequested[provider] = true;
+
+      if (execution.state === "ownership_lost") {
+        // Deja confirme perdu (par processTree, reconcilie ci-dessus si
+        // besoin) : ne JAMAIS tenter un Stop, ne JAMAIS presenter comme
+        // arrete avec succes — juste le rapporter, tel quel (revue
+        // independante SEC-P0.7B-FIX1, section 12).
+        ownershipLost.push(provider);
+        continue;
+      }
+
+      if (stopExecutionDep) {
+        // Chemin partage : converge avec toute reconciliation deja en
+        // cours pour la MEME ownership (record.stopInFlightPromise) au
+        // lieu d'une seconde sequence de retry independante — EXACTEMENT
+        // le meme mecanisme que /api/agent/stop, la sortie naturelle, ou
+        // un autre appel Stop-All concurrent (voir section 6 du rapport :
+        // une seule autorite de terminaison par ownership, plusieurs
+        // appelants peuvent attendre le meme resultat). On ATTEND
+        // desormais le resultat VERIFIE avant de classer le provider —
+        // jamais un "killedProcesses" optimiste base sur la seule
+        // initiation du Stop.
+        trackedStopPromises.push(
+          stopExecutionDep(provider)
+            .then((result) => {
+              if (result.outcome === "stopped") terminated.push(provider);
+              else if (result.outcome === "ownership_lost") ownershipLost.push(provider);
+              else if (result.outcome === "pending") pending.push(provider);
+              else if (result.outcome === "not_running") notRunning.push(provider);
+              else unconfirmed.push(provider); // timeout_exhausted / inconnu : jamais un succes par defaut
+            })
+            .catch((err) => {
+              stopErrors.push({ provider, error: err.message });
+            })
+        );
+      } else if (execution.ownershipId && processTreeDep) {
+        // Compat : aucune fonction d'arret partagee injectee (tests plus
+        // anciens) — repli sur l'appel direct historique, mais desormais
+        // ATTENDU lui aussi (jamais fire-and-forget) pour honorer le meme
+        // principe "requete != confirmation".
+        trackedStopPromises.push(
+          processTreeDep
+            .stopTracked(execution.ownershipId)
+            .then((r) => {
+              if (r.ok) terminated.push(provider);
+              else if (r.reasonCode === "PROCESS_TREE_HARNESS_LOST") ownershipLost.push(provider);
+              else unconfirmed.push(provider);
+            })
+            .catch((err) => {
+              stopErrors.push({ provider, error: err.message });
+            })
+        );
+      } else {
+        // Execution enregistree (ex: "starting", ownershipId pas encore
+        // connu) mais aucune fonction d'arret partagee injectee : rien de
+        // sur a tenter ici (jamais de kill sur une reference qui n'existe
+        // pas encore) — stopRequested ci-dessus sera applique des que
+        // possible par executionOwnership lui-meme des que l'ownership sera
+        // connue (voir server.js).
+        pending.push(provider);
       }
     }
+
+    // SEC-P0.7C : plus de branchement `currentChild[provider].kill()` ici.
+    // Analyse repo-wide (voir le rapport) : depuis SEC-P0.7B, plus aucun
+    // appelant de production ne peuple currentChild avec un vrai
+    // ChildProcess — ce chemin n'etait plus emprunte que par des doubles de
+    // test qui le repeuplaient artificiellement. Le conserver aurait
+    // maintenu une compatibilite dangereuse et morte (un fallback qui tue
+    // n'importe quel objet portant une methode .kill(), sans lien avec
+    // l'ownership verifiee) ; il a ete retire plutot que preserve
+    // indefiniment.
 
     const clearedFromQueue = dispatcher.stopAll("Arret global (STOP ALL).");
 
@@ -2678,17 +2849,51 @@ function createTeamService(deps) {
     let tasksInterrupted = 0;
     for (const run of activeRuns) tasksInterrupted += interruptRun(run, "Arret global (STOP ALL).", { requestId });
 
+    // Seul point d'attente reel de la fonction : le resultat VERIFIE de
+    // chaque execution trackee. Tout ce qui precede (etat des runs/taches,
+    // file du dispatcher, stopRequested legacy) s'est deja applique de
+    // facon synchrone, avant ce point — un appelant qui n'attend pas cette
+    // promesse voit donc deja ces effets, exactement comme avant SEC-P0.7C.
+    await Promise.all(trackedStopPromises);
+
+    // SEC-P0.7C : jamais fusionnes dans un seul "killedProcesses" optimiste
+    // — ownershipLost/unconfirmed/pending restent diagnostiquement distincts,
+    // jamais presentes comme un arret reussi (revue independante
+    // SEC-P0.7B-FIX1, section 12 ; voir aussi §13 du rapport SEC-P0.7C).
+    // `killedProcesses` est conserve en alias de `terminated` uniquement
+    // pour la compatibilite ascendante des appelants existants (frontend,
+    // decisions.logEvent) — jamais une source de verite distincte.
+    const killedProcesses = terminated;
+
     decisions.logEvent(null, "stop_requested", {
       requestId,
       killedProcesses,
+      terminated,
+      ownershipLost,
+      unconfirmed,
+      pending,
+      notRunning,
+      stopErrors,
       clearedFromQueue,
       runsInterrupted: activeRuns.length,
       tasksInterrupted,
     });
-    broadcast({ type: "stop-all", requestId });
+    broadcast({ type: "stop-all", requestId, terminated, ownershipLost, unconfirmed, pending, notRunning });
     persistNow();
 
-    return { killedProcesses, clearedFromQueue, runsInterrupted: activeRuns.length, tasksInterrupted, requestId };
+    return {
+      killedProcesses,
+      terminated,
+      ownershipLost,
+      unconfirmed,
+      pending,
+      notRunning,
+      stopErrors,
+      clearedFromQueue,
+      runsInterrupted: activeRuns.length,
+      tasksInterrupted,
+      requestId,
+    };
   }
 
   // --- Demande de sous-agent : jamais un agent qui se cree lui-meme --------

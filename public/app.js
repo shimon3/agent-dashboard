@@ -681,6 +681,23 @@ function connect() {
         break;
       case "agent-control":
         if (typeof msg.paused === "boolean") setPauseState(msg.agent, msg.paused);
+        // SEC-P0.7B-FIX1 : resultat EVENTUEL d'un arret differe (STOP_PENDING
+        // pendant le demarrage, ou reconciliation post-sortie-naturelle de
+        // la racine) — diffuse par orchestrator/executionOwnership.js des
+        // que l'arbre possede est confirme arrete/perdu/non-confirme.
+        // Jamais silencieux : "terminated" ne montre rien de plus (deja
+        // reflete par le reste de l'UI), mais ownership_lost/stop_unconfirmed
+        // doivent rester visibles pour l'utilisateur meme si personne ne
+        // regardait l'ecran au moment du Stop initial.
+        if (msg.outcome && msg.agent) {
+          const label = msg.agent === "claude" ? "Claude" : "Codex";
+          if (msg.outcome === "ownership_lost") showError(t("status.stopOwnershipLost", { agent: label }));
+          else if (msg.outcome === "stop_unconfirmed") showError(t("status.stopUnconfirmed", { agent: label }));
+          // SEC-P0.7C : ferme le trou de notification "STOP_PENDING puis
+          // echec de spawn" (revue independante SEC-P0.7B-FIX1, section 4) —
+          // jamais confondu avec "terminated" (rien n'a jamais tourne).
+          else if (msg.outcome === "spawn_failed_after_stop_pending") showError(t("status.stopSpawnFailed", { agent: label }));
+        }
         break;
       case "team-proposal":
         if (msg.proposal) renderTeamProposal(msg.proposalId, msg.proposal);
@@ -902,6 +919,7 @@ document.querySelectorAll(".pause-btn").forEach((btn) => {
 document.querySelectorAll(".stop-btn").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const agent = btn.dataset.agent;
+    const label = agent === "claude" ? "Claude" : "Codex";
     try {
       const res = await fetch("/api/agent/stop", {
         method: "POST",
@@ -909,7 +927,18 @@ document.querySelectorAll(".stop-btn").forEach((btn) => {
         body: JSON.stringify({ agent }),
       });
       const data = await res.json();
-      if (!data.ok) showError(data.error || t("errors.nothingToStop"));
+      if (data.ok) return;
+      // SEC-P0.7B-FIX1 : STOP_PENDING (HTTP 202) n'est ni un succes confirme
+      // ni un echec generique — l'arret a ete enregistre sur CETTE
+      // execution precise et sera confirme/diffuse sous peu via
+      // l'evenement WebSocket "agent-control" (voir plus bas). On l'affiche
+      // donc comme un statut neutre, jamais via le meme libelle qu'une
+      // vraie erreur.
+      if (data.code === "STOP_PENDING") {
+        showError(t("status.stopPending", { agent: label }));
+        return;
+      }
+      showError(data.error || t("errors.nothingToStop"));
     } catch {
       showError(t("errors.serverConnection"));
     }
@@ -1873,7 +1902,21 @@ teamResumeBtn.addEventListener("click", async () => {
 
 document.getElementById("stopAllBtn").addEventListener("click", async () => {
   try {
-    await fetch("/api/stop-all", { method: "POST" });
+    const res = await fetch("/api/stop-all", { method: "POST" });
+    const data = await res.json();
+    // SEC-P0.7C : un Stop All partiel (une ownership perdue ou non
+    // confirmee) ne doit jamais avoir l'air d'un succes complet — le
+    // reste (taches/runs Equipe, file du dispatcher) est bien arrete de
+    // facon fiable, mais un provider tracke peut rester dans un etat qui
+    // demande une attention explicite.
+    const ownershipLost = data.ownershipLost || [];
+    const unconfirmed = data.unconfirmed || [];
+    if (ownershipLost.length || unconfirmed.length) {
+      const parts = [];
+      if (ownershipLost.length) parts.push(t("status.stopAllOwnershipLost", { agents: ownershipLost.join(", ") }));
+      if (unconfirmed.length) parts.push(t("status.stopAllUnconfirmed", { agents: unconfirmed.join(", ") }));
+      showError(parts.join(" "));
+    }
   } catch (err) {
     showError(t("errors.serverConnection"));
   }
