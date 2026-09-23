@@ -194,3 +194,151 @@ test("5. l'auto-cablage require.main===module est present et precede par la defi
   const gateBlock = SERVER_SOURCE.slice(gateIdx, gateIdx + 200);
   assert.match(gateBlock, /wireWebShutdownSignals\(\)/, "le bloc require.main === module doit appeler wireWebShutdownSignals()");
 });
+
+// --- BETA TRUST PASS B : gestion fatale (uncaughtException/
+// unhandledRejection) — MEME coordinateur/MEME isQuitting que SIGINT/SIGTERM
+// ci-dessus (voir server.js: wireWebShutdownSignals, `fatalObserved`) :
+// jamais une deuxieme autorite d'arret, seul le code de sortie differe
+// (process.exit(1) des qu'un incident fatal a ete observe, meme si l'arret
+// avait deja ete initie par un SIGINT/SIGTERM normal). process.emit(...) ici
+// aussi (voir la limitation Windows documentee en tete de fichier) —
+// process.emit("uncaughtException"/"unhandledRejection", ...) invoque
+// exactement les memes listeners qu'un vrai incident aurait invoques, sans
+// jamais passer par le mecanisme interne de Node pour une VRAIE exception
+// non rattrapee (qu'on ne cherche pas a declencher ici).
+
+test("6. uncaughtException (mode web/CLI) declenche le Stop-All verifie, ferme le serveur, et sort avec le code 1", async () => {
+  const { code, stdout, stderr } = await spawnHarness(`process.emit("uncaughtException", new Error("boom-uncaught"));`);
+  assert.equal(code, 1, `un incident fatal doit sortir avec le code 1 (jamais 0), stdout:\n${stdout}\nstderr:\n${stderr}`);
+  assert.match(stderr, /FATAL \(uncaughtException\)/, "l'incident doit etre journalise clairement comme FATAL");
+  const evts = events(stdout);
+  assert.equal(countCalls(evts), 1, "stopAllChildren (reel) doit etre appele exactement une fois");
+  const called = evts.find((e) => e.name === "STOPALL_CALLED");
+  const resolved = evts.find((e) => e.name === "STOPALL_RESOLVED");
+  const closed = evts.find((e) => e.name === "SERVER_CLOSED");
+  assert.ok(called && resolved && closed, `le Stop-All verifie et la fermeture serveur doivent etre alles au bout meme apres un incident fatal, stdout:\n${stdout}`);
+  assert.ok(called.t <= resolved.t && resolved.t <= closed.t);
+});
+
+test("7. unhandledRejection (mode web/CLI) suit exactement le meme chemin fatal (code 1)", async () => {
+  const { code, stdout, stderr } = await spawnHarness(`process.emit("unhandledRejection", new Error("boom-rejection"), Promise.resolve());`);
+  assert.equal(code, 1, `stdout:\n${stdout}\nstderr:\n${stderr}`);
+  assert.match(stderr, /FATAL \(unhandledRejection\)/);
+  const evts = events(stdout);
+  assert.equal(countCalls(evts), 1);
+  assert.ok(evts.find((e) => e.name === "SERVER_CLOSED"), `stdout:\n${stdout}`);
+});
+
+// --- 8. Double faute AVEC UN STOP-ALL REELEMENT EN VOL (FIX1, revue
+// independante defaut #1) : l'ancienne version de ce test ne prouvait que
+// "au plus un appel a stopAllChildren", ce qui restait vrai meme si le
+// second incident tuait le process PENDANT que le premier Stop-All etait
+// encore en cours (demontre empiriquement par la revue independante — voir
+// orchestrator/processTree.js, en-tete : KILL_ON_JOB_CLOSE n'est pas fiable
+// quand le harnais est tue de l'exterieur, donc un process.exit() immediat
+// ici pouvait laisser un processus trackee orphelin). Ce test remplace donc
+// stopAllChildren par une version dont la resolution est tenue ouverte par
+// une gate EXPLICITE (jamais un delai arbitraire) jusqu'a ce que CE test la
+// libere — ce qui permet de prouver par CONSTRUCTION que si le second
+// incident forcait encore une sortie immediate, la ligne qui libere la gate
+// ne s'executerait jamais et STOPALL_RESOLVED/SERVER_CLOSED n'apparaitraient
+// jamais dans la sortie du process. --------------------------------------
+
+test("8. deux incidents fatals avec un Stop-All REELEMENT en cours : le second ne relance rien et ne tue rien, le premier va au bout", async () => {
+  const script = `
+    process.env.PORT=${port()};
+    (async () => {
+      const m = require(${JSON.stringify(SERVER_PATH)});
+      await m.serverReady;
+      const realStopAllChildren = m.stopAllChildren;
+      let stopAllCalls = 0;
+      let releaseStopAll = null;
+      const stopAllGate = new Promise((resolve) => { releaseStopAll = resolve; });
+      m.stopAllChildren = async (...args) => {
+        stopAllCalls += 1;
+        console.log("EVT:STOPALL_CALLED:" + Date.now() + ":" + stopAllCalls);
+        // Tenu ouvert deterministiquement jusqu'a ce que CE test le libere
+        // explicitement plus bas — simule un Stop-All REELEMENT en vol
+        // (ex: attente d'une confirmation TerminateJobObject), jamais un
+        // delai arbitraire.
+        await stopAllGate;
+        const result = await realStopAllChildren(...args);
+        console.log("EVT:STOPALL_RESOLVED:" + Date.now() + ":" + stopAllCalls);
+        return result;
+      };
+      m.server.on("close", () => console.log("EVT:SERVER_CLOSED:" + Date.now()));
+      m.wireWebShutdownSignals();
+
+      process.emit("uncaughtException", new Error("boom-1"));
+
+      // Attente deterministe PAR CONDITION (jamais un sleep fixe) : le
+      // second incident n'est declenche qu'une fois prouve que le premier
+      // Stop-All a reellement demarre (stopAllCalls === 1) — il est alors
+      // necessairement encore bloque sur la gate, donc genuinement "en vol".
+      while (stopAllCalls < 1) { await new Promise((r) => setImmediate(r)); }
+      console.log("EVT:SECOND_FATAL_FIRING:" + Date.now());
+      process.emit("uncaughtException", new Error("boom-2"));
+
+      // Preuve par construction : si le second incident avait (a tort)
+      // appele process.exit() immediatement, cette ligne ne s'executerait
+      // JAMAIS (le process serait deja mort) — la seule facon pour
+      // STOPALL_RESOLVED/SERVER_CLOSED d'apparaitre ensuite dans stdout est
+      // que le second incident ait bien rendu la main sans rien tuer.
+      console.log("EVT:RELEASING_STOPALL:" + Date.now());
+      releaseStopAll();
+    })().catch((err) => {
+      console.error("HARNESS_ERROR:" + (err && err.stack || err));
+      process.exitCode = 1;
+    });
+  `;
+  const { code, stdout, stderr } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`harness timed out\nstdout:${out}\nstderr:${err}`)); }, 20000);
+    child.stdout.on("data", (d) => { out += d.toString(); });
+    child.stderr.on("data", (d) => { err += d.toString(); });
+    child.on("exit", (c) => { clearTimeout(timer); resolve({ code: c, stdout: out, stderr: err }); });
+    child.on("error", reject);
+  });
+
+  assert.match(stderr, /FATAL \(uncaughtException\)/, `le premier incident doit etre journalise, stderr:\n${stderr}`);
+  assert.match(stderr, /second incident pendant l'arret d'urgence deja en cours/, `le second incident doit etre detecte comme double faute, jamais retraite comme le premier, stderr:\n${stderr}`);
+  assert.doesNotMatch(stderr, /sortie forcee/, `le hard-exit timer (10s) ne doit jamais avoir eu besoin de se declencher dans ce scenario, stderr:\n${stderr}`);
+
+  const evts = events(stdout);
+  assert.equal(countCalls(evts), 1, `le second incident ne doit JAMAIS relancer un second Stop-All, stdout:\n${stdout}`);
+  const resolved = evts.find((e) => e.name === "STOPALL_RESOLVED");
+  assert.ok(resolved, `le PREMIER Stop-All (encore en vol au moment du second incident) doit pouvoir se terminer et se confirmer, jamais etre coupe sous lui, stdout:\n${stdout}`);
+  const closed = evts.find((e) => e.name === "SERVER_CLOSED");
+  assert.ok(closed, `le serveur doit etre ferme apres la resolution du Stop-All, stdout:\n${stdout}`);
+  assert.ok(resolved.t <= closed.t, "le Stop-All doit se terminer AVANT la fermeture du serveur");
+
+  assert.equal(code, 1, `le code de sortie final doit rester 1 (un incident fatal a bien eu lieu), stdout:\n${stdout}\nstderr:\n${stderr}`);
+});
+
+// --- 9/10. Ordres d'arrivee mixtes (SIGINT/fatal) : un seul Stop-All effectif
+// dans TOUS les cas, et le code de sortie refletant TOUJOURS qu'un incident
+// fatal a eu lieu, meme si l'arret avait deja ete initie normalement --------
+
+test("9. SIGINT puis un incident fatal : un seul Stop-All effectif, sortie avec le code 1 (le fatal a bien eu lieu)", async () => {
+  const { code, stdout, stderr } = await spawnHarness(`
+    process.emit("SIGINT");
+    process.emit("uncaughtException", new Error("boom-after-sigint"));
+  `);
+  assert.equal(code, 1, `un incident fatal survenu APRES un SIGINT doit quand meme faire sortir le process avec le code 1, stdout:\n${stdout}\nstderr:\n${stderr}`);
+  const evts = events(stdout);
+  assert.equal(countCalls(evts), 1, `un seul Stop-All effectif malgre SIGINT + incident fatal, stdout:\n${stdout}`);
+  assert.ok(evts.find((e) => e.name === "SERVER_CLOSED"), `stdout:\n${stdout}`);
+});
+
+test("10. incident fatal puis SIGINT : un seul Stop-All effectif, sortie avec le code 1", async () => {
+  const { code, stdout, stderr } = await spawnHarness(`
+    process.emit("uncaughtException", new Error("boom-before-sigint"));
+    process.emit("SIGINT");
+  `);
+  assert.equal(code, 1, `stdout:\n${stdout}\nstderr:\n${stderr}`);
+  const evts = events(stdout);
+  assert.equal(countCalls(evts), 1, `le SIGINT qui suit un incident fatal deja en cours de traitement ne doit jamais declencher un second Stop-All, stdout:\n${stdout}`);
+  assert.ok(evts.find((e) => e.name === "SERVER_CLOSED"), `stdout:\n${stdout}`);
+});

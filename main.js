@@ -31,10 +31,30 @@ if (!gotSingleInstanceLock) {
   // simples adaptateurs vers localServer (assigne plus bas par
   // app.whenReady) : ils ne sont invoques qu'au moment reel de l'arret,
   // largement apres que localServer soit deja pret.
+  //
+  // BETA TRUST PASS B (FIX1) : `fatalObserved` est LA seule difference entre
+  // un arret normal (before-quit) et un arret d'urgence (uncaughtException/
+  // unhandledRejection, voir plus bas) — jamais une deuxieme instance du
+  // coordinateur, jamais une deuxieme autorite d'arret. Les deux chemins
+  // partagent le MEME `isQuitting`/`runShutdown` (voir shutdownCoordinator.js)
+  // : structurellement impossible qu'un Stop-All parte deux fois en
+  // parallele contre le meme arbre de process, quel que soit l'ordre
+  // d'arrivee (before-quit normal, exception fatale, ou les deux).
+  //
+  // FIX1 (revue independante, defaut #2) : un arret normal (aucun incident
+  // fatal observe) DOIT continuer a utiliser app.quit() — le cycle de vie
+  // Electron normal (before-quit/will-quit) ne doit JAMAIS etre saute pour
+  // un arret ordinaire, meme si aucun listener will-quit/quit n'existe
+  // aujourd'hui : ce n'est pas une justification suffisante pour changer le
+  // comportement de la sortie normale. Seul un incident fatal REELEMENT
+  // observe bascule sur app.exit(1) (code de sortie garanti, immediat,
+  // qui saute deliberement ce cycle puisqu'on est deja dans un etat que ce
+  // cycle normal n'est pas concu pour geree en toute confiance).
+  let fatalObserved = false;
   const shutdownCoordinator = createShutdownCoordinator({
     stopAllChildren: () => localServer.stopAllChildren(),
     closeServer: (cb) => localServer.server.close(cb),
-    quit: () => app.quit(),
+    quit: () => (fatalObserved ? app.exit(1) : app.quit()),
     deadlineMs: 5000,
     logDebug: (level, message) => {
       try {
@@ -44,6 +64,71 @@ if (!gotSingleInstanceLock) {
       }
     },
   });
+
+  // BETA TRUST PASS B : filet de securite pour toute exception/rejet non
+  // gere ailleurs — invariant central : ne JAMAIS logger puis continuer
+  // comme si le process etait sain (voir la revue de conception). Reutilise
+  // le MEME shutdownCoordinator que before-quit (voir commentaire
+  // ci-dessus) ; double garde independante de la sienne (`fatalHandling`)
+  // pour ne jamais retenter le chemin de log/Stop-All si l'incident se
+  // reproduit PENDANT l'arret d'urgence lui-meme (ex: logDebug qui replante).
+  // `hardExitTimer` est un filet INDEPENDANT du deadline interne du
+  // coordinateur (5000ms + 2000ms de marge de fermeture serveur) : si le
+  // coordinateur lui-meme restait bloque pour une raison imprevue, le
+  // process termine quand meme.
+  //
+  // FIX1 (revue independante, defaut #1) : un DEUXIEME incident fatal
+  // pendant que le Stop-All verifie du PREMIER est encore en cours ne doit
+  // JAMAIS forcer une sortie immediate — la revue independante a demontre
+  // empiriquement qu'un process.exit() immediat ici pouvait tuer Node
+  // PENDANT que stopAllChildren() attendait encore une confirmation reelle
+  // de TerminateJobObject (voir orchestrator/processTree.js, en-tete : le
+  // filet KILL_ON_JOB_CLOSE n'est PAS fiable quand le harnais est tue de
+  // l'exterieur) — un risque reel de laisser un processus Claude/Codex
+  // trackee orphelin. Le second incident se contente donc de logger et de
+  // RENDRE LA MAIN : il ne relance jamais un second Stop-All (isQuitting du
+  // coordinateur partage l'empeche de toute facon), et surtout il ne tente
+  // plus JAMAIS de terminaison immediate propre a lui — c'est le
+  // `hardExitTimer` DEJA ARME par le PREMIER incident (ci-dessous) qui reste
+  // l'unique filet de secours borne, laissant au Stop-All en cours sa pleine
+  // fenetre pour se terminer et confirmer proprement avant toute sortie
+  // forcee.
+  let fatalHandling = false;
+  function handleFatal(kind, err) {
+    if (fatalHandling) {
+      try {
+        console.error("FATAL: second incident pendant l'arret d'urgence deja en cours — aucun nouveau Stop-All, aucune sortie immediate ; le delai borne deja arme par le premier incident reste l'unique filet de secours.");
+      } catch {
+        /* rien de plus a faire */
+      }
+      return;
+    }
+    fatalHandling = true;
+    fatalObserved = true;
+    const detail = (err && err.stack) || err;
+    try {
+      console.error(`FATAL (${kind}) non gere :`, detail);
+    } catch {
+      /* rien de plus a faire */
+    }
+    try {
+      if (localServer) localServer.logDebug("error", `FATAL (${kind}) non gere : ${detail} — arret d'urgence en cours (Stop-All verifie, jamais d'elargissement de l'autorite de terminaison).`);
+    } catch {
+      /* rien de plus a faire */
+    }
+    const hardExitTimer = setTimeout(() => {
+      try {
+        console.error("FATAL: arret d'urgence non confirme sous le delai, sortie forcee.");
+      } catch {
+        /* rien de plus a faire */
+      }
+      process.exit(1);
+    }, 10000);
+    hardExitTimer.unref?.();
+    shutdownCoordinator.handleBeforeQuit();
+  }
+  process.on("uncaughtException", (err) => handleFatal("uncaughtException", err));
+  process.on("unhandledRejection", (reason) => handleFatal("unhandledRejection", reason));
 
   app.on("second-instance", () => {
     // Un second lancement (double-clic pendant que l'app tourne deja) :

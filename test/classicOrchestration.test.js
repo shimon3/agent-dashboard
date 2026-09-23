@@ -1,0 +1,236 @@
+// test/classicOrchestration.test.js — BETA TRUST PASS D : couverture
+// minimale de POST /api/orchestrate et de runOrchestration (server.js),
+// jamais atteinte auparavant (voir docs/context/features/classic-orchestration.md :
+// "Aucun fichier de test dedie identifie").
+//
+// Meme approche que test/chatRoute.test.js (spawn reel de server.js,
+// cookie via createElectronSession(), stub de module.exports.runOnce/
+// checkClaudeAuth/checkCodexAuth injecte DANS le process enfant avant la
+// premiere requete) + un client WebSocket reel (meme technique que
+// test/localAuth.integration.test.js) pour observer les broadcasts
+// "orchestration-status" — seul canal qui expose l'issue reelle d'un run
+// classique (aucune route GET de statut n'existe pour ce mode, voir
+// features/classic-orchestration.md, "Persistence: Aucune").
+//
+// Aucun vrai CLI Claude/Codex n'est jamais invoque : checkClaudeAuth,
+// checkCodexAuth et runOnce sont TOUJOURS stubbes avant la moindre requete
+// qui pourrait les atteindre.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("http");
+const { spawn } = require("child_process");
+const WebSocket = require("ws");
+
+const SERVER_PATH = require.resolve("../server");
+
+function port() {
+  return 46000 + (process.pid % 1000);
+}
+
+function request(p, { method = "GET", path = "/api/config", headers = {} } = {}, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: "127.0.0.1", port: p, method, path, headers: { "Content-Type": "application/json", ...headers } }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, body: text }));
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.end(JSON.stringify(body));
+    else req.end();
+  });
+}
+
+function startServer(setupScript = "") {
+  return new Promise((resolve, reject) => {
+    const p = port();
+    const script = `
+      (async () => {
+        process.env.PORT=${p};
+        const m = require(${JSON.stringify(SERVER_PATH)});
+        await m.serverReady;
+        ${setupScript}
+        const cookie = m.createElectronSession().cookie;
+        console.log("READY:" + cookie);
+      })().catch((err) => {
+        console.error("HARNESS_ERROR:" + (err && err.stack || err));
+        process.exitCode = 1;
+      });
+    `;
+    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`server did not start\nstdout:${out}\nstderr:${err}`)); }, 10000);
+    child.stdout.on("data", (d) => {
+      out += d.toString();
+      const m = out.match(/READY:([^\r\n]+)/);
+      if (m) { clearTimeout(timer); resolve({ child, port: p, cookie: m[1].trim() }); }
+    });
+    child.stderr.on("data", (d) => { err += d.toString(); });
+    child.on("error", reject);
+  });
+}
+
+function stopServer(srv) {
+  if (srv && srv.child) srv.child.kill();
+}
+
+const HEADERS = (srv) => ({ Host: `localhost:${srv.port}`, Origin: `http://localhost:${srv.port}`, Cookie: srv.cookie });
+
+function openWs(srv) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`, { headers: HEADERS(srv) });
+    const messages = [];
+    ws.on("message", (raw) => {
+      try { messages.push(JSON.parse(raw.toString())); } catch { /* ignore non-JSON */ }
+    });
+    ws.on("open", () => resolve({ ws, messages }));
+    ws.on("error", reject);
+  });
+}
+
+// Attente bornee d'une condition sur les messages WS deja recus — jamais un
+// sleep fixe arbitraire (voir test/processTreeServerIntegration.test.js,
+// waitUntil, meme principe).
+async function waitUntil(fn, { timeoutMs = 8000, intervalMs = 50 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const result = fn();
+    if (result) return result;
+    if (Date.now() >= deadline) return null;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
+const VALID_PLAN = JSON.stringify({
+  subtasks: [
+    { assignee: "master", task: "creer fichierA (stub, aucune ecriture disque)", files: [] },
+    { assignee: "slave", task: "creer fichierB (stub, aucune ecriture disque)", files: [] },
+  ],
+});
+
+// --- 1. Entrees invalides : jamais besoin de stub, retour AVANT tout appel
+// CLI/reseau -----------------------------------------------------------
+
+test("1. POST /api/orchestrate rejette un objectif vide (400)", async () => {
+  const srv = await startServer();
+  try {
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "   ", master: "claude" });
+    assert.equal(res.status, 400);
+    assert.equal(JSON.parse(res.body).ok, false);
+  } finally { stopServer(srv); }
+});
+
+test("2. POST /api/orchestrate rejette un master invalide (400)", async () => {
+  const srv = await startServer();
+  try {
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "objectif reel", master: "gpt5" });
+    assert.equal(res.status, 400);
+    assert.equal(JSON.parse(res.body).ok, false);
+  } finally { stopServer(srv); }
+});
+
+// --- 2. Verrou "une seule orchestration classique a la fois" : invariant
+// documente dans features/classic-orchestration.md. checkClaudeAuth/
+// checkCodexAuth stubbes connectes ; runOnce stubbe pour NE JAMAIS resoudre
+// (garde `orchestration` non-null pendant toute la duree du test, sans
+// jamais avoir besoin d'un vrai plan) ------------------------------------
+
+test("3. POST /api/orchestrate renvoie 409 si une orchestration est deja en cours", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    m.runOnce = () => new Promise(() => {}); // ne resout jamais : orchestration reste active
+  `);
+  try {
+    const first = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "objectif reel", master: "claude" });
+    assert.equal(first.status, 200);
+    assert.equal(JSON.parse(first.body).ok, true);
+
+    // orchestration = {...} est pose AVANT l'appel a runOnce (voir
+    // server.js:runOrchestration) mais APRES les deux checkClaudeAuth/
+    // checkCodexAuth (stubbes, donc quasi immediats) : une petite attente
+    // bornee absorbe cette fenetre sans sleep arbitraire fixe.
+    const second = await waitUntil(async () => {
+      const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "autre objectif", master: "claude" });
+      return res.status === 409 ? res : null;
+    }, { timeoutMs: 3000, intervalMs: 100 });
+    assert.ok(second, "une seconde orchestration doit etre refusee (409) tant que la premiere n'est pas terminee");
+    assert.equal(JSON.parse(second.body).ok, false);
+  } finally { stopServer(srv); }
+});
+
+// --- 3. Agent en pause : verifie AVANT tout appel a checkClaudeAuth/
+// checkCodexAuth/runOnce (voir server.js, route /api/orchestrate) — stubs
+// qui plantent si jamais atteints, pour le prouver -------------------------
+
+test("4. POST /api/orchestrate renvoie 409 si l'agent esclave est en pause, sans jamais appeler checkAuth/runOnce", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => { throw new Error("checkClaudeAuth ne doit jamais etre appele quand un agent est en pause"); };
+    m.checkCodexAuth = async () => { throw new Error("checkCodexAuth ne doit jamais etre appele quand un agent est en pause"); };
+    m.runOnce = async () => { throw new Error("runOnce ne doit jamais etre appele quand un agent est en pause"); };
+  `);
+  try {
+    const pauseRes = await request(srv.port, { method: "POST", path: "/api/agent/pause", headers: HEADERS(srv) }, { agent: "codex", paused: true });
+    assert.equal(pauseRes.status, 200);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "objectif reel", master: "claude" });
+    assert.equal(res.status, 409);
+    assert.equal(JSON.parse(res.body).ok, false);
+  } finally { stopServer(srv); }
+});
+
+// --- 4. Orchestration reussie de bout en bout : plan valide au premier
+// appel de runOnce, reponse benigne ensuite (sous-taches + revue), aucune
+// verification de fichier sur disque (files: []) ---------------------------
+
+test("5. orchestration reussie : le plan, l'execution parallele et le statut final 'done' sont observables via WebSocket", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let calls = 0;
+    m.runOnce = async () => {
+      calls += 1;
+      if (calls === 1) return { code: 0, output: ${JSON.stringify(VALID_PLAN)} };
+      return { code: 0, output: "Fait (stub)." };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "construire un petit widget", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const plan = await waitUntil(() => messages.find((m) => m.type === "plan"));
+    assert.ok(plan, `un message 'plan' doit etre diffuse, messages recus:\n${JSON.stringify(messages)}`);
+    assert.equal(plan.subtasks.length, 2);
+
+    const done = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "done"));
+    assert.ok(done, `le statut final doit atteindre 'done', messages recus:\n${JSON.stringify(messages)}`);
+
+    // Le verrou doit etre libere une fois le run reellement termine.
+    const after = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "un autre objectif", master: "codex" });
+    assert.equal(after.status, 200, "une nouvelle orchestration doit pouvoir demarrer une fois la precedente terminee");
+  } finally { stopServer(srv); }
+});
+
+// --- 5. Echec de planification (sortie du maitre non exploitable) : statut
+// 'error' diffuse, ET le verrou est bien libere ensuite --------------------
+
+test("6. echec de planification : statut 'error' diffuse et le verrou est libere ensuite", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    m.runOnce = async () => ({ code: 0, output: "texte non-JSON, aucun plan exploitable ici" });
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "objectif reel", master: "claude" });
+    assert.equal(res.status, 200, "la reponse HTTP est immediate (fire-and-forget) meme si la planification echoue ensuite");
+
+    const errorMsg = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(errorMsg, `un statut 'error' doit etre diffuse sur un plan non exploitable, messages recus:\n${JSON.stringify(messages)}`);
+
+    const after = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "un autre objectif", master: "claude" });
+    assert.equal(after.status, 200, "le verrou 'orchestration en cours' doit etre libere apres un echec de planification, jamais bloque indefiniment");
+  } finally { stopServer(srv); }
+});

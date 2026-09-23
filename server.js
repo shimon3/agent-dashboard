@@ -884,7 +884,7 @@ app.post("/api/chat", async (req, res) => {
   // l'historique lui-meme (avec mise en cache des tokens), au lieu qu'on le
   // lui repasse nous-memes en texte a chaque fois — c'est ce qui faisait
   // grimper la consommation de tokens au fil d'une conversation.
-  const result = await runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent], { cwd: chatContext.context.root });
+  const result = await module.exports.runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent], { cwd: chatContext.context.root });
 
   const authError = detectAuthError(agent, result.output);
   if (authError) logDebug("error", `Chat ${agent === "claude" ? "Claude" : "Codex"} : ${authError}`);
@@ -1252,8 +1252,8 @@ async function runOrchestration(goal, masterCli, slaveCli) {
   // Verification prealable : si l'un des deux agents n'est visiblement pas
   // connecte, on evite de lancer toute la planification (et ses tokens) pour
   // finir par echouer a la premiere sous-tache de toute facon.
-  const masterOk = (masterCli === "claude" ? await checkClaudeAuth() : await checkCodexAuth()).connected;
-  const slaveOk = (slaveCli === "claude" ? await checkClaudeAuth() : await checkCodexAuth()).connected;
+  const masterOk = (masterCli === "claude" ? await module.exports.checkClaudeAuth() : await module.exports.checkCodexAuth()).connected;
+  const slaveOk = (slaveCli === "claude" ? await module.exports.checkClaudeAuth() : await module.exports.checkCodexAuth()).connected;
   if (!masterOk || !slaveOk) {
     const missing = !masterOk ? masterCli : slaveCli;
     broadcast({
@@ -1281,7 +1281,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     '{"subtasks": [{"assignee": "master", "task": "sous-tache en une phrase claire et actionnable, avec noms de fichiers precis", "files": ["fichier1.ext"]}, {"assignee": "slave", "task": "...", "files": ["fichier2.ext"]}]}',
   ].join(" ");
 
-  const planRes = await runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot });
+  const planRes = await module.exports.runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot });
   const planAuthError = detectAuthError(masterCli, planRes.output);
   if (planAuthError) {
     logDebug("error", `Planification annulee : ${planAuthError}`);
@@ -1387,7 +1387,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
             ].join(" ");
 
         const startedAt = Date.now();
-        res = await runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot });
+        res = await module.exports.runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot });
         ok = res.code === 0;
         failReason = null;
 
@@ -1450,7 +1450,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     "ce qui semble fait, si les fichiers produits par les deux agents s'integrent bien ensemble (ex: le HTML utilise bien les ids/classes attendus par le CSS ou le JS), si un agent a touche par erreur a un fichier assigne a l'autre, et ce qui manque ou pourrait etre incomplet.",
   ].join(" ");
 
-  const reviewRes = await runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot });
+  const reviewRes = await module.exports.runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot });
   broadcast({ type: "review", text: reviewRes.output.trim() });
 
   orchestration.status = "done";
@@ -1829,6 +1829,17 @@ function wireWebShutdownSignals() {
   if (webShutdownSignalsWired) return;
   webShutdownSignalsWired = true;
   const { createShutdownCoordinator } = require("./orchestrator/shutdownCoordinator");
+  // BETA TRUST PASS B : `fatalObserved` est LA seule difference entre l'arret
+  // normal (SIGINT/SIGTERM) et l'arret d'urgence (uncaughtException/
+  // unhandledRejection, voir plus bas) — jamais une deuxieme instance du
+  // coordinateur. Les deux chemins partagent le MEME `isQuitting`/
+  // `runShutdown` (voir shutdownCoordinator.js) : structurellement
+  // impossible qu'un Stop-All parte deux fois en parallele contre le meme
+  // arbre de process, quel que soit l'ordre d'arrivee. Seul le code de
+  // sortie change : process.exit(1) des qu'un incident fatal a ete observe
+  // (meme si l'arret avait ete initie par un SIGINT/SIGTERM normal avant que
+  // l'exception ne survienne), process.exit(0) sinon.
+  let fatalObserved = false;
   const webShutdownCoordinator = createShutdownCoordinator({
     // Indirection deliberee via module.exports.stopAllChildren plutot que
     // l'identifiant local stopAllChildren : en usage reel c'est TOUJOURS la
@@ -1838,7 +1849,7 @@ function wireWebShutdownSignals() {
     // reimplementer la logique d'arret elle-meme.
     stopAllChildren: (...args) => module.exports.stopAllChildren(...args),
     closeServer: (cb) => server.close(cb),
-    quit: () => process.exit(0),
+    quit: () => process.exit(fatalObserved ? 1 : 0),
     deadlineMs: 5000,
     logDebug,
   });
@@ -1848,9 +1859,90 @@ function wireWebShutdownSignals() {
   };
   process.on("SIGINT", () => onShutdownSignal("SIGINT"));
   process.on("SIGTERM", () => onShutdownSignal("SIGTERM"));
+
+  // BETA TRUST PASS B : filet de securite pour toute exception/rejet non
+  // gere ailleurs — invariant central : ne JAMAIS logger puis continuer
+  // comme si le process etait sain. Reutilise le MEME webShutdownCoordinator
+  // que SIGINT/SIGTERM (voir commentaire ci-dessus) ; double garde
+  // independante de la sienne (`fatalHandling`) pour ne jamais retenter le
+  // chemin de log/Stop-All si l'incident se reproduit PENDANT l'arret
+  // d'urgence lui-meme (ex: logDebug qui replante). `hardExitTimer` est un
+  // filet INDEPENDANT du deadline interne du coordinateur (5000ms + 2000ms
+  // de marge de fermeture serveur) : si le coordinateur lui-meme restait
+  // bloque pour une raison imprevue, le process termine quand meme.
+  //
+  // FIX1 (revue independante, defaut #1) : un DEUXIEME incident fatal
+  // pendant que le Stop-All verifie du PREMIER est encore en cours ne doit
+  // JAMAIS forcer une sortie immediate — la revue independante a demontre
+  // empiriquement qu'un process.exit() immediat ici pouvait tuer Node
+  // PENDANT que stopAllChildren() attendait encore une confirmation reelle
+  // de TerminateJobObject (voir orchestrator/processTree.js, en-tete : le
+  // filet KILL_ON_JOB_CLOSE n'est PAS fiable quand le harnais est tue de
+  // l'exterieur) — un risque reel de laisser un processus Claude/Codex
+  // trackee orphelin. Le second incident se contente donc de logger et de
+  // RENDRE LA MAIN : il ne relance jamais un second Stop-All (isQuitting du
+  // coordinateur partage l'empeche de toute facon), et surtout il ne tente
+  // plus JAMAIS de terminaison immediate propre a lui — c'est le
+  // `hardExitTimer` DEJA ARME par le PREMIER incident (ci-dessous) qui reste
+  // l'unique filet de secours borne, laissant au Stop-All en cours sa pleine
+  // fenetre pour se terminer et confirmer proprement avant toute sortie
+  // forcee.
+  let fatalHandling = false;
+  function handleFatal(kind, err) {
+    if (fatalHandling) {
+      try {
+        console.error("FATAL: second incident pendant l'arret d'urgence deja en cours — aucun nouveau Stop-All, aucune sortie immediate ; le delai borne deja arme par le premier incident reste l'unique filet de secours.");
+      } catch {
+        /* rien de plus a faire */
+      }
+      return;
+    }
+    fatalHandling = true;
+    fatalObserved = true;
+    const detail = (err && err.stack) || err;
+    try {
+      console.error(`FATAL (${kind}) non gere :`, detail);
+    } catch {
+      /* rien de plus a faire */
+    }
+    try {
+      logDebug("error", `FATAL (${kind}) non gere : ${detail} — arret d'urgence en cours (Stop-All verifie, jamais d'elargissement de l'autorite de terminaison).`);
+    } catch {
+      /* rien de plus a faire */
+    }
+    const hardExitTimer = setTimeout(() => {
+      try {
+        console.error("FATAL: arret d'urgence non confirme sous le delai, sortie forcee.");
+      } catch {
+        /* rien de plus a faire */
+      }
+      process.exit(1);
+    }, 10000);
+    hardExitTimer.unref?.();
+    webShutdownCoordinator.handleBeforeQuit();
+  }
+  process.on("uncaughtException", (err) => handleFatal("uncaughtException", err));
+  process.on("unhandledRejection", (reason) => handleFatal("unhandledRejection", reason));
 }
 if (require.main === module) {
   wireWebShutdownSignals();
 }
 
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug };
+// BETA TRUST PASS D : `busy` exporte tel quel (meme reference d'objet, zero
+// changement de site d'appel — server.js continue de lire `busy[agent]` par
+// closure comme avant) uniquement pour permettre a un test (voir
+// test/chatRoute.test.js) de positionner deterministiquement le verrou
+// partage chat/orchestration avant une requete, sans jamais spawner de vrai
+// CLI pour l'atteindre organiquement. `agentControl`/`chatHistory` n'ont pas
+// besoin du meme traitement : leurs invariants restent atteignables via les
+// vraies routes existantes (`POST /api/agent/pause`, `GET /api/chat/:agent`).
+// BETA TRUST PASS D : runOnce/checkClaudeAuth/checkCodexAuth exportes et
+// appeles en interne via module.exports.fn(...) (jamais l'identifiant local
+// nu) — MEME indirection deja utilisee pour stopAllChildren ci-dessus,
+// jamais une deuxieme architecture de test. Objectif unique : permettre a un
+// test (voir test/chatRoute.test.js, test/classicOrchestration.test.js) de
+// remplacer ces trois frontieres avant d'emettre une requete HTTP, sans
+// jamais spawner un vrai CLI/processus ni toucher au reseau. En usage reel
+// c'est TOUJOURS la meme fonction de production (module.exports.fn === fn
+// par defaut) : comportement strictement inchange hors tests.
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy };
