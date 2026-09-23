@@ -1,29 +1,29 @@
 # Current Project State
 
-> Last updated: 2026-09-23, by an AI agent session, based on `git status`, `git log`, direct inspection of the source tree, and the full transcript of the SEC-P0.7 Blocker #3/#4 implementation, the Windows `.cmd/.bat` Codex prompt-injection discovery/fix, and the final global review + full validation sessions conducted the same day. If this file is older than the latest commit on `master` **or** than the working-tree diff described below, re-verify against the actual repository before trusting it.
+> Last updated: 2026-09-23, by an AI agent session, based on `git status`, `git log`, direct inspection of the source tree, the full transcript of the SEC-P0.7 Blocker #3/#4 implementation, the Windows `.cmd/.bat` Codex prompt-injection discovery/fix, the final global review + full validation sessions, and a real packaged-EXE smoke test, all conducted the same day. If this file is older than the latest commit on `master` **or** than the working-tree diff described below, re-verify against the actual repository before trusting it.
 
 ## Current checkpoint
 
 **Product checkpoint (committed):**
-`e8e1b5c8e3b4a9ebeedc6aa2bb5877d224967dc6` — `chore(security): checkpoint SEC-P0.7 blockers 1-2`, on `master`, in sync with `origin/master`. This commit itself already incorporates the 2026-09-22 session's Condition #1 fix, Condition #2 diagnostic fix, and the bystander-cleanup fix (including the `test/processTreeServerIntegration.test.js` test-21 reconciliation wait) described later in this file — the sections below describing that session as leaving open items are **historical narrative, superseded by this commit and by the 2026-09-23 verification described below**. No commit has been made since `e8e1b5c8` — every change described in the "2026-09-23 session" section is **uncommitted, in the working tree**, staged for the next commit.
+`89022bc80e3f3a4c6eaa831ba53355eac0bcf566` — `security: complete SEC-P0.7 process ownership hardening`, on `master`, in sync with `origin/master`. Supersedes the prior checkpoint `e8e1b5c8e3b4a9ebeedc6aa2bb5877d224967dc6` ("checkpoint SEC-P0.7 blockers 1-2"). This commit contains Blocker #3, Blocker #4, the Windows `.cmd/.bat` Codex prompt-injection fix, and the standard `npm test` gate update — see the "2026-09-23 session" section below for the full implementation/review/validation narrative.
 
-**SEC-P0.7 status: all four blockers and both conditions independently verified. Ready for final commit** (rebuild/packaged-EXE smoke test remain separate, later steps — see "Not yet done" below).
+# SEC-P0.7 CLOSED
 
-**VERIFIED (re-confirmed 2026-09-23, see "2026-09-23 session" below for full evidence):**
+**All four blockers, both conditions, the CRITICAL Windows `.cmd/.bat` fix, and a real packaged-EXE smoke test are independently verified. Nothing remains open in SEC-P0.7's own scope.**
+
+**VERIFIED:**
 - Condition #1 — SIGINT/SIGTERM shutdown policy (web/CLI), parity with Electron `before-quit`.
-- Condition #2 — real-process validation and `npm test` ×3, all green, zero attributable process residue. This **supersedes** any earlier narrative in this file or in `KNOWN_ISSUES.md` claiming Condition #2 was blocked by the `test/processTreeServerIntegration.test.js` test-21 residue — that residue does not reproduce against the current code (verified directly, not by assumption; see below).
+- Condition #2 — real-process validation and `npm test` ×3, all green, zero attributable process residue. This **supersedes** any earlier narrative in this file or in `KNOWN_ISSUES.md` claiming Condition #2 was blocked by the `test/processTreeServerIntegration.test.js` test-21 residue — that residue does not reproduce against the current code (verified directly, not by assumption).
 - Blocker #1 HIGH — atomic Windows Job Object launch.
 - Blocker #2 HIGH — ambiguous-spawn ownership retention and reconciliation.
-- Blocker #3 MEDIUM — terminal resource release / bounded safe-tombstone retention. Implemented and verified 2026-09-23 (was DESIGN READY as of 2026-09-22).
-- Blocker #4 MEDIUM — unexpected pre-dispatch exception recovery (`prepareAndDispatchTask` boundary). Implemented and verified 2026-09-23.
-- **Windows `.cmd`/`.bat` Codex prompt-injection (CRITICAL, found during the final global review, 2026-09-23): CLOSED.** Raw Codex prompt content no longer ever reaches argv/cmd.exe program text — delivered via a temporary UTF-8 stdin source (`stdinFilePath`) opened directly as the tracked child's `hStdInput`. See "Windows CMD/BAT Codex prompt-injection fix" below for the full chain and evidence.
+- Blocker #3 MEDIUM — terminal resource release / bounded safe-tombstone retention.
+- Blocker #4 MEDIUM — unexpected pre-dispatch exception recovery (`prepareAndDispatchTask` boundary).
+- **Windows `.cmd`/`.bat` Codex prompt-injection (CRITICAL, found during the final global review): CLOSED.** Raw Codex prompt content never reaches argv/cmd.exe program text — delivered via a temporary UTF-8 stdin source (`stdinFilePath`) opened directly as the tracked child's `hStdInput`. See "Windows CMD/BAT Codex prompt-injection fix" below for the full chain and evidence.
 - Final global SEC-P0.7 security re-review: PASS.
-- Final full validation (`npm test` ×3 + focused regression + updated standard gate run): PASS.
+- Final full validation (`npm test` ×3 then ×1 more after the gate update): PASS.
+- **Clean rebuild + packaged-EXE smoke test (2026-09-23, real launch, real Claude/Codex invocations): PASS** — see "Packaged-EXE smoke test" below for the full evidence.
 
-**Not yet done (separate, later steps — never claimed as done by this file):**
-- clean rebuild;
-- packaged EXE smoke test;
-- the actual `git commit`/push of this working tree (this file documents the state *prior to* that commit).
+**Remaining (outside SEC-P0.7's own scope — no security/correctness work, nothing blocking):** none. SEC-P0.7 is closed. Any future work here would be a new, separately-scoped effort (e.g. code-signing the executable, further UX polish), not a continuation of SEC-P0.7.
 
 **Blocker #1 invariant:** `CreateProcessW(CREATE_SUSPENDED)` → `PROC_THREAD_ATTRIBUTE_JOB_LIST` → `IsProcessInJob` → `ResumeThread` → `spawned`.
 
@@ -140,13 +140,25 @@ Two independent security reviews after the fix (a targeted post-fix review, then
 
 Verdict: **CONDITION #2 FINAL VALIDATION VERIFIED. SEC-P0.7 FINAL GLOBAL RE-REVIEW PASS. SEC-P0.7 FINAL FULL VALIDATION PASS.**
 
+### Final commit + push
+
+The working tree described above was staged (exactly the 12 approved SEC-P0.7 files — production code, new tests, and docs — never `backups/`, `*.bak-secp06-*`, or `package-lock.json`), verified staged-diff-first (not by filename alone: Blocker #1's atomic Job-attachment ordering, Blocker #2's fail-closed reconciliation, Blocker #3's tombstone retention, Blocker #4's recovery function, and the absence of the Codex prompt from argv were all grepped directly out of the staged blobs before committing), committed as `89022bc80e3f3a4c6eaa831ba53355eac0bcf566` ("security: complete SEC-P0.7 process ownership hardening"), and pushed to `origin/master` with a normal (non-force) push. Local `HEAD` and `origin/master` confirmed identical after push.
+
+### Packaged-EXE smoke test
+
+Performed from commit `89022bc8` (clean rebuild — the stale, pre-SEC-P0.7 `dist/AgentDashboard-win32-x64/` output, gitignored, was removed first): `npm run package:win` (the project's own documented `electron-packager` command, unmodified), exit 0, ~4s. Packaged source freshness verified directly (not by timestamp): `orchestrator/windowsJobLauncher.cs`, `orchestrator/processTree.js`, `orchestrator/executionOwnership.js` diffed byte-identical against the committed `HEAD` blobs; `server.js` confirmed content-identical (a pre-existing, benign CRLF-vs-LF line-ending difference between the working-tree file and the git blob, unrelated to packaging) and confirmed to contain the `stdinFilePath`/`AGENT_COMMANDS.codex` fix.
+
+Real launch, real Claude/Codex invocations (no automation — driven manually by the human operator in the actual packaged window, since no GUI-automation tool exists for a native Electron window in this environment):
+- Launch: `AgentDashboard.exe` started (4 Electron sub-processes, standard for that runtime), port 4173 bound with no `EADDRINUSE`, main window opened with a real title — **screenshot-verified** to show the actual dashboard (providers already shown connected, project path loaded, no blank/white screen, no pairing screen shown inside the official window).
+- Claude smoke (`Réponds uniquement: CLAUDE_OK`): PASS.
+- Codex smoke (`Réponds uniquement: CODEX_OK`): PASS — the new stdin prompt-transport path (the exact subject of the CRITICAL fix) confirmed working end-to-end inside the real packaged build, not just under `node --test`.
+- Active-shutdown test: the operator closed the application via the window's X button **while Codex was still actively executing** a tracked request. A snapshot taken immediately after showed the 4 `AgentDashboard.exe` processes still alive (expected — the shutdown coordinator's verified Stop-All is bounded by an explicit deadline, ~5s, plus a server-close fallback, ~2s, so full convergence is not instantaneous). A follow-up snapshot ~10 minutes later, and a precise PID/parent/creation-time comparison against the original pre-launch baseline, found **zero** `AgentDashboard.exe`/`node.exe`/`codex.exe`/harness (`powershell.exe`/`cmd.exe`/`ping.exe`) residue — the only "new" entries at any point were the residue-check commands' own transient `powershell.exe`/`conhost.exe` pairs, themselves gone by the next check. Pre-existing unrelated processes (a separate interactive `claude.exe` session, an unrelated Chrome-native-host `cmd.exe`, long-standing `conhost.exe` windows) were correctly left untouched throughout.
+
+Verdict: **SEC-P0.7 PACKAGED EXE SMOKE PASS.**
+
 ## Next exact step
 
-All SEC-P0.7 implementation, review, and validation work is complete. What remains, in order:
-1. The actual `git commit` of this working tree (this file documents the state *prior to* that commit — not yet performed).
-2. Clean rebuild.
-3. Packaged EXE smoke test.
-4. Only after 1–3: consider SEC-P0.7 fully closed.
+All SEC-P0.7 implementation, review, validation, commit/push, and packaged-EXE smoke testing are complete. Nothing remains open in SEC-P0.7's own scope.
 
 **P1.5D remains explicitly not started**, unrelated to SEC-P0.7, on standing instruction from prior sessions ("NE COMMENCE PAS P1.5D") — this hasn't changed.
 
