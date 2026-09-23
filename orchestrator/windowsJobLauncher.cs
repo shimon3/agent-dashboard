@@ -31,6 +31,11 @@ public sealed class PTTrackedProcess
   private const uint STILL_ACTIVE = 259;
   private const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
   private const int PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000d;
+  private const uint GENERIC_READ = 0x80000000;
+  private const uint FILE_SHARE_READ = 0x00000001;
+  private const uint OPEN_EXISTING = 3;
+  private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+  private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
   [StructLayout(LayoutKind.Sequential)] private struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
   [StructLayout(LayoutKind.Sequential)] private struct STARTUPINFO
@@ -44,6 +49,7 @@ public sealed class PTTrackedProcess
   [StructLayout(LayoutKind.Sequential)] private struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
 
   [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SECURITY_ATTRIBUTES attrs, int size);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateFileW(string path, uint access, uint share, ref SECURITY_ATTRIBUTES attrs, uint disposition, uint flags, IntPtr template);
   [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
   [DllImport("kernel32.dll", SetLastError = true)] private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
@@ -79,10 +85,50 @@ public sealed class PTTrackedProcess
     b.Append('\\', slash * 2); b.Append('"'); return b.ToString();
   }
 
+  // SEC-P0.7 CRITICAL FIX (audit "Codex .cmd injection") : quand la cible est
+  // un .cmd/.bat, ce module invoque necessairement cmd.exe comme interprete
+  // INTERMEDIAIRE (voir ci-dessous). Le "quoting" standard CreateProcess (Q(),
+  // correct pour un decoupage argv par le programme CIBLE) ne protege PAS
+  // contre la reinterpretation de la ligne ENTIERE par CET interprete
+  // intermediaire : cmd.exe reconnait `&`/`|`/`^`/`%`/`<`/`>`/retours-charrier
+  // independamment des guillemets qui l'entourent (comportement documente,
+  // c'est exactement la classe de vulnerabilite que `cross-spawn` — deja une
+  // dependance de ce projet — existe pour eviter cote Node). Une tentative
+  // d'echappement "au mieux" de ces caracteres a ete deliberement ECARTEE
+  // ici : le comportement de cmd.exe pour le caret a l'INTERIEUR d'une region
+  // entre guillemets varie selon le contexte/la version, et `%`/`!`
+  // (expansion differee) peuvent etre interpretes par le SCRIPT .cmd/.bat
+  // cible lui-meme, hors du controle de ce lanceur — un jeu d'echappement
+  // incorrect serait pire qu'aucune protection (fausse confiance). La
+  // defense retenue est donc un REFUS EXPLICITE (fail-closed), jamais une
+  // tentative d'echappement non prouvee : tout appelant dont un argument
+  // (ou le chemin resolu lui-meme) contiendrait un de ces caracteres pour une
+  // cible .cmd/.bat doit transporter ce contenu par un canal qui n'est
+  // JAMAIS reinterprete par cmd.exe (voir stdinFilePath ci-dessous, utilise
+  // par server.js pour le prompt Codex — la securite du prompt Codex NE
+  // DEPEND JAMAIS de cette fonction, puisque le prompt n'atteint plus jamais
+  // l'argv). Ce refus est une defense en profondeur pour tout argument de
+  // controle residuel eventuel, jamais le mecanisme dont depend la securite
+  // du prompt.
+  private static readonly char[] CMD_DANGEROUS_CHARS = new[] { '&', '|', '^', '%', '<', '>', '\r', '\n' };
+
+  private static void AssertSafeForCmdWrapping(string command, string[] args)
+  {
+    if (command.IndexOfAny(CMD_DANGEROUS_CHARS) >= 0) {
+      throw new InvalidOperationException("Refus (SEC-P0.7) : le chemin resolu vers une cible .cmd/.bat contient un metacaractere cmd.exe ; aucun echappement n'est jamais tente pour cette classe de risque.");
+    }
+    foreach (var a in args) {
+      if (a != null && a.IndexOfAny(CMD_DANGEROUS_CHARS) >= 0) {
+        throw new InvalidOperationException("Refus (SEC-P0.7) : un argument destine a une cible .cmd/.bat contient un metacaractere cmd.exe (&|^%<>\\r\\n) ; utiliser un transport qui n'est jamais reinterprete par cmd.exe (ex. stdinFilePath) plutot qu'un argument de ligne de commande.");
+      }
+    }
+  }
+
   private static string BuildCommand(string command, string[] args, out string application)
   {
     string ext = Path.GetExtension(command).ToLowerInvariant();
     if (ext == ".cmd" || ext == ".bat") {
+      AssertSafeForCmdWrapping(command, args);
       application = Path.Combine(Environment.SystemDirectory, "cmd.exe");
       var inner = new StringBuilder(Q(command));
       foreach (var a in args) inner.Append(' ').Append(Q(a));
@@ -121,29 +167,58 @@ public sealed class PTTrackedProcess
     Close(ref job);
   }
 
-  public int Start(IntPtr job, string command, string[] args, string cwd, IDictionary env, string readyPath, string releasePath, bool forceAssociationFailure, bool forceResumeFailure)
+  // SEC-P0.7 CRITICAL FIX : `stdinFilePath`, si fourni (chemin absolu deja
+  // valide cote Node, voir processTree.js), devient le hStdInput REEL du
+  // processus trackee — ouvert AVANT CreateProcessW, inherite atomiquement
+  // avec les autres handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST, jamais
+  // ecrit dans un pipe pilote par CE lanceur (aucun risque de deadlock
+  // d'ecriture, EOF automatique en fin de fichier). Sert a transporter un
+  // contenu potentiellement dangereux (ex. le prompt Codex) SANS jamais le
+  // faire transiter par la ligne de commande — voir server.js/AGENT_COMMANDS
+  // .codex, qui passe desormais le marqueur litteral "-" plutot que le
+  // contenu reel. Absent/vide (comportement par defaut, tous les appelants
+  // existants) : comportement STRICTEMENT inchange (pipe stdin classique,
+  // jamais alimente, exactement comme avant ce correctif).
+  public int Start(IntPtr job, string command, string[] args, string cwd, IDictionary env, string readyPath, string releasePath, bool forceAssociationFailure, bool forceResumeFailure, string stdinFilePath)
   {
     jobAssociated = false;
     StartStage = "not_started";
     var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = 1 };
-    IntPtr stdinRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero, stderrWrite = IntPtr.Zero, attr = IntPtr.Zero, envPtr = IntPtr.Zero, handleList = IntPtr.Zero, jobList = IntPtr.Zero;
+    bool useStdinFile = !String.IsNullOrEmpty(stdinFilePath);
+    IntPtr stdinRead = IntPtr.Zero, stdinFileHandle = IntPtr.Zero, stdoutWrite = IntPtr.Zero, stderrWrite = IntPtr.Zero, attr = IntPtr.Zero, envPtr = IntPtr.Zero, handleList = IntPtr.Zero, jobList = IntPtr.Zero;
     PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
     IntPtr[] owned = null;
     try {
-      if (!CreatePipe(out stdinRead, out stdinWrite, ref sa, 0) || !CreatePipe(out stdoutRead, out stdoutWrite, ref sa, 0) || !CreatePipe(out stderrRead, out stderrWrite, ref sa, 0)) throw new InvalidOperationException("CreatePipe failed: " + Marshal.GetLastWin32Error());
-      SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
+      if (useStdinFile) {
+        // Echoue tot, avant toute creation de pipe/attribut/Job : une source
+        // stdin manquante/illisible ne doit jamais laisser un processus
+        // partiellement prepare — StartStage reste "not_started" (aucun
+        // CreateProcessW n'a encore ete tente).
+        stdinFileHandle = CreateFileW(stdinFilePath, GENERIC_READ, FILE_SHARE_READ, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        if (stdinFileHandle == INVALID_HANDLE_VALUE || stdinFileHandle == IntPtr.Zero) { stdinFileHandle = IntPtr.Zero; throw new InvalidOperationException("Opening stdin source file failed: " + Marshal.GetLastWin32Error()); }
+      } else {
+        if (!CreatePipe(out stdinRead, out stdinWrite, ref sa, 0)) throw new InvalidOperationException("CreatePipe failed: " + Marshal.GetLastWin32Error());
+        SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0);
+      }
+      if (!CreatePipe(out stdoutRead, out stdoutWrite, ref sa, 0) || !CreatePipe(out stderrRead, out stderrWrite, ref sa, 0)) throw new InvalidOperationException("CreatePipe failed: " + Marshal.GetLastWin32Error());
+      SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
       IntPtr size = IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
       attr = Marshal.AllocHGlobal(size.ToInt32());
       if (!InitializeProcThreadAttributeList(attr, 2, 0, ref size)) throw new InvalidOperationException("InitializeProcThreadAttributeList failed: " + Marshal.GetLastWin32Error());
-      owned = new[] { stdinRead, stdoutWrite, stderrWrite };
+      // Liste explicite des SEULS handles inherites par l'enfant (voir
+      // PROC_THREAD_ATTRIBUTE_HANDLE_LIST ci-dessous) : le handle de fichier
+      // stdin (s'il est utilise) y prend EXACTEMENT la meme place que le
+      // pipe stdinRead qu'il remplace — jamais un handle de plus.
+      IntPtr stdinInheritedHandle = useStdinFile ? stdinFileHandle : stdinRead;
+      owned = new[] { stdinInheritedHandle, stdoutWrite, stderrWrite };
       handleList = Marshal.AllocHGlobal(IntPtr.Size * owned.Length); for (int i = 0; i < owned.Length; i++) Marshal.WriteIntPtr(handleList, i * IntPtr.Size, owned[i]);
       jobList = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobList, 0, job);
       if (!UpdateProcThreadAttribute(attr, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handleList, (IntPtr)(IntPtr.Size * owned.Length), IntPtr.Zero, IntPtr.Zero) || !UpdateProcThreadAttribute(attr, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_JOB_LIST, jobList, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) throw new InvalidOperationException("UpdateProcThreadAttribute failed: " + Marshal.GetLastWin32Error());
       string app; var cmd = new StringBuilder(BuildCommand(command, args, out app)); envPtr = MakeEnvironment(env);
-      var si = new STARTUPINFOEX(); si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX)); si.StartupInfo.dwFlags = (int)STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = stdinRead; si.StartupInfo.hStdOutput = stdoutWrite; si.StartupInfo.hStdError = stderrWrite; si.lpAttributeList = attr;
+      var si = new STARTUPINFOEX(); si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX)); si.StartupInfo.dwFlags = (int)STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = stdinInheritedHandle; si.StartupInfo.hStdOutput = stdoutWrite; si.StartupInfo.hStdError = stderrWrite; si.lpAttributeList = attr;
       if (!CreateProcessW(app, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, envPtr, String.IsNullOrEmpty(cwd) ? null : cwd, ref si, out pi)) throw new InvalidOperationException("CreateProcessW failed: " + Marshal.GetLastWin32Error());
       StartStage = "owned_suspended";
-      Close(ref stdinRead); Close(ref stdoutWrite); Close(ref stderrWrite);
+      Close(ref stdinRead); Close(ref stdinFileHandle); Close(ref stdoutWrite); Close(ref stderrWrite);
       bool inJob; if (!IsProcessInJob(pi.hProcess, job, out inJob) || !inJob) throw new InvalidOperationException("Job association verification failed: " + Marshal.GetLastWin32Error());
       jobAssociated = true;
       if (forceAssociationFailure) throw new InvalidOperationException("injected Job association failure");

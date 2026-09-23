@@ -17,7 +17,11 @@ orchestrator/teamService.js  ("Team Service")
 orchestrator/taskManager.js  (machine à états des tâches — pure, sans I/O)
 orchestrator/dispatcher.js   (ordonnancement par provider, concurrence configurable)
     ▼
-runOnce()  (server.js)  →  spawn("claude"|"codex", [...], { cwd, shell:false })
+runOnce()  (server.js)  →  executionOwnership.startExecution (orchestrator/executionOwnership.js)
+    ▼
+processTree.spawnTracked (orchestrator/processTree.js)  →  harnais PowerShell + Job Object Windows
+    ▼
+windowsJobLauncher.cs (lancement natif, atomique, voir "Ownership de process-tree" ci-dessous)
     ▼
 Claude Code CLI  /  Codex CLI  (sous-processus, authentifiés par abonnement utilisateur)
 ```
@@ -46,7 +50,7 @@ main (branche du dépôt de projet choisi par l'utilisateur)
 - La version web (navigateur, `npm start`) et la version Electron partagent **exactement** le même `server.js` et le même frontend `public/*` — aucune divergence de logique entre les deux.
 - **Authentification automatique de la fenêtre Electron** (SEC-P1.6) : `main.js` appelle `server.js:createElectronSession()`, un hook **in-process, jamais une route HTTP** (donc jamais joignable depuis une page web externe), qui crée directement une session (`orchestrator/localAuth.js:createSession("electron")`) sans passer par le code de jumelage. Le cookie obtenu est posé via `session.defaultSession.cookies.set(...)` **avant** `loadURL` — la fenêtre officielle ne voit donc jamais l'écran de jumelage, alors qu'un navigateur externe (Chrome/Edge sur `http://localhost:4173`) reste soumis à `/api/bootstrap/exchange` comme avant : la distinction se fait à la création de la session (`clientType: "electron"` vs `"browser"`), jamais par un contournement des contrôles Host/Origin/CSRF/WebSocket, identiques pour les deux. Couvert par `test/localAuth.integration.test.js`.
 - **Instance unique** : `app.requestSingleInstanceLock()` (tout en haut de `main.js`, avant tout `require("./server")`) empêche un second lancement de tenter un second `server.listen()` sur le même port ; `app.on("second-instance", ...)` ramène la fenêtre existante au premier plan.
-- **Arrêt propre** : `app.on("before-quit", ...)` appelle `server.js:stopAllChildren()` (même logique que `POST /api/stop-all` — tue tout sous-processus `claude`/`codex` encore actif) puis `server.close()` avant de laisser Electron quitter réellement, pour éviter un sous-processus CLI orphelin sur Windows.
+- **Arrêt propre (SEC-P0.7)** : `app.on("before-quit", ...)` délègue à `orchestrator/shutdownCoordinator.js` (module unique, partagé avec le mode web/CLI — voir "Ownership de process-tree Windows" plus bas), qui appelle `server.js:stopAllChildren()` (même ownership trackée que `POST /api/stop-all`) et **attend un résultat VÉRIFIÉ**, borné par un délai explicite, avant de fermer le serveur puis de laisser Electron quitter réellement — jamais une simple demande d'arrêt non confirmée.
 - `server.js` écoute désormais aussi l'événement `error` de l'objet `server` (ex. `EADDRINUSE`) et transforme cette erreur en rejet de `serverReady` plutôt qu'en exception non interceptée qui plantait tout le process Electron.
 
 ## `server.js` — couche HTTP/WebSocket
@@ -56,8 +60,8 @@ Rôle : traduire HTTP/WS ↔ appels aux modules `orchestrator/*`, tenir l'état 
 Points clés :
 
 - **`busy` / `currentChild` / `stopRequested`** (objets mutés en place, jamais réassignés) sont le verrou de concurrence PARTAGÉ entre le Chat, l'Orchestration Classique et le Team mode — c'est ce qui garantit qu'un agent Claude ne peut jamais tourner deux fois en même temps, quel que soit le mode qui l'utilise. `teamService` les reçoit par référence à sa création (`createTeamService({..., busy, currentChild, stopRequested})`).
-- **`runOnce(cliAgent, prompt, tools, continueSession, options)`** : lance `claude -p ...` ou `codex exec ...` via `cross-spawn` (jamais `shell: true`), avec `options.cwd` optionnel (voir `worktreeService.resolveExecutionDir`) — c'est ce paramètre qui permet à `teamService` d'exécuter une tâche dans un worktree isolé plutôt que dans `projectDir`.
-- **Deux CLI, deux comportements de prompt** : Claude reçoit son prompt via un fichier temporaire relu par son outil `Read` (`writePromptFile`) ; Codex reçoit le prompt directement en argument de commande (certains environnements sandboxés bloquent toute exécution shell, même une simple lecture).
+- **`runOnce(cliAgent, prompt, tools, continueSession, options)`** : prépare la commande `claude -p ...` / `codex exec ...` puis délègue tout le cycle de vie du sous-processus à `orchestrator/executionOwnership.js` (jamais un `spawn()`/`cross-spawn` direct sur le CLI cible — voir "Ownership de process-tree" ci-dessous), avec `options.cwd` optionnel (voir `worktreeService.resolveExecutionDir`) — c'est ce paramètre qui permet à `teamService` d'exécuter une tâche dans un worktree isolé plutôt que dans `projectDir`.
+- **Deux CLI, deux comportements de prompt, aucun des deux en argument de ligne de commande (SEC-P0.7)** : Claude reçoit un fichier temporaire relu par son outil `Read` (`writePromptFile`) ; Codex reçoit le marqueur littéral `"-"` en argument et lit son prompt réel sur STDIN — le fichier temporaire est alors ouvert directement comme `hStdInput` du processus tracké (`stdinFilePath`, voir "Ownership de process-tree"), jamais placé dans l'argv. Ce choix (plutôt que la même approche `Read` que Claude) existe parce que la lecture de fichier de Codex passe par une vraie commande shell, que certains environnements sandboxés bloquent.
 - **`checkClaudeAuth()` / `checkCodexAuth()`** interrogent réellement `claude auth status --json` / `codex login status` (avec repli sur la présence d'un fichier d'identifiants), jamais une simple supposition — mis en cache 3s, `force=true` pour une sonde fraîche (utilisé par le failover provider, voir [`features/provider-failover.md`](./features/provider-failover.md)).
 - **CSRF / sécurité réseau** : voir [`SECURITY.md`](./SECURITY.md).
 
@@ -79,6 +83,17 @@ Aucun I/O, aucun appel réseau. Définit :
 ## `orchestrator/dispatcher.js` — ordonnancement
 
 File FIFO par provider (`claude`/`codex`), concurrence 1 par défaut chacun (configurable), consulte `isProviderBusy` (branché sur `busy.*` de `server.js`) avant de démarrer un job. Claude et Codex tournent en parallèle l'un de l'autre ; au sein d'un même provider, un seul agent à la fois.
+
+## Ownership de process-tree Windows (SEC-P0.7)
+
+Couche qui remplace le `spawn()` direct historique pour tout lancement réel de `claude`/`codex` — `orchestrator/executionOwnership.js` (état) + `orchestrator/processTree.js` (primitive Windows) + `orchestrator/windowsJobLauncher.cs` (lancement natif compilé à la volée par un harnais PowerShell). Isolée : `processTree.js` ne connaît ni `runOnce`, ni `server.js`, ni `teamService.js`.
+
+- **Lancement atomique** : `CreateProcessW(CREATE_SUSPENDED)` avec `PROC_THREAD_ATTRIBUTE_JOB_LIST` posé *avant* la création (le processus appartient au Job Object dès sa création, jamais un `AssignProcessToJobObject` après coup) → `IsProcessInJob` revérifie l'appartenance côté OS → seulement alors `ResumeThread`. Aucun chemin ne peut faire exécuter du code utilisateur avant l'appartenance au Job.
+- **Arrêt** : `TerminateJobObject` sur le handle du Job de cette exécution est l'**unique** mécanisme de terminaison — jamais par PID nu, jamais par nom d'exécutable, jamais un `taskkill`/`Stop-Process`/WMIC générique. Les PID ne servent qu'à *vérifier* un état, jamais à choisir une cible.
+- **Ownership ambiguë (spawn douteux, timeout de réponse, harnais perdu)** : un timeout n'est jamais preuve que le processus n'a pas démarré (`stop_unconfirmed`, récupérable, retry sur la même ownership) ; seule la mort confirmée du harnais (événement `exit` réel) fait passer l'état à `ownership_lost` — terminal, fail-closed, jamais un repli par PID/nom, le provider reste verrouillé tant que la reconciliation n'a pas confirmé `not_started` ou une terminaison vérifiée.
+- **Rétention terminale bornée** (Blocker #3) : une convergence SAFE (`state === "stopped"`) libère les références lourdes (callbacks, flux, handle du harnais) et ne garde qu'un tombstone léger, éliminé plus tard par une politique bornée (cardinalité/TTL) déclenchée uniquement à la création d'un nouveau tombstone — jamais un minuteur global. `ownership_lost` est structurellement exempté de cette éviction.
+- **Prompt Codex jamais en argv (SEC-P0.7, voir plus haut)** : livré via un fichier temporaire ouvert comme `hStdInput` du processus tracké (`stdinFilePath`), jamais concaténé dans la ligne de commande d'un lanceur `.cmd/.bat` intermédiaire.
+- **Arrêt applicatif (Electron et web/CLI)** : `orchestrator/shutdownCoordinator.js`, un module unique partagé par `main.js` (`before-quit`) et `server.js` (`SIGINT`/`SIGTERM`) — arrêt VÉRIFIÉ (Stop-All réel via cette même ownership), borné par un délai explicite, jamais une affirmation trompeuse que "tout est arrêté" si une ownership reste non résolue.
 
 ## Agent ≠ Provider
 

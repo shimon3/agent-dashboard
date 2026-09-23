@@ -1,38 +1,39 @@
 # Current Project State
 
-> Last updated: 2026-09-22, by an AI agent session, based on `git status`, `git log`, direct inspection of the source tree, and the full transcript of a multi-round SEC-P0.7C review/fix/diagnostic session conducted the same day. If this file is older than the latest commit on `master` **or** than the working-tree diff described below, re-verify against the actual repository before trusting it.
+> Last updated: 2026-09-23, by an AI agent session, based on `git status`, `git log`, direct inspection of the source tree, and the full transcript of the SEC-P0.7 Blocker #3/#4 implementation, the Windows `.cmd/.bat` Codex prompt-injection discovery/fix, and the final global review + full validation sessions conducted the same day. If this file is older than the latest commit on `master` **or** than the working-tree diff described below, re-verify against the actual repository before trusting it.
 
 ## Current checkpoint
 
 **Product checkpoint (committed):**
-`3f09a5b` — `docs: document SEC-P0.6 persisted-state and worktree trust validation`, on `master`, in sync with `origin/master`. No commit has been made since — every change described below is **uncommitted, in the working tree**.
+`e8e1b5c8e3b4a9ebeedc6aa2bb5877d224967dc6` — `chore(security): checkpoint SEC-P0.7 blockers 1-2`, on `master`, in sync with `origin/master`. This commit itself already incorporates the 2026-09-22 session's Condition #1 fix, Condition #2 diagnostic fix, and the bystander-cleanup fix (including the `test/processTreeServerIntegration.test.js` test-21 reconciliation wait) described later in this file — the sections below describing that session as leaving open items are **historical narrative, superseded by this commit and by the 2026-09-23 verification described below**. No commit has been made since `e8e1b5c8` — every change described in the "2026-09-23 session" section is **uncommitted, in the working tree**, staged for the next commit.
 
-**Working tree (uncommitted, substantial):** SEC-P0.7 — process-tree ownership on Windows, execution-lifecycle state machine, Electron shutdown coordination, and (2026-09-22 session) the web/CLI shutdown gap fix + a test-infrastructure fix. Not yet committed, not yet fully validated (see "Next exact step" below — one open item blocks final sign-off).
+**SEC-P0.7 status: all four blockers and both conditions independently verified. Ready for final commit** (rebuild/packaged-EXE smoke test remain separate, later steps — see "Not yet done" below).
 
-**SEC-P0.7 intermediate status:** this is an intermediate checkpoint, not SEC-P0.7 closure.
-
-**VERIFIED:**
-- Condition #1 — SIGINT/SIGTERM shutdown policy.
-- Condition #2 — real-process validation and `npm test` x3.
+**VERIFIED (re-confirmed 2026-09-23, see "2026-09-23 session" below for full evidence):**
+- Condition #1 — SIGINT/SIGTERM shutdown policy (web/CLI), parity with Electron `before-quit`.
+- Condition #2 — real-process validation and `npm test` ×3, all green, zero attributable process residue. This **supersedes** any earlier narrative in this file or in `KNOWN_ISSUES.md` claiming Condition #2 was blocked by the `test/processTreeServerIntegration.test.js` test-21 residue — that residue does not reproduce against the current code (verified directly, not by assumption; see below).
 - Blocker #1 HIGH — atomic Windows Job Object launch.
 - Blocker #2 HIGH — ambiguous-spawn ownership retention and reconciliation.
+- Blocker #3 MEDIUM — terminal resource release / bounded safe-tombstone retention. Implemented and verified 2026-09-23 (was DESIGN READY as of 2026-09-22).
+- Blocker #4 MEDIUM — unexpected pre-dispatch exception recovery (`prepareAndDispatchTask` boundary). Implemented and verified 2026-09-23.
+- **Windows `.cmd`/`.bat` Codex prompt-injection (CRITICAL, found during the final global review, 2026-09-23): CLOSED.** Raw Codex prompt content no longer ever reaches argv/cmd.exe program text — delivered via a temporary UTF-8 stdin source (`stdinFilePath`) opened directly as the tracked child's `hStdInput`. See "Windows CMD/BAT Codex prompt-injection fix" below for the full chain and evidence.
+- Final global SEC-P0.7 security re-review: PASS.
+- Final full validation (`npm test` ×3 + focused regression + updated standard gate run): PASS.
 
-**OPEN:**
-- Blocker #3 MEDIUM — DESIGN READY; implementation pending.
-- Blocker #4 MEDIUM — pending.
-
-**NOT DONE:**
-- final global SEC-P0.7 review;
-- final full validation;
+**Not yet done (separate, later steps — never claimed as done by this file):**
 - clean rebuild;
 - packaged EXE smoke test;
-- SEC-P0.7 closure.
+- the actual `git commit`/push of this working tree (this file documents the state *prior to* that commit).
 
 **Blocker #1 invariant:** `CreateProcessW(CREATE_SUSPENDED)` → `PROC_THREAD_ATTRIBUTE_JOB_LIST` → `IsProcessInJob` → `ResumeThread` → `spawned`.
 
 **Blocker #2 invariant:** ambiguous spawn → ownership retained → provider locked → bounded reconciliation → release only after `not_started` or `terminated_verified`; `ownership_lost` remains fail-closed.
 
-**Blocker #3 is not implemented:** its status is DESIGN READY / implementation pending.
+**Blocker #3 invariant:** SAFE terminal convergence (`state === "stopped"` only) → heavy resources released (callbacks/streams/harness handles nulled, idempotently) → lightweight tombstone retained → bounded lazy eviction (cardinality/TTL, default 200 / 15 min) triggered only at the moment a new tombstone is created. `ownership_lost` and every ambiguous state are structurally exempt from eviction — heavy references may be released once death is confirmed, but the record itself, and the fail-closed provider lock it represents, are never auto-forgotten.
+
+**Blocker #4 invariant:** an unexpected exception at the `prepareAndDispatchTask` boundary (before dispatch) now converges through the same shared recovery (`recoverFromUnexpectedTaskException`) already used for a raw exception escaping `executeTask` — `taskManager.forceFail` idempotently no-ops if the task was already terminalized by a concurrent cancellation (`clearQueue`/`stopRun`/Stop All), otherwise it forces the task/run/agent to converge instead of leaving `ready`/`executing` stuck forever.
+
+**Windows CMD/BAT Codex prompt-injection invariant:** untrusted Codex prompt content must never become cmd.exe program text. `server.js:AGENT_COMMANDS.codex` emits only the literal argv marker `"-"`; the real prompt is written to a temp file and delivered as the tracked child's `hStdInput` via `stdinFilePath` (`processTree.js` → `windowsJobLauncher.cs:CreateFileW`), never concatenated into `BuildCommand`'s output. A fail-closed guard (`AssertSafeForCmdWrapping`) additionally rejects any `.cmd`/`.bat` launch whose resolved command or arguments still contain a cmd.exe metacharacter (`&|^%<>` or CR/LF), as defense-in-depth for any other argument that might reach that path in the future.
 
 ## 2026-09-22 session — SEC-P0.7 (process-tree ownership, shutdown, test infra)
 
@@ -97,15 +98,55 @@ Fixed 13 of the (on closer count) 14 relevant sites across the 3 harness test fi
 
 **Validation so far**: `processTree.test.js` alone — clean, 0 residual. `processTreeServerIntegration.test.js` alone — all 20 tests pass, but **1 new residual `PING.exe`** was found, traced to a **14th, previously-uncovered site**: test **21** ("la référence partagée `activeExecutions` reste peuplée pendant la réconciliation post-sortie-racine") has no bystander/cleanup pattern at all — unlike test 4 (which explicitly waits for `reconciled === true` and `verifyTerminated().ok === true`), test 21 checks `activeExecutions` right after the tracked root process exits, without waiting for the product's own background reconciliation to actually finish killing the detached descendant first. The file most likely ends before that reconciliation completes, leaving `ping.exe` orphaned. **This is not a flaw in the 13-site fix** (those are all clean) but a distinct, newly-found gap.
 
-**Stopped immediately per instruction, as soon as this residual was detected** — no further files run (`stopAllShutdown.test.js`, the A/B group validation, and the mandatory 3×`npm test` sequence were **not** executed this round). Verdict: **CONDITION #2 NOT VERIFIED**.
+**Stopped immediately per instruction, as soon as this residual was detected** — no further files run (`stopAllShutdown.test.js`, the A/B group validation, and the mandatory 3×`npm test` sequence were **not** executed this round). Verdict at the time: **CONDITION #2 NOT VERIFIED**.
+
+**Superseded 2026-09-23 (see below)**: the test-21 fix described as "blocking, not yet applied" in this round's own text was in fact completed and is present in the version of `test/processTreeServerIntegration.test.js` committed at `e8e1b5c8` (confirmed by direct source reading, not assumption — the test contains the exact `waitUntil(() => ctrl.getExecution("claude") === null, ...)` + `finally { terminateExactFixture(...) }` pattern this round describes as the needed fix). This round's own narrative was simply never updated after that commit. Condition #2 has since been formally re-verified (3×`npm test`, see "2026-09-23 session" below) — **do not read this round's "NOT VERIFIED" verdict as the current state.**
+
+## 2026-09-23 session — SEC-P0.7 Blocker #3/#4, Windows CMD/BAT Codex prompt-injection fix, final reviews, final validation
+
+Continuation of the same uncommitted SEC-P0.7 working tree (still based on `e8e1b5c8`). Conducted, in order: Blocker #3 implementation, Blocker #4 implementation, a from-scratch adversarial final global security review (found one CRITICAL issue), the CRITICAL fix's design + implementation, an independent post-fix review, a second full final global review, and finally the full `npm test` ×3 validation. Every step below re-read the actual current code rather than trusting the previous step's own report.
+
+### Blocker #3 — terminal resource release / tombstone retention (`orchestrator/processTree.js`)
+
+SAFE terminal convergence (`applyConfirmedTermination`, `state === "stopped"` only — never `ownership_lost`, never an ambiguous state) now: settles any still-pending protocol resolvers immediately (`rejectStalePending`, no timer left to expire uselessly), releases heavy references idempotently (`releaseHeavyResources` — nulls `onStdout`/`onStderr`/`onExit`/`rl`/`harnessProcess`, clears `stderrTail`/`spawnReconcilePromise`), then applies a bounded lazy-eviction policy over the remaining lightweight tombstone (`pruneSafeTombstones` — default `maxCount: 200`, `ttlMs: 15min`, triggered only at the exact moment a new SAFE tombstone is created, never a background timer). `ownership_lost` records are structurally exempt from eviction (`pruneSafeTombstones` only ever inspects `state === "stopped"` records) — heavy references may still be released once harness death is confirmed, but the record and the fail-closed provider lock it represents are never auto-forgotten. A latent race was found and fixed in passing: `reconcileSpawn`'s loop could misread a concurrent `applyConfirmedTermination`'s `harnessProcess = null` as `HARNESS_LOST`, producing a false `ownership_lost` for an already-safely-terminated tree — guarded with an explicit `TERMINAL_STATES` check at the top of the loop.
+
+New test file `test/processTreeRetention.test.js` (9 tests, real Windows processes): bounded growth across many executions, heavy-reference release verified via TEST-ONLY introspection (`__getRecordDebugForTests`/`__getRetentionSnapshotForTests`/`__setRetentionLimitsForTests`, never used by production code), late-event/no-resurrection, repeated Stop/verifyTerminated on a retained tombstone, forced eviction preserving active/ambiguous/`ownership_lost` records, `ownership_lost` surviving churn while the provider stays locked, and a concurrent-reconciliation race test proving the `reconcileSpawn` fix. Validated: 10 clean runs of this file, 5 of `processTree.test.js`, 5 of `executionOwnership.test.js`, 3 of `processTreeServerIntegration.test.js`, 3 of `stopAllShutdown.test.js` — zero failures, zero residue throughout.
+
+### Blocker #4 — unexpected pre-dispatch exception recovery (`orchestrator/teamService.js`)
+
+Root cause: `scheduleReadyTasks`'s `.catch()` on `prepareAndDispatchTask(...)` only `logDebug`'d a rejection — assumed (per its own comment) that this could only come from `clearQueue`/Stop All, but a genuinely unguarded `fs.mkdirSync` in `worktreeService.js:createWorktree`/`ensureRoot` (no `try/catch`) could throw a raw exception there too, leaving the task `ready` and the run `executing` forever. Fix: a new shared `recoverFromUnexpectedTaskException(run, task, agent, err, stage)`, reusing the exact recovery contract already proven for a raw exception escaping `executeTask` (SEC-P0.7C) — `taskManager.forceFail` idempotently no-ops if a concurrent cancellation (`clearQueue`/`stopRun`/Stop All) already terminalized the task (never overwrites the cancellation's own reason), otherwise forces task/agent/worktree-metadata convergence and re-triggers `scheduleReadyTasks`/`maybeFinishRun`/`attemptIntegrations`. Both the pre-dispatch and executeTask-escape catch sites now call this one function — no duplicated/competing recovery model.
+
+8 new tests added to `test/teamService.test.js` (fully mocked, no real process): raw preparation exception, concrete `fs.mkdirSync`-style worktree exception, a Stop-All-during-preparation race (proves the cancellation reason is never overwritten by a later-arriving exception), an already-terminal race via a different entry point (`stopRun`), sibling-task isolation, last-active-task run convergence, subsequent-run scheduler usability, and a check that recovery never triggers integration/cherry-pick. Validated: 10 clean runs of the targeted group, 5 of the full `teamService.test.js`, 3 of `teamServiceIntegration.test.js` — zero failures. One pre-existing, unrelated test-only flake was found and diagnosed (not fixed, out of scope) in `test/teamServiceWorktree.test.js` — see `KNOWN_ISSUES.md`.
+
+### Final global security review round 1 — CRITICAL finding
+
+An adversarial, from-scratch review of the complete SEC-P0.7 state (all four blockers, termination authority, shutdown, SEC-P0.6 regression, integration safety, test quality) found the four blockers themselves sound, but surfaced one new, unrelated **CRITICAL** issue in the underlying launch mechanism: `orchestrator/windowsJobLauncher.cs:BuildCommand`, when the resolved executable is a `.cmd`/`.bat` file (confirmed empirically: `codex`/`claude` resolve to `codex.cmd`/`claude.cmd` on this machine, no `.exe` shim exists), wraps the invocation through an intermediate `cmd.exe /d /s /c "..."` — and `server.js`'s Codex prompt handling placed the **raw, untrusted prompt content directly in argv** (`AGENT_COMMANDS.codex`), reachable from both chat (`/api/chat`, raw HTTP body) and Team mode (LLM-generated task prompts, via the same shared `runOnce`). `cmd.exe` re-interprets `&`/`|`/`^`/`%`/`<`/`>`/CR-LF independently of argv-quote boundaries — a genuine, reachable OS command-injection primitive, verifiable by static tracing alone (no exploit executed).
+
+### Windows CMD/BAT Codex prompt-injection fix
+
+Design chosen (evaluated and rejected: universal cmd.exe escaping alone — known-fragile for `%`/delayed-expansion `!`, not a structural fix; a direct-executable bypass — too fragile/npm-shim-version-dependent): **Codex's own documented CLI contract** (`codex exec --help`/`codex exec resume --help`, verified locally, no network) — the positional `[PROMPT]` argument, when given the literal marker `"-"`, reads the prompt from stdin instead, before any agentic/sandboxed tool use begins.
+
+Chain implemented: `server.js:AGENT_COMMANDS.codex` now always emits `"-"` (its prompt parameter is unused) for both fresh (`codex exec ...`) and resume (`codex exec resume --last ...`) forms → `runOnce` writes the real prompt to the same kind of temp file Claude already uses, but passes its path as a new `stdinFilePath` option → `executionOwnership.startExecution` forwards it unchanged (pure plumbing, no state-machine change) → `processTree.spawnTracked` validates it must be an absolute path and threads it through the existing JSON spawn-request protocol → `orchestrator/windowsJobLauncher.cs:PTTrackedProcess.Start` gained one new optional parameter: when present, it opens the file via `CreateFileW` *before* `CreateProcessW` and uses that handle as `hStdInput` in place of the (now-skipped) stdin pipe — taking the exact same single slot in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`'s inherited-handle list, never an additional one. The atomic `CreateProcessW(CREATE_SUSPENDED)` → `PROC_THREAD_ATTRIBUTE_JOB_LIST` → `IsProcessInJob` → `ResumeThread` sequence (Blocker #1) is untouched — the new logic only decides which handle becomes `hStdInput`, before that sequence runs.
+
+As defense-in-depth for the generic launcher boundary (deliberately **not** relied upon for Codex's own safety, since the prompt never reaches argv at all): a new `AssertSafeForCmdWrapping` check in `BuildCommand` rejects (fail-closed, never attempts escaping) any `.cmd`/`.bat` launch whose resolved command or any argument still contains `&|^%<>` or CR/LF.
+
+New test file `test/windowsCmdLaunchSafety.test.js` (8 tests, real Windows processes, no exploit ever executed): dangerous content + Unicode delivered byte-for-byte via stdin and verified never to reach argv; a real `.cmd` target with a dangerous argument proven to never execute (via an externally observable marker file); a real npm-shim-shaped `.cmd` proven to still correctly forward safe arguments (spaces/quotes/Unicode) after the fix; direct `.exe` targets proven unaffected by the guard; missing/non-absolute `stdinFilePath` proven to fail safely before any process is created; a ~155,000-character prompt proven to arrive intact via stdin. An independent post-fix review additionally empirically probed all 14 candidate cmd.exe-relevant characters individually against the real guard (8 rejected, 6 allowed-and-analyzed-safe) and inspected the actual installed `codex.cmd` npm shim content directly.
+
+Two independent security reviews after the fix (a targeted post-fix review, then a second full final global review) both returned PASS, finding no exploitable bypass and no regression to Blockers #1–#4, SEC-P0.6, or termination authority.
+
+### Final full validation
+
+`test/windowsCmdLaunchSafety.test.js` was added to `package.json`'s `test:real-process` script (the only production-adjacent change made purely for standard-gate coverage, `--test-concurrency=1` preserved). `npm test` was then run **four times total** this session: three times against the pre-existing gate (684 tests: 495 ordinary + 189 real-process; 682 pass, 0 fail, 2 documented intentional platform skips, each run), then once more after adding the new suite to confirm the updated gate (692 tests: 495 + 197 — the count increased by exactly the 8 newly-included tests; 690 pass, 0 fail, same 2 skips). All four runs: exit code 0, zero attributable process residue (verified by exact PID/parent/creation-time comparison against a captured baseline, not just process-name counts — the only "new" processes found after any run were the residue-check command's own transient `powershell.exe`/`conhost.exe` pair, already gone by the next check).
+
+Verdict: **CONDITION #2 FINAL VALIDATION VERIFIED. SEC-P0.7 FINAL GLOBAL RE-REVIEW PASS. SEC-P0.7 FINAL FULL VALIDATION PASS.**
 
 ## Next exact step
 
-**Blocking open item**: decide how to fix test 21 in `test/processTreeServerIntegration.test.js` — most likely an explicit wait for reconciliation to complete before the file ends (mirroring test 4's pattern), but this changes the test's timing, not just its cleanup, so it was deliberately left for an explicit decision rather than applied unilaterally. Once resolved:
-1. Re-run `test/processTreeServerIntegration.test.js` and `test/stopAllShutdown.test.js` individually, confirm 0 residual processes.
-2. Re-run `npm run test:ordinary` + `npm run test:real-process` (both must be 0 fail).
-3. Run `npm test` 3 consecutive times, each fully green with 0 new residual processes — this is what actually clears condition #2.
-4. Only after that: consider SEC-P0.7 ready for the broader/global validation pass, update `ARCHITECTURE.md`/`SECURITY.md` for the new modules, and only then consider committing. **None of steps 1-4 above have been done yet** — do not assume SEC-P0.7 is done from this file's earlier sections alone; they document diagnosis and partial fixes, not a green final state.
+All SEC-P0.7 implementation, review, and validation work is complete. What remains, in order:
+1. The actual `git commit` of this working tree (this file documents the state *prior to* that commit — not yet performed).
+2. Clean rebuild.
+3. Packaged EXE smoke test.
+4. Only after 1–3: consider SEC-P0.7 fully closed.
 
 **P1.5D remains explicitly not started**, unrelated to SEC-P0.7, on standing instruction from prior sessions ("NE COMMENCE PAS P1.5D") — this hasn't changed.
 
@@ -132,3 +173,5 @@ Without re-reading the corresponding tests and audit history first:
 - `taskManager.TRANSITIONS` / `INTEGRATION_STATUSES` — intentionally separate state machines.
 - The QA-gating logic in `teamService.js::canIntegrateTask`/`hasPendingIntegration` — must stay based on `findLatestIntegrationUnitMember`.
 - **(New, SEC-P0.7)** `orchestrator/processTree.js`'s termination primitive — `TerminateJobObject` on the handle of the specific tracked job is the *only* kill mechanism; PIDs are used only to verify state, never to choose a kill target. `orchestrator/executionOwnership.js`'s state machine — `ownership_lost` is terminal and fail-closed by design, never silently recovered.
+- **(New, SEC-P0.7)** `orchestrator/processTree.js`'s safe-tombstone eviction (`pruneSafeTombstones`) — must only ever consider `state === "stopped"` records; `ownership_lost`/ambiguous records are never auto-evicted, by design.
+- **(New, SEC-P0.7)** `server.js:AGENT_COMMANDS.codex` — must never place prompt content in argv; the prompt travels only via the `stdinFilePath` mechanism (`processTree.js` → `windowsJobLauncher.cs:CreateFileW`/`hStdInput`), never through `BuildCommand`/cmd.exe program text.

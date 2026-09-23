@@ -4073,3 +4073,365 @@ test("attemptProjectSwitch refuse un chemin invalide MEME sans run actif (la val
   assert.equal(attempt.ok, false);
   assert.equal(attempt.code, "PATH_NOT_ABSOLUTE");
 });
+
+// --- SEC-P0.7 Blocker #4 : recuperation d'une exception BRUTE echappee de la
+// preparation (prepareAndDispatchTask), AVANT tout dispatch provider --------
+//
+// Avant le correctif, la seule reaction a une telle rejection etait un
+// logDebug("info", ...) : la tache restait "ready" et le run restait
+// "executing" indefiniment (voir l'audit "run reste bloque executing" avant
+// meme qu'un agent n'ait ete lance). Ces tests reproduisent le boundary REEL
+// (scheduleReadyTasks -> prepareAndDispatchTask -> worktreeService, jamais un
+// appel isole a un helper interne) avec un worktreeService injecte qui leve
+// une exception BRUTE (jamais un {ok:false} structure) exactement au point
+// identifie par l'audit (orchestrator/worktreeService.js:createWorktree, un
+// fs.mkdirSync non protege).
+
+// Variante rejetable de deferred() (ci-dessus) : necessaire pour retenir une
+// preparation EN VOL (jamais resolue avant qu'on le decide explicitement),
+// condition necessaire aux tests de course C/D ci-dessous. Le .catch(() =>
+// {}) local evite un avertissement "unhandled rejection" si le rejet est
+// emis avant que quoi que ce soit d'autre n'observe cette meme promesse.
+function deferredRejectable() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  promise.catch(() => {});
+  return { promise, resolve, reject };
+}
+
+test("SEC-P0.7 Blocker #4 A : exception brute (checkSupport) avant tout dispatch converge vers un echec, jamais un blocage silencieux", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    checkSupport: async () => {
+      throw new Error("panne interne inattendue (checkSupport)");
+    },
+  };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "objectif" });
+  const started = service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  const state = service.getState();
+  assert.equal(state.run.status, "failed", "le run ne doit jamais rester bloque 'executing'");
+  const task = state.tasks[0];
+  assert.equal(task.status, "failed", "la tache ne doit jamais rester bloquee 'ready'");
+  assert.match(task.result.agentNotes, /panne interne inattendue \(checkSupport\)/, "le message d'exception d'origine doit etre preserve");
+  assert.equal(task.result.interrupted, false, "ce n'est pas une annulation utilisateur");
+
+  const agent = state.agents.find((a) => a.id === started.agents[0].id);
+  assert.equal(agent.currentTaskId, null);
+  assert.equal(agent.status, "error");
+});
+
+test("SEC-P0.7 Blocker #4 B : exception brute type fs.mkdirSync pendant createWorktree converge (tache/run/agent/worktree)", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    // Reproduit EXACTEMENT la classe de defaut identifiee par l'audit :
+    // orchestrator/worktreeService.js ensureRoot()/createWorktree() appellent
+    // fs.mkdirSync(..., {recursive:true}) SANS try/catch — une vraie panne
+    // disque/permissions y leverait une exception BRUTE, jamais un {ok:false}.
+    createWorktree: async () => {
+      const err = new Error("EACCES: permission denied, mkdir 'C:\\Users\\x\\.agent-dashboard\\worktrees\\...'");
+      err.code = "EACCES";
+      throw err;
+    },
+  };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "objectif" });
+  const started = service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  const state = service.getState();
+  const task = state.tasks[0];
+  assert.notEqual(task.status, "ready", "la tache ne doit jamais rester 'ready' indefiniment");
+  assert.equal(task.status, "failed");
+  assert.match(task.result.agentNotes, /EACCES/, "l'exception d'origine (fs.mkdirSync) doit rester tracee");
+  assert.equal(task.result.interrupted, false);
+  assert.notEqual(task.worktreeStatus, "creating", "la metadonnee worktree ne doit jamais rester 'creating' indefiniment");
+  assert.equal(task.worktreeStatus, "error");
+
+  assert.equal(state.run.status, "failed", "seule tache du run en echec => le run doit converger, jamais rester 'executing'");
+
+  const agent = state.agents.find((a) => a.id === started.agents[0].id);
+  assert.equal(agent.currentTaskId, null, "l'agent ne doit jamais rester associe a la tache echouee");
+  assert.equal(agent.status, "error");
+
+  // Le scheduler reste utilisable ensuite (voir aussi le test G dedie) :
+  // un nouveau run sur le meme service/provider doit pouvoir demarrer.
+  // (makeQueuedRunOnce ne transmet pas `options`/cwd — un runOnce manuel est
+  // necessaire ici, meme convention que le test SEC-P0.3 plus haut.)
+  let call2 = 0;
+  const runOnce2 = async (provider, prompt, tools, cont, options) => {
+    call2++;
+    if (call2 === 1) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const service2 = createTeamService(baseDeps({ runOnce: runOnce2 }));
+  const proposal2 = await service2.analyze({ goal: "objectif suivant" });
+  service2.start({ proposalId: proposal2.proposalId });
+  await settle(10);
+  assert.equal(service2.getState().run.status, "done");
+});
+
+test("SEC-P0.7 Blocker #4 C : Stop All pendant la preparation en vol ne doit jamais etre ecrase par l'exception qui suit", async () => {
+  const gate = deferredRejectable();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    createWorktree: async () => gate.promise, // reste EN VOL jusqu'a resolution/rejet explicite ci-dessous
+  };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6); // laisse la preparation atteindre l'await sur createWorktree (en vol)
+
+  let state = service.getState();
+  assert.equal(state.tasks[0].status, "ready", "precondition : la preparation est bien encore en cours au moment du Stop All");
+
+  await service.stopAll({ requestId: "cancel-1" }); // termine REELLEMENT la tache via interruptRun, avant que la preparation ne rejette
+
+  state = service.getState();
+  assert.equal(state.tasks[0].status, "failed");
+  assert.equal(state.tasks[0].result.interrupted, true, "l'annulation intentionnelle doit etre tracee comme telle");
+  const reasonAfterCancel = state.tasks[0].result.agentNotes;
+
+  // La preparation en vol echoue MAINTENANT, APRES l'annulation deja
+  // appliquee : ne doit JAMAIS ecraser la raison d'annulation par une fausse
+  // "erreur de preparation" (forceFail doit etre un no-op ici).
+  gate.reject(Object.assign(new Error("panne simulee, arrivee apres l'annulation"), { code: "EACCES" }));
+  await settle(8);
+
+  const finalState = service.getState();
+  assert.equal(finalState.tasks[0].status, "failed");
+  assert.equal(finalState.tasks[0].result.interrupted, true, "la raison d'annulation ne doit jamais etre ecrasee par l'exception tardive");
+  assert.equal(finalState.tasks[0].result.agentNotes, reasonAfterCancel, "le message de resultat ne doit pas changer apres coup");
+  assert.doesNotMatch(finalState.tasks[0].result.agentNotes || "", /panne simulee/, "l'exception tardive ne doit jamais devenir la raison rapportee");
+  assert.equal(finalState.run.status, "stopped", "le run reste dans l'etat pose par Stop All, jamais reconverge vers 'failed' par la recuperation");
+});
+
+test("SEC-P0.7 Blocker #4 D : la recuperation est un no-op si une AUTRE voie (stopRun) a deja terminalise la tache", async () => {
+  const gate = deferredRejectable();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    createWorktree: async () => gate.promise,
+  };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+
+  assert.equal(service.getState().tasks[0].status, "ready");
+
+  // Entrypoint DIFFERENT de C (stopRun, arret d'UN SEUL run, synchrone) —
+  // prouve que le garde-fou d'idempotence n'est pas specifique a stopAll.
+  const stopResult = service.stopRun({ requestId: "cancel-2" });
+  assert.equal(stopResult.stopped, true);
+
+  const stateAfterStop = service.getState();
+  assert.equal(stateAfterStop.tasks[0].status, "failed");
+  const reasonAfterStop = stateAfterStop.tasks[0].result.agentNotes;
+  const agentStatusAfterStop = stateAfterStop.agents[0].status;
+
+  gate.reject(new Error("panne simulee, tardive"));
+  await settle(8);
+
+  const finalState = service.getState();
+  assert.equal(finalState.tasks[0].status, "failed");
+  assert.equal(finalState.tasks[0].result.agentNotes, reasonAfterStop, "aucun ecrasement : deja terminalisee par une autre voie avant le rejet");
+  assert.equal(finalState.agents[0].status, agentStatusAfterStop, "aucune double mutation de l'etat agent");
+});
+
+test("SEC-P0.7 Blocker #4 E : l'echec de preparation d'une tache n'affecte jamais une tache soeur independante", async () => {
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "frontend", provider: "claude" },
+    ],
+    tasks: [
+      { id: "t1", title: "Backend", assignedAgentId: "a1", dependencies: [], files: ["backend.txt"], taskType: "create" },
+      { id: "t2", title: "Frontend", assignedAgentId: "a2", dependencies: [], files: ["frontend.txt"], taskType: "create" },
+    ],
+  });
+  const claudeCalls = [
+    async () => ({ code: 0, output: proposal }), // analyze()
+    async (provider, prompt, tools, cont, options) => {
+      fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "frontend ok", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ];
+  const codexCalls = [
+    async () => {
+      throw new Error("codex ne devrait jamais etre appele : la preparation de Backend echoue avant dispatch");
+    },
+  ];
+  const runOnce = async (provider, ...rest) => {
+    const queue = provider === "claude" ? claudeCalls : codexCalls;
+    if (!queue.length) throw new Error(`runOnce(${provider}) appele plus de fois que prevu`);
+    return queue.shift()(provider, ...rest);
+  };
+  let firstTaskId = null;
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    createWorktree: async ({ projectDir, taskId }) => {
+      if (firstTaskId === null) firstTaskId = taskId; // fixe la premiere tache VUE, quel que soit l'ordre reel
+      if (taskId === firstTaskId) throw new Error("panne simulee (preparation Backend)");
+      return makeFakeWorktreeService().createWorktree({ projectDir });
+    },
+  };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const analyzed = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: analyzed.proposalId });
+  await settle(15);
+
+  const state = service.getState();
+  const backend = state.tasks.find((t) => t.title === "Backend");
+  const frontend = state.tasks.find((t) => t.title === "Frontend");
+  assert.equal(backend.status, "failed");
+  assert.match(backend.result.agentNotes, /panne simulee \(preparation Backend\)/);
+
+  // La tache soeur, totalement independante, complete normalement : jamais
+  // corrompue/annulee par l'echec de preparation de Backend.
+  assert.equal(frontend.status, "completed", "la tache soeur independante ne doit jamais etre affectee par l'echec de preparation d'une autre tache");
+  assert.equal(fs.readFileSync(path.join(frontend.worktreePath, "frontend.txt"), "utf8"), "frontend ok");
+
+  const agentFrontend = state.agents.find((a) => a.id === frontend.assignedAgentId);
+  assert.notEqual(agentFrontend.status, "error", "l'agent de la tache soeur reussie ne doit jamais heriter d'un statut d'erreur");
+});
+
+test("SEC-P0.7 Blocker #4 F : l'echec de preparation de la DERNIERE tache active fait converger le run selon la semantique existante", async () => {
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [
+      { id: "t1", title: "Backend", assignedAgentId: "a1", dependencies: [], files: ["backend.txt"], taskType: "create" },
+      { id: "t2", title: "Backend suite", assignedAgentId: "a1", dependencies: ["t1"], files: ["backend2.txt"], taskType: "modify" },
+    ],
+  });
+  // makeQueuedRunOnce ne transmet pas `options`/cwd : runOnce manuel requis
+  // ici (le handler ecrit reellement dans options.cwd), meme convention que
+  // le test SEC-P0.3 plus haut dans ce fichier.
+  let runOnceCall = 0;
+  const runOnce = async (provider, prompt, tools, cont, options) => {
+    runOnceCall++;
+    if (runOnceCall === 1) return { code: 0, output: proposal }; // analyze()
+    if (runOnceCall === 2) {
+      fs.writeFileSync(path.join(options.cwd, "backend.txt"), "ok", "utf8");
+      return { code: 0, output: "ok" }; // t1 : execution normale, reussie
+    }
+    throw new Error(`runOnce appele plus de fois que prevu (appel n°${runOnceCall}) : t2 ne devrait jamais etre execute`);
+  };
+  let calls = 0;
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    createWorktree: async ({ projectDir }) => {
+      calls++;
+      if (calls === 1) return makeFakeWorktreeService().createWorktree({ projectDir }); // t1 : succes
+      throw new Error("panne simulee (preparation t2, derniere tache active)"); // t2 : echec brut
+    },
+  };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const analyzed = await service.analyze({ goal: "objectif sequentiel" });
+  service.start({ proposalId: analyzed.proposalId });
+  await settle(20);
+
+  const state = service.getState();
+  const t1 = state.tasks.find((t) => t.title === "Backend");
+  const t2 = state.tasks.find((t) => t.title === "Backend suite");
+  assert.equal(t1.status, "completed", "precondition : t1 a bien complete normalement avant que t2 ne devienne la derniere tache active");
+  assert.equal(t2.status, "failed");
+  assert.match(t2.result.agentNotes, /preparation t2, derniere tache active/);
+
+  // t2 etait la SEULE tache encore active (t1 deja terminee) : sa
+  // convergence doit desormais faire converger le run tout entier, jamais le
+  // laisser bloque "executing" en attendant une tache qui ne progressera
+  // plus jamais.
+  assert.equal(state.run.status, "failed");
+});
+
+test("SEC-P0.7 Blocker #4 G : le scheduler/service reste utilisable pour un run/tache ulterieur apres une exception de preparation", async () => {
+  const worktreeServiceFail = {
+    ...makeFakeWorktreeService(),
+    createWorktree: async () => {
+      throw new Error("panne simulee (premier run)");
+    },
+  };
+  const firstRunOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const service = createTeamService(baseDeps({ runOnce: firstRunOnce, worktreeService: worktreeServiceFail }));
+  const firstProposal = await service.analyze({ goal: "premier objectif" });
+  service.start({ proposalId: firstProposal.proposalId });
+  await settle(8);
+  assert.equal(service.getState().run.status, "failed", "precondition : le premier run a bien converge en echec");
+
+  // MEME service (meme dispatcher interne) : une tache ULTERIEURE, eligible
+  // et sans defaut de preparation, doit encore pouvoir etre plannifiee et
+  // reellement executee jusqu'au bout — jamais un dispatcher/scheduler
+  // laisse dans un etat corrompu par l'exception precedente.
+  // makeQueuedRunOnce ne transmet pas `options`/cwd : runOnce manuel requis
+  // ici (le handler ecrit reellement dans options.cwd).
+  let secondCall = 0;
+  const secondRunOnce = async (provider, prompt, tools, cont, options) => {
+    secondCall++;
+    if (secondCall === 1) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  // Nouveau projet (meme service) : un run precedent "failed" n'est plus actif,
+  // un nouveau start() est donc recevable — voir ACTIVE_RUN_STATUSES.
+  const secondProjectDir = tempProjectDir();
+  const service2 = createTeamService(baseDeps({ projectDir: secondProjectDir, runOnce: secondRunOnce }));
+  const secondProposal = await service2.analyze({ goal: "deuxieme objectif" });
+  service2.start({ proposalId: secondProposal.proposalId });
+  await settle(10);
+
+  const secondState = service2.getState();
+  assert.equal(secondState.run.status, "done", "un run/tache ulterieur doit pouvoir se dérouler normalement apres une exception de preparation ailleurs");
+  assert.equal(secondState.tasks[0].status, "completed");
+});
+
+test("SEC-P0.7 Blocker #4 H : la recuperation elle-meme n'effectue jamais d'integration/cherry-pick/mutation du project root", async () => {
+  let commitCalled = false;
+  let cherryPickCalled = false;
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const worktreeService = {
+    ...makeFakeWorktreeService(),
+    createWorktree: async () => {
+      throw new Error("panne simulee (H)");
+    },
+    // Presents mais ne doivent JAMAIS etre invoques par la recuperation :
+    // une exception de PREPARATION ne doit jamais declencher une mutation
+    // Git irreversible (voir SEC-P0.6B).
+    commitWorktreeChanges: async () => {
+      commitCalled = true;
+      return { ok: true };
+    },
+    cherryPickIntoMain: async () => {
+      cherryPickCalled = true;
+      return { ok: true };
+    },
+  };
+  const projectDir = tempProjectDir();
+  const before = fs.readdirSync(projectDir).sort();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+
+  assert.equal(service.getState().tasks[0].status, "failed");
+  assert.equal(commitCalled, false, "aucun commit worktree ne doit jamais etre declenche par la recuperation d'une exception de preparation");
+  assert.equal(cherryPickCalled, false, "aucun cherry-pick ne doit jamais etre declenche par la recuperation d'une exception de preparation");
+
+  // Aucune mutation du "project root" (ici projectDir, utilise comme worktree
+  // FICTIF par makeFakeWorktreeService) au-dela de ce que la preparation
+  // elle-meme aurait deja fait avant d'echouer — la recuperation ne cree/ne
+  // supprime jamais de fichier de son propre chef.
+  const after = fs.readdirSync(projectDir).sort();
+  assert.deepEqual(after, before, "la recuperation ne doit jamais muter le contenu du repertoire projet");
+});

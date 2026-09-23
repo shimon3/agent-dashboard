@@ -4,37 +4,40 @@ Chaque entrée : ID, statut, sévérité, description, reproduction, conséquenc
 
 ---
 
-## SEC-P0.7 — checkpoint intermédiaire
+## SEC-P0.7 — état final (2026-09-23)
 
-Ce checkpoint ne constitue pas la clôture de SEC-P0.7.
+Mis à jour le 2026-09-23 : les quatre blockers et les deux conditions sont désormais VERIFIED, y compris une vulnérabilité CRITICAL découverte et corrigée pendant la revue finale (voir ISSUE-007 ci-dessous). Ce checkpoint reste non commité (working tree sur `e8e1b5c8`) mais constitue l'état prêt pour le commit final — voir [`CURRENT_STATE.md`](./CURRENT_STATE.md) pour le détail complet de la session.
 
-**VERIFIED:**
+**VERIFIED :**
 
 - Condition #1 — SIGINT/SIGTERM ;
-- Condition #2 — validation real-process et `npm test` ×3 ;
+- Condition #2 — validation real-process et `npm test` ×3 (puis ×4 après ajout de `test/windowsCmdLaunchSafety.test.js` au gate standard) — **confirmé formellement le 2026-09-23**, ce qui remplace/annule la mention historique ci-dessous (ISSUE-006) selon laquelle Condition #2 était bloquée ;
 - Blocker #1 HIGH — lancement atomique Windows Job Object ;
-- Blocker #2 HIGH — conservation et réconciliation d'une ownership ambiguë.
+- Blocker #2 HIGH — conservation et réconciliation d'une ownership ambiguë ;
+- Blocker #3 MEDIUM — libération des ressources lourdes + retention bornée des tombstones terminaux sûrs (implémenté et vérifié 2026-09-23) ;
+- Blocker #4 MEDIUM — récupération d'une exception de préparation inattendue (`prepareAndDispatchTask`) (implémenté et vérifié 2026-09-23) ;
+- Injection de commande `.cmd/.bat` via le prompt Codex (CRITICAL, découverte pendant la revue finale 2026-09-23) — CLOSED, voir ISSUE-007 ;
+- Revue de sécurité globale finale SEC-P0.7 — PASS ;
+- Validation complète finale (`npm test` ×3 + ×1 après mise à jour du gate) — PASS.
 
-**OPEN:**
+**RESTE À FAIRE (hors périmètre SEC-P0.7 lui-même) :**
 
-- Blocker #3 MEDIUM — DESIGN READY, implementation pending ;
-- Blocker #4 MEDIUM — pending.
-
-**NOT DONE:**
-
-- revue globale finale SEC-P0.7 ;
-- validation complète finale ;
 - clean rebuild ;
 - smoke test de l'EXE packagé ;
-- clôture SEC-P0.7.
+- le commit/push effectif de ce working tree ;
+- clôture SEC-P0.7 (après les 3 points ci-dessus).
 
 Invariant Blocker #1 : `CreateProcessW(CREATE_SUSPENDED)` → `PROC_THREAD_ATTRIBUTE_JOB_LIST` → `IsProcessInJob` → `ResumeThread` → `spawned`.
 
 Invariant Blocker #2 : ambiguous spawn → ownership retained → provider locked → bounded reconciliation → release seulement après `not_started` ou `terminated_verified` ; `ownership_lost` reste fail-closed.
 
-Blocker #3 n'est pas implémenté : DESIGN READY / implementation pending.
+Invariant Blocker #3 : convergence terminale SAFE (`state === "stopped"` uniquement) → ressources lourdes libérées idempotemment → tombstone léger conservé → éviction paresseuse bornée (cardinalité/TTL, déclenchée uniquement à la création d'un nouveau tombstone). `ownership_lost` et tout état ambigu sont structurellement exemptés d'éviction.
 
-Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration processTree/server, groupe ambiguous-spawn ×10, processTree ×5, processTreeServerIntegration ×5, executionOwnership ×5, Stop/execution ownership ×5 et stopAllShutdown ×3, tous sans résidu attribuable après correction de la fixture C/D. Le résidu C/D initial provenait de la fixture de test et a été corrigé sans affaiblir `ownership_lost`.
+Invariant Blocker #4 : une exception inattendue à la frontière `prepareAndDispatchTask` converge désormais via la même récupération partagée que celle déjà utilisée pour une exception échappée d'`executeTask` — idempotente (ne jamais écraser une annulation intentionnelle déjà appliquée), jamais une tâche laissée `ready`/un run laissé `executing` indéfiniment.
+
+Invariant Codex `.cmd/.bat` : le contenu du prompt Codex ne doit jamais devenir du texte de programme cmd.exe. Livré via un fichier temporaire UTF-8 (`stdinFilePath`) ouvert directement comme `hStdInput` du processus tracké — jamais concaténé dans `BuildCommand`/argv.
+
+Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration processTree/server, groupe ambiguous-spawn ×10, processTree ×5, processTreeServerIntegration ×5, executionOwnership ×5, Stop/execution ownership ×5 et stopAllShutdown ×3, tous sans résidu attribuable après correction de la fixture C/D (résidu C/D initial provenant de la fixture de test, corrigé sans affaiblir `ownership_lost`) ; plus, côté Blocker #3, `processTreeRetention.test.js` ×10 ; côté Blocker #4, le groupe ciblé ×10 ; côté correctif CMD/BAT, `windowsCmdLaunchSafety.test.js` ×10 puis intégré au gate standard ; et enfin `npm test` (684 tests, gate d'origine) ×3 consécutifs sans échec ni résidu, puis ×1 de plus (692 tests) après ajout de la nouvelle suite au gate.
 
 ---
 
@@ -108,7 +111,7 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 ## ISSUE-005 — `npm test` (concurrence par défaut) se bloque indéfiniment quand plusieurs fichiers real-process tournent en parallèle
 
-**Status:** CLOSED côté cause racine (identifiée) et mitigation (appliquée, non commitée) — voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), section "2026-09-22 session", rounds 3-4.
+**Status:** RESOLVED/VERIFIED — cause racine identifiée, mitigation appliquée (`package.json`, toujours non commitée), et **validation finale complétée le 2026-09-23** : `npm test` exécuté 3 fois consécutives (gate d'origine, 684 tests) puis 1 fois de plus (gate mis à jour avec `test/windowsCmdLaunchSafety.test.js`, 692 tests) — les 4 runs sont exit 0, 0 échec, résidu attribuable nul. Voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), sections "2026-09-22 session" rounds 3-4 et "2026-09-23 session" pour le détail complet.
 **Severity:** Élevée pour l'infrastructure de test (empêchait toute preuve fiable de `npm test`), nulle en production par défaut (voir ci-dessous).
 
 **Description:** `node --test test/*.test.js` (concurrence par défaut) se bloquait de façon reproductible (3/3 tentatives) dès qu'assez de fichiers utilisant de vrais sous-processus Windows (harnais PowerShell/Job Object, ou opérations Git réelles) tournaient en parallèle. Une combinaison de ≤3 fichiers réels-process ne bloque jamais ; une combinaison de 6 (`processTree.test.js`, `processTreeServerIntegration.test.js`, `stopAllShutdown.test.js`, `worktreeService.test.js`, `teamServiceWorktree.test.js`, `teamServiceIntegration.test.js`) bloque de façon fiable et rapide.
@@ -125,14 +128,14 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 **Note pour la production :** `orchestrator/processTree.js`/`executionOwnership.js` sont le MÊME code qu'en production. Le facteur déclenchant (nombre de harnais réels actifs simultanément) est structurellement possible en production sous une configuration à très haute concurrence — mais `orchestrator/dispatcher.js` limite par défaut à 1 exécution par provider (2 providers = 2 harnais max), bien en dessous du seuil de reproduction observé (6). Risque jugé faible en configuration par défaut ; non formellement exclu en configuration à concurrence élevée. Extrapolation raisonnée, jamais observée en pratique.
 
-**Ce qui reste à faire :** la validation finale (3 runs consécutifs de `npm test` tous verts) n'a pas encore été complétée — bloquée par ISSUE-006 ci-dessous. Voir [`CURRENT_STATE.md`](./CURRENT_STATE.md) pour l'état exact et la prochaine étape.
+**Ce qui reste à faire :** rien côté validation — complétée (voir ci-dessus). Le correctif `package.json` reste non commité, à commiter avec le reste du working tree SEC-P0.7.
 
 ---
 
 ## ISSUE-006 — `PING.exe` orphelins laissés par les fixtures de test "bystander" (nettoyage cmd.exe/ping.exe cassé sous Windows)
 
-**Status:** OPEN — 13/14 sites corrigés (non commité), 1 site restant identifié et non corrigé (décision en attente). Voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), rounds 5-6.
-**Severity:** Basse pour la sécurité (voir "Violation de l'ownership ?" ci-dessous — aucune trouvée), moyenne pour l'hygiène de la suite de tests (bloque la validation finale d'ISSUE-005).
+**Status:** RESOLVED/VERIFIED — 14/14 sites corrigés (non commité). Le site restant décrit ci-dessous (test 21) est **déjà corrigé dans le code actuel** : relu directement le 2026-09-23, `test/processTreeServerIntegration.test.js` (version committée dans `e8e1b5c8`) contient déjà l'attente explicite de réconciliation proposée plus bas, avec un `finally` de nettoyage garanti. Re-testé en isolation avec capture PID `ping.exe` avant/après : 0 avant, 0 après. Testé aussi via 4 runs complets de `npm test` (voir ISSUE-005) : résidu attribuable nul à chaque fois. La mention "1 site restant, non corrigé" ci-dessous est **conservée pour l'historique** de l'investigation (rounds 5-6, 2026-09-22) mais ne reflète plus l'état du code.
+**Severity:** Basse pour la sécurité (voir "Violation de l'ownership ?" ci-dessous — aucune trouvée). Hygiène de suite de tests : résolue.
 
 **Description :** `npm run test:real-process` peut se terminer proprement (exit 0, tous les tests passent) tout en laissant des `PING.exe` orphelins vivants. Origine identifiée précisément : ~8 fixtures de test délibérées ("bystander", pour prouver qu'un processus non tracké n'est jamais touché) font `spawn(CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"])` puis, en nettoyage, `process.kill(bystander.pid, "SIGTERM")` — mais `bystander.pid` est le PID de **`cmd.exe`**, pas de `ping.exe` (son enfant). Windows n'a pas de cascade de terminaison parent→enfant automatique : tuer `cmd.exe` laisse `ping.exe` orphelin et vivant.
 
@@ -144,7 +147,36 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 **Site restant (non corrigé) :** test **21** de `test/processTreeServerIntegration.test.js` ("la référence partagée `activeExecutions` reste peuplée pendant la réconciliation post-sortie-racine") — ne contient aucun pattern bystander/cleanup ; contrairement au test **4** (qui attend explicitement `reconciled === true` et `verifyTerminated().ok === true`), il vérifie `activeExecutions` juste après la sortie de la racine tracée sans attendre que la réconciliation automatique en arrière-plan du produit ait fini de terminer le descendant détaché. Le fichier se termine probablement avant, laissant `ping.exe` orphelin.
 
-**Direction proposée (non implémentée) :** ajouter une attente explicite de réconciliation avant la fin du test 21, sur le modèle du test 4 — modifie le déroulé temporel du test, pas seulement son nettoyage, d'où la décision explicite en attente plutôt qu'un correctif appliqué unilatéralement.
+**Direction proposée (historique) :** ajouter une attente explicite de réconciliation avant la fin du test 21, sur le modèle du test 4. **Déjà appliquée** dans le code actuel (voir la note de statut en tête de cette entrée) — aucune action supplémentaire requise.
+
+---
+
+## ISSUE-007 — Injection de commande Windows `.cmd/.bat` via le prompt Codex (CRITICAL, découverte et corrigée le 2026-09-23)
+
+**Status:** CLOSED — trouvée pendant la revue de sécurité globale finale SEC-P0.7 du 2026-09-23, corrigée le même jour, revue indépendamment deux fois après correctif (revue ciblée post-correctif + seconde revue globale finale), toutes deux PASS.
+**Severity:** CRITICAL au moment de la découverte (exécution de commande arbitraire, atteignable depuis le chat ET le mode Équipe) ; fermée.
+
+**Description :** `orchestrator/windowsJobLauncher.cs:BuildCommand`, quand l'exécutable résolu est un `.cmd/.bat` (`codex`/`claude` se résolvent en `codex.cmd`/`claude.cmd` sur une installation npm Windows standard — vérifié empiriquement, aucun `.exe` n'existe), invoque un `cmd.exe /d /s /c "..."` intermédiaire. `server.js` plaçait le contenu BRUT du prompt Codex directement en argument de ligne de commande (`AGENT_COMMANDS.codex`), atteignable depuis `/api/chat` (corps HTTP brut) et depuis le mode Équipe (prompt généré par un LLM). `cmd.exe` réinterprète `&`/`|`/`^`/`%`/`<`/`>`/CR-LF indépendamment des guillemets — un vecteur d'injection de commande réel, démontré par traçage statique et par test (aucun exploit réel jamais exécuté).
+
+**Reproduction (documentée, jamais exploitée) :** tracer `server.js:runOnce` → `AGENT_COMMANDS.codex` → `resolveTrustedExecutable("codex")` → `windowsJobLauncher.cs:BuildCommand` ; confirmer que le prompt brut atteignait l'argv ; confirmer la résolution `.cmd` réelle via `where codex`.
+
+**Correctif appliqué :** le prompt Codex n'atteint plus jamais l'argv — `AGENT_COMMANDS.codex` émet désormais le marqueur littéral `"-"` (fresh ET resume), et `codex exec`/`codex exec resume` lisent nativement leur prompt sur STDIN dans ce cas (vérifié localement via `codex exec --help`/`codex exec resume --help`, sans réseau). Le vrai contenu est écrit dans un fichier temporaire (`stdinFilePath`) livré comme `hStdInput` réel du processus tracké via un nouveau paramètre de `windowsJobLauncher.cs:PTTrackedProcess.Start`, ouvert par `CreateFileW` AVANT `CreateProcessW`, sans jamais toucher `BuildCommand`. La séquence atomique `CreateProcessW(CREATE_SUSPENDED)` → `PROC_THREAD_ATTRIBUTE_JOB_LIST` → `IsProcessInJob` → `ResumeThread` (Blocker #1) est inchangée. Défense en profondeur ajoutée pour la frontière générique `.cmd/.bat` (jamais le mécanisme dont dépend la sécurité du prompt Codex lui-même) : `AssertSafeForCmdWrapping` refuse (fail-closed, jamais un échappement tenté) tout lancement `.cmd/.bat` dont la commande résolue ou un argument contient encore `&|^%<>` ou CR/LF.
+
+**Related files :** `orchestrator/windowsJobLauncher.cs`, `orchestrator/processTree.js`, `orchestrator/executionOwnership.js` (relais minimal), `server.js`, `test/windowsCmdLaunchSafety.test.js` (nouveau, 8 tests).
+
+**Validation :** `test/windowsCmdLaunchSafety.test.js` ×10 en isolation, puis intégré au gate standard `npm test` (validé ×1 après intégration, en plus des ×3 runs sur le gate d'origine). Sondage empirique indépendant des 14 caractères candidats (8 rejetés, 6 autorisés-et-analysés-sûrs) contre le lanceur réel. Contenu du shim `codex.cmd` réellement installé inspecté directement (forwarding `%*` standard, aucune réinterprétation supplémentaire). Aucune régression trouvée sur Blocker #1/#2/#3/#4, SEC-P0.6, ou l'autorité de terminaison.
+
+---
+
+## Éléments non-bloquants identifiés pendant les revues SEC-P0.7 (2026-09-23)
+
+Chacun explicitement analysé et classé pendant les revues finales/post-correctif — aucun ne constitue un blocker SEC-P0.7 ni un défaut de sécurité/correction actuellement atteignable.
+
+- **`executionOwnership.js` — branche `.catch()` de `startExecution` sans garde `isCurrent(record)`** (asymétrique avec sa sœur `.then()`). Classification : LOW, structurellement **non atteignable aujourd'hui** (aucun chemin ne peut faire devenir "courant" un autre enregistrement tant que le `spawnTracked` de celui-ci est encore en vol) ; candidat raisonnable de défense en profondeur si jamais corrigé, mais délibérément non modifié pendant SEC-P0.7 (hors périmètre demandé).
+- **Fichier temporaire du prompt (Claude et Codex, `writePromptFile`)** — peut survivre à un crash brutal de l'application avant son nettoyage. Classification : LOW/INFORMATIONAL, motif préexistant (identique pour Claude depuis avant SEC-P0.7), pas une régression introduite par le correctif `.cmd/.bat`.
+- **Budget interne `-EncodedCommand` du harnais** — ~27 192 / 28 000 caractères (limite Windows réelle : 32 767). Classification : NON-BLOCKING, risque de maintenance uniquement — la taille est STATIQUE (dépend uniquement du texte de `HARNESS_SCRIPT`, jamais du prompt/chemin/config à l'exécution) et tout dépassement futur échouerait de façon sûre (échec de spawn au niveau OS, jamais une exécution silencieusement corrompue).
+- **Flake de synchronisation dans `test/teamServiceWorktree.test.js`** ("QA avec DEUX dépendances mutatives isolées DISTINCTES") — cause racine identifiée : le test synchronise sur `runOnce.calls.length === 3`, qui prouve seulement que le troisième appel a *démarré*, pas que les deux tâches précédentes ont atteint `"completed"`. Classification : TEST-ONLY, aucun code produit jamais exercé dans ce scénario (rien n'y lève d'exception) — non corrigé, hors périmètre.
+- **Enregistrements `ownership_lost` jamais éliminés automatiquement** (Blocker #3) — choix délibéré : le fail-closed prime sur la borne mémoire pour cet état précis. Classification : ACCEPTED DESIGN, pas une lacune.
 
 ---
 

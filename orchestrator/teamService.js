@@ -653,12 +653,22 @@ function createTeamService(deps) {
       // P1.5B : preparation (worktree ou emprunt QA, voir prepareAndDispatchTask
       // ci-dessous) AVANT tout dispatch provider — jamais d'agent lance tant
       // que cette preparation n'a pas explicitement reussi.
+      //
+      // SEC-P0.7 Blocker #4 : une rejection ici peut venir d'un stop-all/
+      // clearQueue (voir dispatcher.js — la tache a alors DEJA ete forcee en
+      // "failed" par interruptRun() avant meme ce rejet, voir
+      // recoverFromUnexpectedTaskException ci-dessus pour l'idempotence) OU
+      // d'une exception REELLEMENT inattendue echappee de la preparation
+      // elle-meme (ex. worktreeService.createWorktree — voir l'audit, un
+      // fs.mkdirSync non protege). Les DEUX cas convergent desormais vers la
+      // MEME sequence que executeTask (voir plus bas) au lieu d'un simple
+      // logDebug qui laissait la tache "ready"/le run "executing" pour
+      // toujours en cas d'exception reelle. (prepareAndDispatchTask est une
+      // `async function` : un throw synchrone en son sein devient deja une
+      // rejection de la promesse ci-dessous, jamais un throw qui s'echapperait
+      // directement de cette boucle — un seul point de recuperation suffit.)
       prepareAndDispatchTask(run, task, agent).catch((err) => {
-        // Une rejection ici ne vient QUE d'un stop-all/clearQueue (voir
-        // dispatcher.js) : la tache a deja ete forcee en "failed" par
-        // interruptRun() avant meme ce rejet — rien de plus a faire, mais on
-        // ne laisse jamais une rejection non geree remonter au process.
-        logDebug("info", `Tache Equipe ${task.id} annulee : ${err.message}`);
+        recoverFromUnexpectedTaskException(run, task, agent, err, "la preparation");
       });
     }
     persistNow();
@@ -695,6 +705,67 @@ function createTeamService(deps) {
     persistNow();
     scheduleReadyTasks(run.id);
     maybeFinishRun(run.id);
+  }
+
+  // SEC-P0.7 Blocker #4 : convergence PARTAGEE pour toute exception BRUTE
+  // (jamais structuree en {ok:false}/blockTaskForReason) qui echappe a une
+  // tache Equipe active — que ce soit AVANT tout dispatch (preparation :
+  // contexte projet, worktree, voir prepareAndDispatchTask) ou PENDANT
+  // executeTask lui-meme (voir le point d'appel dans prepareAndDispatchTask,
+  // apres dispatcher.schedule). Une seule implementation, jamais deux
+  // modeles de recuperation qui pourraient diverger : SEC-P0.7C avait deja
+  // etabli ce contrat pour executeTask ; Blocker #4 l'etend au chemin de
+  // preparation, qui n'avait jusque-la qu'un simple logDebug (voir l'audit
+  // SEC-P0.7, "un run reste executing indefiniment si la preparation leve").
+  //
+  // Idempotent PAR CONSTRUCTION via taskManager.forceFail : si la tache est
+  // deja terminale (typiquement parce qu'un clearQueue/Stop All/
+  // interruptRun CONCURRENT l'a deja forcee en echec, avec SA PROPRE raison
+  // "interrupted:true") avant meme que cette exception ne soit traitee ici,
+  // forceFail renvoie `false` et cette fonction ne touche RIEN de plus —
+  // jamais un ecrasement de la raison d'ANNULATION intentionnelle par une
+  // fausse "erreur de preparation/execution", jamais une seconde sequence
+  // de convergence en plus de celle deja declenchee par l'autre voie.
+  function recoverFromUnexpectedTaskException(run, task, agent, err, stage) {
+    // Protege le protege : une erreur PENDANT cette recuperation elle-meme
+    // (ex. broadcast qui leve) ne doit jamais redevenir un nouvel avalage
+    // silencieux ni une rejection non geree — meme garde-fou qu'avant
+    // Blocker #4 pour le chemin executeTask (SEC-P0.7C).
+    try {
+      logDebug("error", `Tache Equipe ${task.id} : exception inattendue echappee de ${stage} (${err && err.message}).`);
+      const applied = taskManager.forceFail(task, {
+        interrupted: false,
+        agentNotes: `Exception inattendue pendant ${stage} : ${err && err.message}`,
+      });
+      if (!applied) return; // deja terminale par une autre voie (cancellation/recovery concurrente) : rien de plus a faire.
+
+      agent.currentTaskId = null;
+      agent.status = "error";
+      // La tache n'est jamais restee assignee a un agent qui semblerait a tort
+      // encore occupe/associe : jamais de fuite d'etat agent au-dela de cette
+      // tache desormais terminale (voir l'audit Blocker #4, section 4).
+      if (task.worktreeStatus === "creating") {
+        // Preparation de worktree interrompue en plein vol par l'exception
+        // elle-meme (jamais par cette fonction de recuperation) : seule la
+        // METADONNEE est corrigee ("creating" ne doit jamais survivre
+        // indefiniment comme si une reprise pouvait la trouver "en cours") —
+        // aucune suppression de repertoire, aucun appel Git, jamais un worktree
+        // DEJA cree avec succes ("ready") touche ici (voir l'audit, section 5).
+        task.worktreeStatus = "error";
+      }
+
+      decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: `exception inattendue (${stage})` });
+      broadcast({ type: "task-update", runId: run.id, task });
+      broadcast({ type: "agent-update", runId: run.id, agent });
+      persistNow();
+      scheduleReadyTasks(run.id);
+      maybeFinishRun(run.id);
+      attemptIntegrations(run.id).catch((integrationErr) => {
+        logDebug("error", `[Equipe] Integration automatique (run ${run.id}) : erreur inattendue (${integrationErr.message}).`);
+      });
+    } catch (recoveryErr) {
+      logDebug("error", `Tache Equipe ${task.id} : echec du recovery apres exception inattendue (${recoveryErr && recoveryErr.message}).`);
+    }
   }
 
   // SEC-P0.6B — point d'entree UNIQUE de la question "ce worktree persiste
@@ -916,44 +987,16 @@ function createTeamService(deps) {
     }
 
     dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent), { priority: "NORMAL" }).catch((err) => {
-      // SEC-P0.7C : une exception BRUTE (non structuree en {ok:false}) qui
-      // echappe entierement a executeTask ne doit JAMAIS se contenter d'etre
-      // journalisee — sans ceci, la tache reste "working" et le run reste
-      // "executing" pour toujours, silencieusement, sans echec ni escalade
-      // (audit SEC-P0.7C, "run reste bloque executing"). Reutilise EXACTEMENT
-      // le meme mecanisme de terminaison que les autres echecs techniques
-      // d'executeTask (taskManager.forceFail, voir plus haut, ex. l.1562) et
-      // EXACTEMENT la meme sequence de convergence que sa fin normale
-      // (broadcast -> persistNow -> scheduleReadyTasks -> maybeFinishRun ->
-      // attemptIntegrations), jamais une deuxieme implementation. Protege :
-      // une erreur ICI ne doit jamais redevenir un nouvel avalage silencieux.
-      try {
-        logDebug("error", `Tache Equipe ${task.id} : exception inattendue echappee d'executeTask (${err && err.message}).`);
-        agent.currentTaskId = null;
-        agent.status = "error";
-        // forceFail refuse deja toute tache "completed"/"failed" (double
-        // transition impossible) : si une autre voie (STOP ALL concurrent,
-        // etc.) a deja conclu cette tache, applied===false et rien de plus
-        // n'est fait ici — cette autre voie a deja declenche sa propre
-        // sequence de convergence, jamais une deuxieme ici.
-        const applied = taskManager.forceFail(task, {
-          interrupted: false,
-          agentNotes: `Exception inattendue pendant l'execution : ${err && err.message}`,
-        });
-        if (applied) {
-          decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason: "exception inattendue" });
-          broadcast({ type: "task-update", runId: run.id, task });
-          broadcast({ type: "agent-update", runId: run.id, agent });
-          persistNow();
-          scheduleReadyTasks(run.id);
-          maybeFinishRun(run.id);
-          attemptIntegrations(run.id).catch((integrationErr) => {
-            logDebug("error", `[Equipe] Integration automatique (run ${run.id}) : erreur inattendue (${integrationErr.message}).`);
-          });
-        }
-      } catch (recoveryErr) {
-        logDebug("error", `Tache Equipe ${task.id} : echec du recovery apres exception inattendue (${recoveryErr && recoveryErr.message}).`);
-      }
+      // SEC-P0.7C / SEC-P0.7 Blocker #4 : une exception BRUTE (non structuree
+      // en {ok:false}) qui echappe entierement a executeTask ne doit JAMAIS se
+      // contenter d'etre journalisee — sans ceci, la tache reste "working" et
+      // le run reste "executing" pour toujours, silencieusement, sans echec ni
+      // escalade (audit SEC-P0.7C, "run reste bloque executing"). Reutilise
+      // desormais l'UNIQUE implementation partagee avec le chemin de
+      // preparation (voir recoverFromUnexpectedTaskException ci-dessus,
+      // Blocker #4) — jamais deux modeles de recuperation qui pourraient
+      // diverger entre "avant dispatch" et "pendant executeTask".
+      recoverFromUnexpectedTaskException(run, task, agent, err, "l'execution");
     });
   }
 

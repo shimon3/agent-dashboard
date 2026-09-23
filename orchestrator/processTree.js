@@ -16,8 +16,14 @@
 // est un script PowerShell FIXE (jamais construit a partir d'une entree
 // utilisateur), transmis via `-EncodedCommand` (jamais ecrit sur disque,
 // jamais de construction de ligne de commande shell a partir de donnees
-// variables) ; seules `command`/`args`/`cwd`/`env` circulent en JSON via son
-// stdin, exactement comme n'importe quel autre appel spawn() du projet.
+// variables) ; seules `command`/`args`/`cwd`/`env`/`stdinFilePath` circulent
+// en JSON via son stdin, exactement comme n'importe quel autre appel spawn()
+// du projet. `stdinFilePath` (SEC-P0.7 CRITICAL FIX) est un chemin de
+// FICHIER optionnel devenant le hStdInput reel du processus trackee — jamais
+// du contenu arbitraire injecte dans args/command : sert a livrer un
+// contenu potentiellement dangereux (ex. un prompt agent) sans jamais le
+// faire transiter par une ligne de commande interpretee par cmd.exe (voir
+// windowsJobLauncher.cs:BuildCommand et server.js:runOnce).
 //
 // L'arret reel passe par un appel EXPLICITE et VERIFIE a TerminateJobObject
 // (envoye au harnais via un protocole stdin/stdout JSON), jamais par la
@@ -102,6 +108,25 @@ const REASON_CODES = {
 // Etats terminaux : plus aucune commande n'est jamais envoyee au harnais.
 const TERMINAL_STATES = new Set(["stopped", "ownership_lost"]);
 const SPAWN_PHASES = new Set(["not_started", "owned_suspended", "owned_running", "spawn_reconciling", "terminated_verified", "ownership_lost"]);
+
+// SEC-P0.7 Blocker #3 : bornes de retention memoire des enregistrements
+// d'ownership APRES convergence terminale SAFE (state === "stopped"
+// uniquement — jamais "ownership_lost", jamais un etat ambigu, voir
+// pruneSafeTombstones()). Deliberement generreuses par rapport a l'usage
+// normal (un utilisateur qui revient consulter/re-arreter une execution
+// recente via /api/agent/*) tout en empechant `trees` de croitre sans borne
+// au fil de centaines d'executions successives (Team mode, sessions
+// longues). Le TTL est mesure depuis l'INSTANT DE TOMBSTONING
+// (record.tombstonedAt), jamais rafraichi par une simple lecture
+// (getOwnershipState/verifyTerminated) : un tombstone consulte souvent ne
+// doit pas pour autant survivre indefiniment, ce qui garderait la politique
+// simple et son comportement previsible dans le temps.
+const DEFAULT_SAFE_TOMBSTONE_MAX_COUNT = 200;
+const DEFAULT_SAFE_TOMBSTONE_TTL_MS = 15 * 60 * 1000;
+const retentionConfig = {
+  maxCount: DEFAULT_SAFE_TOMBSTONE_MAX_COUNT,
+  ttlMs: DEFAULT_SAFE_TOMBSTONE_TTL_MS,
+};
 
 // Script PowerShell FIXE du harnais. Ne JAMAIS construire ce texte a partir
 // d'une entree variable : `command`/`args`/`cwd`/`env` ne voyagent que comme
@@ -322,7 +347,7 @@ try {
   $forceAssociationFailure = $false; $forceResumeFailure = $false; $dropSpawned = $false; $delaySpawnedMs = 0; $exitBeforeSpawned = $false; $forceNotStarted = $false
   if ($null -ne $hooks) { $forceAssociationFailure=[bool]$hooks.forceAssociationFailure; $forceResumeFailure=[bool]$hooks.forceResumeFailure; $dropSpawned=[bool]$hooks.dropSpawned; $delaySpawnedMs=[int]$hooks.delaySpawnedMs; $exitBeforeSpawned=[bool]$hooks.exitBeforeSpawned; $forceNotStarted=[bool]$hooks.forceNotStarted }
   if ($forceNotStarted) { throw [InvalidOperationException]::new("injected pre-CreateProcess failure") }
-  [void]$tracked.Start($job, [string]$request.command, @($request.args), [string]$request.cwd, $overrides, $readyPath, $releasePath, $forceAssociationFailure, $forceResumeFailure)
+  [void]$tracked.Start($job, [string]$request.command, @($request.args), [string]$request.cwd, $overrides, $readyPath, $releasePath, $forceAssociationFailure, $forceResumeFailure, [string]$request.stdinFilePath)
 } catch {
   $failureStage = if ($forceNotStarted) { "not_started" } else { $tracked.StartStage }
   Write-Msg @{ type = "error"; id = $requestId; reasonCode = "PROCESS_TREE_SPAWN_FAILED"; stage = $failureStage; message = $_.Exception.Message; command = $request.command; cwd = $request.cwd }
@@ -532,6 +557,88 @@ function closeHarness(record) {
   record.harnessProcess = null;
 }
 
+// Debloque IMMEDIATEMENT toute commande encore en attente de reponse au
+// moment ou l'ownership vient de converger vers un etat terminal (voir
+// applyConfirmedTermination) — jamais laisser un appelant (stopTracked,
+// reconcileSpawn, verifyTerminated via une commande "status" concurrente)
+// attendre passivement l'expiration de son propre timeout alors que la
+// verite est deja connue (SEC-P0.7 Blocker #3, item 10 : "no timeout may
+// remain alive unnecessarily"). `alreadyTerminal` reutilise exactement le
+// meme contrat que sendCommandRaw() pose deja pour un ownership DEJA
+// terminal au moment de l'appel — les deux chemins convergent donc vers la
+// meme gestion cote appelant (retourner record.stopResult mis en cache),
+// jamais une erreur nouvelle a interpreter.
+function rejectStalePending(record) {
+  if (record.pendingResolvers.size === 0) return;
+  const err = new Error("processTree: l'ownership vient de converger vers un etat terminal ; commande abandonnee.");
+  err.alreadyTerminal = true;
+  for (const resolver of record.pendingResolvers.values()) resolver.reject(err);
+  record.pendingResolvers.clear();
+}
+
+// Liberation explicite et IDEMPOTENTE des references "lourdes" d'un
+// enregistrement (SEC-P0.7 Blocker #3). N'est appelee qu'une fois la
+// convergence terminale SAFE prouvee (applyConfirmedTermination) OU la mort
+// reelle du harnais confirmee (evenement `exit`, y compris pour
+// "ownership_lost" — voir le commentaire dans ce dernier cas ci-dessous).
+// Ne touche JAMAIS : ownershipId, state, spawnPhase, stopResult, knownPids,
+// rootPid, harnessExitInfo, tombstonedAt — c'est-a-dire tout ce dont
+// stopTracked/verifyTerminated/getOwnershipState ont encore besoin pour
+// rester corrects sur un tombstone. Idempotent par construction
+// (`record.heavyReleased`) : appelable plusieurs fois sans effet, jamais un
+// point de defaillance si heavy-cleanup et tombstoning/ownership_lost se
+// recoupent dans le temps.
+function releaseHeavyResources(record) {
+  if (record.heavyReleased) return;
+  record.heavyReleased = true;
+  // Callbacks optionnels fournis par l'appelant (server.js:runOnce) : leurs
+  // closures peuvent retenir arbitrairement plus que ce module (buffers de
+  // sortie, sockets, reponses HTTP) — plus aucune donnee ne peut de toute
+  // facon leur etre relayee une fois le tombstone pose (rl ferme ci-dessous).
+  record.onStdout = null;
+  record.onStderr = null;
+  record.onExit = null;
+  try {
+    if (record.rl) record.rl.close();
+  } catch {
+    /* deja ferme */
+  }
+  record.rl = null;
+  destroyHarnessStreams(record.harnessProcess);
+  record.harnessProcess = null;
+  record.stderrTail = "";
+  record.spawnReconcilePromise = null;
+  // Une chaine de promesses deja resolue est de toute facon eligible au GC
+  // des qu'elle n'est plus referencee ; on la reinitialise ici seulement par
+  // clarte d'intention (aucune commande future ne sera plus jamais envoyee
+  // pour cette ownership).
+  record.commandChain = Promise.resolve();
+}
+
+// SEC-P0.7 Blocker #3 : eviction paresseuse et bornee des tombstones SAFE
+// uniquement (state === "stopped"). Jamais un timer/intervalle global —
+// declenchee UNIQUEMENT depuis applyConfirmedTermination, c'est-a-dire au
+// moment precis ou un NOUVEAU tombstone SAFE apparait (une operation deja
+// deterministe et existante). Ne touche jamais "ownership_lost" ni aucun
+// etat ambigu/non-terminal (stop_unconfirmed, spawn_reconciling, running,
+// starting, stopping) : le fail-closed de Blocker #2 reste ainsi permanent,
+// jamais soumis a une politique memoire.
+function pruneSafeTombstones(now = Date.now()) {
+  let candidates = null;
+  for (const record of trees.values()) {
+    if (record.state !== "stopped" || typeof record.tombstonedAt !== "number") continue;
+    if (now - record.tombstonedAt > retentionConfig.ttlMs) {
+      trees.delete(record.ownershipId);
+      continue;
+    }
+    (candidates || (candidates = [])).push(record);
+  }
+  if (!candidates || candidates.length <= retentionConfig.maxCount) return;
+  candidates.sort((a, b) => a.tombstonedAt - b.tombstonedAt);
+  const excess = candidates.length - retentionConfig.maxCount;
+  for (let i = 0; i < excess; i++) trees.delete(candidates[i].ownershipId);
+}
+
 function adoptSpawnedRecord(record, msg) {
   if (!record || !msg || !msg.ok || !Number.isFinite(Number(msg.pid))) return false;
   if (record.spawnPhase === "terminated_verified" || record.state === "stopped" || record.state === "ownership_lost") return false;
@@ -569,6 +676,23 @@ async function spawnTracked(command, args = [], options = {}) {
   if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
     throw new TypeError("processTree.spawnTracked: `args` doit etre un tableau de chaines.");
   }
+  // SEC-P0.7 CRITICAL FIX : transport optionnel du stdin du processus
+  // trackee via un FICHIER (jamais un pipe alimente par ce module, jamais
+  // une commande shell type/cat/Get-Content) — voir windowsJobLauncher.cs.
+  // Sert a livrer un contenu potentiellement dangereux (ex. le prompt Codex,
+  // voir server.js) SANS jamais le faire transiter par argv/la ligne de
+  // commande d'un lanceur .cmd/.bat. Meme exigence de chemin absolu que
+  // `command` — jamais une resolution relative au cwd de la cible.
+  if (options.stdinFilePath !== undefined && options.stdinFilePath !== null) {
+    if (typeof options.stdinFilePath !== "string" || !path.win32.isAbsolute(options.stdinFilePath)) {
+      const err = new Error(
+        "processTree.spawnTracked: `stdinFilePath`, si fourni, doit etre un chemin absolu deja resolu."
+      );
+      err.reasonCode = REASON_CODES.INVALID_COMMAND;
+      err.provenNotStarted = true;
+      throw err;
+    }
+  }
 
   const powershellPath = resolvePowerShell();
   if (!powershellPath) {
@@ -604,6 +728,9 @@ async function spawnTracked(command, args = [], options = {}) {
     harnessExited: false,
     harnessExitInfo: null,
     stderrTail: "",
+    // SEC-P0.7 Blocker #3 : voir releaseHeavyResources()/pruneSafeTombstones().
+    heavyReleased: false,
+    tombstonedAt: null,
     // SEC-P0.7B : relais optionnel de la sortie du processus trackee vers
     // l'appelant (server.js:runOnce en a besoin pour preserver le
     // comportement stdout/stderr/exit-code existant). Purement informatif —
@@ -709,12 +836,15 @@ async function spawnTracked(command, args = [], options = {}) {
         record.spawnPhase = "ownership_lost";
         record.stopResult = buildOwnershipLostResult(record);
       }
-      try {
-        record.rl.close();
-      } catch {
-        /* deja ferme */
-      }
-      destroyHarnessStreams(record.harnessProcess);
+      // SEC-P0.7 Blocker #3 : la mort REELLE du harnais (seule preuve
+      // acceptee, voir l'en-tete du fichier) rend ses references de flux/
+      // callback provablement inutiles, meme pour "ownership_lost" — le
+      // barrage fail-closed lui-meme (state/stopResult/ownershipId, deja
+      // figes ci-dessus) n'est jamais touche par ce nettoyage. Idempotent :
+      // si applyConfirmedTermination avait deja converge en "stopped" une
+      // fraction de tick plus tot (voir le commentaire sur `exit` plus haut),
+      // releaseHeavyResources() est alors deja un no-op.
+      releaseHeavyResources(record);
     });
   });
 
@@ -729,6 +859,7 @@ async function spawnTracked(command, args = [], options = {}) {
     env: options.env && typeof options.env === "object" ? options.env : null,
     launcherSourcePath: path.join(__dirname, "windowsJobLauncher.cs"),
     testHooks: options.__testHooks && typeof options.__testHooks === "object" ? options.__testHooks : null,
+    stdinFilePath: typeof options.stdinFilePath === "string" ? options.stdinFilePath : null,
   };
 
   let spawnResponse;
@@ -793,6 +924,23 @@ async function reconcileSpawn(ownershipId, options = {}) {
   record.spawnReconcilePromise = (async () => {
     const deadline = Date.now() + budgetMs;
     while (Date.now() < deadline) {
+      // SEC-P0.7 Blocker #3 : un stopTracked() concurrent peut avoir fait
+      // converger `record` vers "stopped" (applyConfirmedTermination) PENDANT
+      // cette boucle — closeHarness()/releaseHeavyResources() y mettent alors
+      // `record.harnessProcess` a null EXACTEMENT comme une mort reelle du
+      // harnais le ferait. Sans cette verification explicite de l'etat deja
+      // connu en premier, la simple absence de harnessProcess serait
+      // mal-interpretee comme HARNESS_LOST alors que l'arbre est en realite
+      // deja confirme VIDE (succes) — un faux "ownership_lost" qui verrouille
+      // inutilement le provider (Blocker #2). On reflete ici la verite deja
+      // etablie ailleurs, jamais une nouvelle decision.
+      if (TERMINAL_STATES.has(record.state)) {
+        if (record.state === "stopped") {
+          record.spawnPhase = "terminated_verified";
+          return { ok: true, state: "terminated_verified", ownershipId, result: record.stopResult };
+        }
+        return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId, result: record.stopResult };
+      }
       if (record.harnessExited || !record.harnessProcess) {
         record.spawnPhase = "ownership_lost";
         record.state = "ownership_lost";
@@ -816,6 +964,7 @@ async function reconcileSpawn(ownershipId, options = {}) {
           return { ok: true, state: "terminated_verified", ownershipId, result };
         }
       } catch (err) {
+        if (TERMINAL_STATES.has(record.state)) continue; // re-evalue au sommet de boucle, voir ci-dessus
         if (record.harnessExited) {
           record.spawnPhase = "ownership_lost";
           record.state = "ownership_lost";
@@ -919,7 +1068,19 @@ function applyConfirmedTermination(record, { pidsBefore, pidsAfter }) {
   record.state = "stopped";
   record.spawnPhase = "terminated_verified";
   record.stopResult = result;
+  record.tombstonedAt = Date.now();
   closeHarness(record);
+  // SEC-P0.7 Blocker #3 : a partir d'ici, plus aucune commande ne sera
+  // jamais emise pour cette ownership (TERMINAL_STATES) — debloque
+  // immediatement toute commande encore en attente (ex. un `status` de
+  // reconcileSpawn en vol concurrent), libere les references lourdes
+  // (callbacks/flux/harnais), puis applique la politique de retention
+  // bornee des tombstones SAFE. Ordre delibere : les deux premiers
+  // n'inspectent jamais `trees` (sur), le dernier peut supprimer CE record
+  // lui-meme (ou d'autres plus anciens) si la borne est depassee.
+  rejectStalePending(record);
+  releaseHeavyResources(record);
+  pruneSafeTombstones();
   return result;
 }
 
@@ -1096,6 +1257,58 @@ function getEncodedCommandSize() {
   };
 }
 
+// --- SEC-P0.7 Blocker #3 : introspection TEST-ONLY ------------------------
+//
+// Lecture seule, jamais appelee par server.js/teamService.js/l'UI — sert
+// uniquement a demontrer deterministiquement les bornes de retention (voir
+// test/processTreeRetention.test.js) sans dependre de process.memoryUsage()
+// (bruite, non deterministe, et ne distingue pas "combien de records" de
+// "combien de memoire" reellement bornee).
+function __getRetentionSnapshotForTests() {
+  let live = 0;
+  let safeTombstones = 0;
+  let ownershipLost = 0;
+  let pendingResolvers = 0;
+  let retainedCallbacks = 0;
+  for (const record of trees.values()) {
+    pendingResolvers += record.pendingResolvers.size;
+    if (record.onStdout || record.onStderr || record.onExit) retainedCallbacks++;
+    if (record.state === "stopped") safeTombstones++;
+    else if (record.state === "ownership_lost") ownershipLost++;
+    else live++;
+  }
+  return { totalRecords: trees.size, live, safeTombstones, ownershipLost, pendingResolvers, retainedCallbacks };
+}
+
+// Debug detaille d'UN enregistrement, reserve aux tests (jamais expose via
+// getOwnershipState(), qui reste le seul instantane "production-safe").
+function __getRecordDebugForTests(ownershipId) {
+  const record = trees.get(ownershipId);
+  if (!record) return null;
+  return {
+    state: record.state,
+    spawnPhase: record.spawnPhase,
+    heavyReleased: record.heavyReleased,
+    tombstonedAt: record.tombstonedAt,
+    hasOnStdout: !!record.onStdout,
+    hasOnStderr: !!record.onStderr,
+    hasOnExit: !!record.onExit,
+    hasRl: !!record.rl,
+    hasHarnessProcess: !!record.harnessProcess,
+    pendingResolverCount: record.pendingResolvers.size,
+    stderrTailLength: record.stderrTail.length,
+  };
+}
+
+// Permet aux tests de forcer une eviction deterministe (cardinalite/TTL)
+// sans creer des centaines d'executions ni attendre 15 minutes reelles.
+// Appeler sans argument (ou avec des valeurs non-finies) restaure les
+// defauts de production.
+function __setRetentionLimitsForTests(overrides = {}) {
+  retentionConfig.maxCount = Number.isFinite(overrides.maxCount) ? overrides.maxCount : DEFAULT_SAFE_TOMBSTONE_MAX_COUNT;
+  retentionConfig.ttlMs = Number.isFinite(overrides.ttlMs) ? overrides.ttlMs : DEFAULT_SAFE_TOMBSTONE_TTL_MS;
+}
+
 module.exports = {
   REASON_CODES,
   spawnTracked,
@@ -1105,4 +1318,9 @@ module.exports = {
   getOwnershipState,
   forgetOwnership,
   getEncodedCommandSize,
+  DEFAULT_SAFE_TOMBSTONE_MAX_COUNT,
+  DEFAULT_SAFE_TOMBSTONE_TTL_MS,
+  __getRetentionSnapshotForTests,
+  __getRecordDebugForTests,
+  __setRetentionLimitsForTests,
 };

@@ -351,11 +351,27 @@ const AGENT_COMMANDS = {
   // -c (accepte aussi bien par `exec` que par `exec resume`) plutot que par
   // le raccourci -s/--sandbox, qui n'existe que sur `exec` et fait echouer
   // `exec resume` ("unexpected argument").
-  codex: (prompt, capabilities, continueSession) => [
+  //
+  // SEC-P0.7 CRITICAL FIX (audit "Codex .cmd injection") : le PROMPT n'est
+  // JAMAIS place ici — codex.cmd (resolu via PATH sur une installation npm
+  // Windows standard, voir execResolver.js) est lance par le harnais natif
+  // via `cmd.exe /d /s /c "..."` (voir windowsJobLauncher.cs:BuildCommand),
+  // qui re-interprete `&`/`|`/`^`/`%`/`<`/`>` independamment des guillemets
+  // — un contenu de prompt BRUT en argument y serait un vecteur d'injection
+  // de commande reel. `codex exec`/`codex exec resume` lisent nativement
+  // leur prompt sur STDIN quand l'argument positionnel est le marqueur
+  // litteral "-" (verifie localement via `codex exec --help`/`codex exec
+  // resume --help`) — jamais un outil de lecture de fichier agentique/
+  // sandboxe (voir server.js:runOnce, qui livre le VRAI contenu via
+  // stdinFilePath, jamais via cet argument). Le premier parametre de cette
+  // fonction est donc desormais delibérement IGNORE : ce tableau ne doit
+  // plus jamais contenir de texte derive du prompt, quel que soit ce qui lui
+  // est passe.
+  codex: (_prompt, capabilities, continueSession) => [
     "codex",
     continueSession
-      ? ["exec", "resume", "--last", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", prompt]
-      : ["exec", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", prompt],
+      ? ["exec", "resume", "--last", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"]
+      : ["exec", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"],
   ],
 };
 
@@ -918,15 +934,34 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
 
     // Claude Code : on ecrit le prompt (potentiellement multi-lignes, avec
     // guillemets) dans un fichier temporaire, que Claude relit via son outil
-    // Read (pas une commande shell). Codex, lui, execute TOUTE lecture de
-    // fichier via une vraie commande shell (PowerShell/cmd/rg) — et certains
-    // environnements bloquent l'execution de commandes par politique de
-    // securite (sandbox read-only + approbation desactivee), meme pour une
-    // simple lecture. Dans ce cas Codex ne peut jamais lire le fichier, quel
-    // que soit son emplacement. On lui donne donc directement le message en
-    // argument de commande (fiable maintenant grace a cross-spawn), sans
-    // navoir besoin d'aucune execution shell pour le recuperer.
+    // Read (pas une commande shell) — le fichier est un simple support de
+    // stockage, jamais un canal d'execution. Codex, lui, execute TOUTE
+    // lecture de fichier via une vraie commande shell (PowerShell/cmd/rg) —
+    // et certains environnements bloquent l'execution de commandes par
+    // politique de securite (sandbox read-only + approbation desactivee),
+    // meme pour une simple lecture. Dans ce cas Codex ne peut jamais lire le
+    // fichier, quel que soit son emplacement.
+    //
+    // SEC-P0.7 CRITICAL FIX (audit "Codex .cmd injection", voir
+    // orchestrator/windowsJobLauncher.cs:BuildCommand) : on ne donne donc
+    // PLUS le prompt en argument de ligne de commande pour Codex — resolu
+    // sur une installation npm standard, `codex` est un `codex.cmd`, execute
+    // par le lanceur natif via un `cmd.exe` intermediaire qui re-interprete
+    // `&`/`|`/`^`/`%`/`<`/`>` independamment des guillemets : un contenu de
+    // prompt BRUT y serait un vecteur d'injection de commande reel (un
+    // utilisateur peut ecrire n'importe quoi dans le chat ; en mode Equipe,
+    // le prompt integre aussi du texte genere par un LLM). `codex exec`/
+    // `codex exec resume` lisent nativement leur prompt sur STDIN quand
+    // l'argument positionnel est le marqueur litteral "-" (voir
+    // AGENT_COMMANDS.codex ci-dessus) : on ecrit donc le prompt Codex dans
+    // le MEME type de fichier temporaire que Claude, mais on le livre comme
+    // source du stdin REEL du processus trackee (voir stdinFilePath plus
+    // bas, orchestrator/processTree.js, orchestrator/windowsJobLauncher.cs)
+    // — jamais via l'outil de lecture de fichier agentique de Codex
+    // (sandboxe, potentiellement bloque comme explique ci-dessus), jamais
+    // via argv/une ligne de commande interpretee par un shell.
     let promptFile = null;
+    let stdinFilePath = null;
     let effectivePrompt = promptContent;
 
     if (cliAgent === "claude") {
@@ -937,6 +972,13 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
         return;
       }
       effectivePrompt = `Lis le fichier ${promptFile} (encodage utf-8) : il contient ta tache ou le message a traiter. Traite-le comme si on te l'avait ecrit directement, et reponds en consequence, sans recopier le contenu du fichier.`;
+    } else if (cliAgent === "codex") {
+      try {
+        stdinFilePath = writePromptFile(promptContent, executionDir);
+      } catch (err) {
+        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
+        return;
+      }
     }
 
     const requestedPermissions = typeof tools === "string"
@@ -945,6 +987,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     const capabilities = resolveProviderCapabilities(cliAgent, requestedPermissions);
     if (capabilities.compatible === false || (cliAgent === "codex" && !capabilities.sandboxMode)) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
+      if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
       resolve({ code: -1, output: "", error: `Permissions incompatibles avec le provider ${cliAgent}.` });
       return;
     }
@@ -965,6 +1008,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     const resolvedPath = resolveTrustedExecutable(cmd);
     if (!resolvedPath) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
+      if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
       resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
       return;
     }
@@ -978,11 +1022,23 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     // ci-dessus) et l'accumulation locale de la sortie texte pour son propre
     // appelant (executionOwnership ne connait, lui, que code/stoppedByUser).
     let output = "";
-    const cleanup = () => { if (promptFile) try { fs.unlinkSync(promptFile); } catch {} };
+    const cleanup = () => {
+      if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
+      // SEC-P0.7 CRITICAL FIX : nettoyage APRES la fin de l'execution
+      // trackee (cette fonction n'est appelee qu'une fois la promesse
+      // startExecution etablie/reglee, jamais avant) — le processus Codex a
+      // deja fini de lire son stdin (ou n'a jamais demarre) a ce stade,
+      // jamais de suppression pendant qu'un handle pourrait encore etre en
+      // cours d'ouverture/heritage cote lanceur natif. Erreur de nettoyage
+      // volontairement avalee (best effort) : ne doit jamais masquer le
+      // resultat reel de l'execution deja obtenu ci-dessus/ci-dessous.
+      if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
+    };
 
     executionOwnership
       .startExecution(cliAgent, resolvedPath, args, {
         cwd: executionDir,
+        stdinFilePath,
         onStdout: (line) => {
           const text = `${line}\n`;
           output += text;

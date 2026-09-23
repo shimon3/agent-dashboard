@@ -280,6 +280,13 @@ function createExecutionOwnershipController({
           cwd: options.cwd,
           onStdout: options.onStdout,
           onStderr: options.onStderr,
+          // SEC-P0.7 CRITICAL FIX : simple relais d'une option opaque
+          // jusqu'a processTree.spawnTracked — ce module ne connait/decide
+          // rien du contenu ni de l'usage de stdinFilePath (voir server.js,
+          // qui l'utilise pour livrer le prompt Codex sans jamais le faire
+          // transiter par argv), jamais un nouvel etat de la machine
+          // ownership ci-dessous.
+          stdinFilePath: options.stdinFilePath,
           onExit: (code) => {
             // Resolution IMMEDIATE de la promesse de l'appelant (timing
             // inchange) : le SIGNAL de fin de la racine, distinct de la
