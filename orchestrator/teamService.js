@@ -44,14 +44,16 @@ const MAX_TASK_ATTEMPTS = 2;
 // deps.maxRemediationCycles (meme pattern que maxAgents/maxAgentDepth).
 const DEFAULT_MAX_REMEDIATION_CYCLES = 2;
 
-// HIST-V1B2A : constantes de la future migration V1->V2 (voir migrateToV2
-// plus bas). Deliberement DISTINCTES de persistence.CURRENT_SCHEMA_VERSION
-// (qui reste 1 en B2A, voir orchestrator/persistence.js) — cette valeur
-// n'est utilisee que par migrateToV2 elle-meme et par ses tests directs,
-// jamais par teamService.init() dans ce lot (voir HIST-V1B2 FINAL DESIGN
-// FIX1, section 1 : le bump reel de CURRENT_SCHEMA_VERSION et l'activation
-// de la retention en production doivent atterrir ensemble, en B2B).
-const HIST_V1B2_SCHEMA_VERSION = 2;
+// HIST-V1B2B : plafonds de retention AUTORITAIRES, partages a l'identique par
+// migrateToV2 (eviction historique, une fois) ET par la configuration reelle
+// de decisions.configureRetention (eviction en continu, voir createTeamService
+// plus bas) — UNE SEULE paire de constantes, jamais deux valeurs qui
+// pourraient un jour diverger entre migration et fonctionnement courant. Le
+// marqueur de version cible n'a plus besoin de sa propre constante ici :
+// persistence.CURRENT_SCHEMA_VERSION (importe directement, voir migrateToV2)
+// est desormais l'UNIQUE autorite — voir HIST-V1B2 FINAL DESIGN FIX1 section
+// 1 et le probleme de double-constante qu'il decrit pour stateValidator.js,
+// resolu ici de la meme facon : jamais une seconde valeur a maintenir.
 const HIST_V1B2_PER_PROJECT_CAP = 2000;
 const HIST_V1B2_SYSTEM_CAP = 500;
 
@@ -255,6 +257,49 @@ function createTeamService(deps) {
   let state = persistence.defaultState();
   const proposalsByProject = new Map(); // projectId -> { proposalId, projectId, goal, createdAt, value }
 
+  // HIST-V1B2B : active la retention par bucket en continu AVANT que init()
+  // ne puisse jamais s'executer (voir HIST-V1B2 FINAL DESIGN section 4) — il
+  // ne doit jamais exister de TeamService construit qui pretendrait operer
+  // sous schemaVersion 2 sans que la retention en continu soit deja active.
+  // `classify` ferme sur la variable `state` du closure, jamais une copie
+  // figee au moment de cet appel : init() la REASSIGNE plus tard (state =
+  // loaded), et chaque appel ulterieur de classify lit `state.runs` A JOUR —
+  // exactement le meme principe que le classify de migrateToV2 ci-dessous.
+  // Memes plafonds AUTORITAIRES que migrateToV2 (HIST_V1B2_PER_PROJECT_CAP/
+  // HIST_V1B2_SYSTEM_CAP, voir plus haut) : une seule paire de constantes,
+  // jamais deux valeurs qui pourraient un jour diverger entre migration et
+  // fonctionnement courant.
+  const retentionConfigured = decisions.configureRetention({
+    classify: (event) => eventAttribution.resolveEventProjectId(event, state.runs),
+    perProjectCap: HIST_V1B2_PER_PROJECT_CAP,
+    systemCap: HIST_V1B2_SYSTEM_CAP,
+    systemKey: decisionsRetention.SYSTEM_BUCKET,
+    // Accumule directement dans state.decisionsRetention — meme fonction de
+    // pliage (applyEvictionCounts) que migrateToV2, jamais une deuxieme
+    // implementation de "System vs projet" qui pourrait diverger. Le garde
+    // defensif sur `state.decisionsRetention` absent ne devrait jamais se
+    // declencher en pratique (persistence.defaultState()/migrateToV2 le
+    // posent tous deux avant qu'aucun evenement ne puisse etre journalise),
+    // mais protege quand meme contre un futur changement d'ordre dans
+    // init() qui logerait un evenement avant que l'un des deux n'ait eu
+    // lieu.
+    onEvicted: (bucketKey, count) => {
+      if (!state.decisionsRetention) state.decisionsRetention = { perProject: {}, system: { evictedCount: 0 } };
+      state.decisionsRetention = decisionsRetention.applyEvictionCounts(state.decisionsRetention, bucketKey, count);
+    },
+  });
+  if (!retentionConfigured) {
+    // Un plafond de production est TOUJOURS un entier litteral connu
+    // (HIST_V1B2_PER_PROJECT_CAP/HIST_V1B2_SYSTEM_CAP ci-dessus) : un rejet
+    // ici ne peut venir que d'un vrai defaut de programmation, jamais d'une
+    // donnee externe a tolerer. Echoue FORT et TOT, ici, avant meme que
+    // init() ne puisse jamais s'executer — jamais un TeamService qui
+    // limiterait silencieusement sa retention a "desactivee".
+    throw new Error(
+      "HIST-V1B2B : configuration de retention invalide au demarrage — refus de construire TeamService sans retention V2 active."
+    );
+  }
+
   // Point d'integration avec le verrou busy.claude/busy.codex DEJA utilise
   // par le chat et l'orchestration maitre/esclave : le dispatcher ne demarre
   // jamais un agent Equipe pour un provider que ce verrou dit occupe (voir
@@ -306,6 +351,17 @@ function createTeamService(deps) {
     state = loaded;
     decisions.loadEvents(state.decisions);
 
+    // HIST-V1B2B : migration V1->V2 — AVANT toute validation/reconciliation
+    // (voir HIST-V1B2 FINAL DESIGN section 4) : classifie et evince la
+    // TOTALITE de l'historique restaure exactement tel qu'il etait, avant
+    // qu'un nouvel evenement de CE redemarrage (quarantaine, reconciliation)
+    // ne commence a s'accumuler. La retention en continu est deja active a
+    // ce stade (voir createTeamService, configuree a la CONSTRUCTION, avant
+    // meme cet appel a init()) — aucune fenetre ou un evenement V2 pourrait
+    // etre journalise/persiste sans retention active. no-op idempotent si
+    // l'etat est deja V2 (voir migrateToV2 plus bas).
+    const migration = migrateToV2();
+
     // SEC-P0.6A : validation STRUCTURELLE de l'etat restaure — AVANT toute
     // reconciliation de statut ou planification (voir applyStateValidation
     // plus bas). Une tache/agent/run structurellement invalide (forme, enum,
@@ -315,6 +371,12 @@ function createTeamService(deps) {
       stateValidator.validateState(state, {
         activeRunStatuses: ACTIVE_RUN_STATUSES,
         terminalRunStatuses: TERMINAL_RUN_STATUSES,
+        // HIST-V1B2B : autorite UNIQUE (voir HIST-V1B2 FINAL DESIGN section
+        // 1) — jamais laisser stateValidator deriver sa propre valeur par
+        // defaut pour cet appel reel, exactement comme activeRunStatuses/
+        // terminalRunStatuses ci-dessus ne sont jamais laisses a leurs
+        // valeurs par defaut ici.
+        currentSchemaVersion: persistence.CURRENT_SCHEMA_VERSION,
       })
     );
 
@@ -387,7 +449,14 @@ function createTeamService(deps) {
         }
       }
     }
-    if (recovered || reconciled.length || integrationReconciled.length) persistNow();
+    // HIST-V1B2B : migration.applied ajoute a la condition — un redemarrage
+    // qui n'a RIEN d'autre a reconcilier doit quand meme persister si la
+    // migration a reellement eu lieu (jamais laisser un schemaVersion=2 et
+    // des compteurs deja calcules en memoire sans jamais les ecrire, voir
+    // HIST-V1B2 FINAL DESIGN section 4 : une seule ecriture atomique en fin
+    // d'init() couvre migration + validation + reconciliation ensemble,
+    // jamais une persistance separee au milieu de la migration).
+    if (recovered || reconciled.length || integrationReconciled.length || migration.applied) persistNow();
   }
 
   // SEC-P0.6A : applique les consequences d'un verdict de
@@ -461,28 +530,32 @@ function createTeamService(deps) {
     }
   }
 
-  // HIST-V1B2A : migration V1 -> V2 (classification historique des
+  // HIST-V1B2B : migration V1 -> V2 (classification historique des
   // decisions[] existantes + application immediate de la retention par
-  // bucket, voir HIST-V1B2 FINAL DESIGN section 4, Option A). Implementee
-  // et testable DIRECTEMENT par les tests, mais volontairement PAS appelee
-  // depuis init() ci-dessus dans ce lot (B2A) — voir HIST-V1B2 FINAL DESIGN
-  // FIX1 section 1 : bumper CURRENT_SCHEMA_VERSION sans que la retention en
-  // continu soit deja active en production laisserait une fenetre ou un
-  // fichier V2 pourrait ne plus etre applique correctement ; le bump reel
-  // (persistence.CURRENT_SCHEMA_VERSION) et l'activation de
-  // decisions.configureRetention en production doivent atterrir ENSEMBLE,
-  // dans le meme commit futur (B2B) — jamais celui-ci separement.
+  // bucket, voir HIST-V1B2 FINAL DESIGN section 4, Option A). Desormais
+  // reellement appelee depuis init() ci-dessus, dans le meme commit qui
+  // active decisions.configureRetention en production (voir
+  // createTeamService plus bas) — exactement l'atterrissage ENSEMBLE exige
+  // par HIST-V1B2 FINAL DESIGN FIX1 section 1, jamais l'un sans l'autre.
   //
   // Mute `state` EN PLACE (memes garanties que le reste de ce fichier) et
-  // renvoie un resume pour les tests ; n'appelle JAMAIS persistNow()
-  // elle-meme (decider QUAND persister reste a l'appelant — init() en B2B,
-  // directement le test en B2A).
+  // renvoie un resume ; n'appelle JAMAIS persistNow() elle-meme (decider
+  // QUAND persister reste a l'appelant — init(), une seule fois a la fin,
+  // voir HIST-V1B2 FINAL DESIGN section 4 : jamais de persistance separee au
+  // milieu de la migration).
   //
   // Idempotente sous sa propre garde de schemaVersion : un second appel une
-  // fois state.schemaVersion >= HIST_V1B2_SCHEMA_VERSION est un no-op
-  // immediat, jamais une double eviction/double comptage.
+  // fois state.schemaVersion >= persistence.CURRENT_SCHEMA_VERSION est un
+  // no-op immediat, jamais une double eviction/double comptage — verifie
+  // AVANT tout calcul (computeEviction n'est meme pas appelee), donc AUCUNE
+  // mutation partielle possible meme si computeEviction levait
+  // InvalidRetentionCapError (ne devrait jamais arriver ici : les plafonds
+  // sont des litteraux connus, voir HIST_V1B2_PER_PROJECT_CAP/
+  // HIST_V1B2_SYSTEM_CAP plus haut, jamais mal formes) — calcul-d'abord/
+  // application-ensuite : rien n'est mute avant que computeEviction ait deja
+  // reussi.
   function migrateToV2() {
-    if (Number.isInteger(state.schemaVersion) && state.schemaVersion >= HIST_V1B2_SCHEMA_VERSION) {
+    if (Number.isInteger(state.schemaVersion) && state.schemaVersion >= persistence.CURRENT_SCHEMA_VERSION) {
       return { applied: false };
     }
 
@@ -495,30 +568,33 @@ function createTeamService(deps) {
     // System, jamais devine (DEFER BACKFILL, voir section 6) — accepte comme
     // perte d'information permanente.
     const classify = (event) => eventAttribution.resolveEventProjectId(event, state.runs);
+    // COMPUTE (pure, aucune mutation) — si ceci leve (plafond mal forme),
+    // rien n'a encore ete touche ni dans decisions.js ni dans state.
     const { evictedIds, evictedByBucket } = decisionsRetention.computeEviction(decisions.getEvents(), classify, {
       perProjectCap: HIST_V1B2_PER_PROJECT_CAP,
       systemCap: HIST_V1B2_SYSTEM_CAP,
       systemKey: decisionsRetention.SYSTEM_BUCKET,
     });
 
+    // APPLY — a partir d'ici, computeEviction a deja reussi ; tout ce qui
+    // suit est une simple ecriture de donnees deja validees, sans nouveau
+    // point de defaillance realiste.
     if (evictedIds.length) decisions.removeEvents(evictedIds);
 
     // Compteurs EXACTS (jamais re-derivables depuis decisions[] une fois
     // l'eviction faite, voir HIST-V1B2 FINAL DESIGN section 4) — repart
     // toujours d'un etat vierge : un fichier V1 n'a jamais porte
     // decisionsRetention avant cette migration (persistence.sanitizeState ne
-    // le synthetise jamais pour un fichier qui ne l'a pas, voir HIST-V1B2A).
-    const perProject = {};
-    let systemEvicted = 0;
+    // le synthetise jamais pour un fichier qui ne l'a pas). Meme fonction de
+    // pliage (applyEvictionCounts) que le callback onEvicted de la retention
+    // en continu (voir createTeamService) — une seule implementation de
+    // "System vs projet", jamais deux qui pourraient diverger.
+    let retention = { perProject: {}, system: { evictedCount: 0 } };
     for (const [bucketKey, count] of evictedByBucket) {
-      if (bucketKey === decisionsRetention.SYSTEM_BUCKET) {
-        systemEvicted += count;
-      } else {
-        perProject[bucketKey] = { evictedCount: count };
-      }
+      retention = decisionsRetention.applyEvictionCounts(retention, bucketKey, count);
     }
-    state.decisionsRetention = { perProject, system: { evictedCount: systemEvicted } };
-    state.schemaVersion = HIST_V1B2_SCHEMA_VERSION;
+    state.decisionsRetention = retention;
+    state.schemaVersion = persistence.CURRENT_SCHEMA_VERSION;
 
     return { applied: true, evictedIds: evictedIds.slice(), evictedByBucket: new Map(evictedByBucket) };
   }
@@ -3241,10 +3317,9 @@ function createTeamService(deps) {
     _dispatcher: dispatcher,
     _attemptIntegrations: attemptIntegrations,
     _canIntegrateTask: canIntegrateTask,
-    // HIST-V1B2A : migration V1->V2, appelable DIRECTEMENT par les tests
-    // uniquement — jamais invoquee par init() ni par aucun chemin de
-    // production dans ce lot (voir migrateToV2 ci-dessus et HIST-V1B2 FINAL
-    // DESIGN FIX1 section 1).
+    // HIST-V1B2B : migration V1->V2 — desormais appelee pour de vrai par
+    // init() ci-dessus ; reste aussi exposee ici pour l'inspection/l'appel
+    // direct dans les tests (voir migrateToV2 ci-dessus).
     _migrateToV2: migrateToV2,
     // Introspection directe de l'etat interne, reservee aux tests (meme
     // principe que _dispatcher ci-dessus) — necessaire pour verifier

@@ -119,16 +119,16 @@ test("un crash simule entre l'ecriture du temporaire et le rename ne corrompt ja
   }
 });
 
-// --- HIST-V1B2A : decisionsRetention (infrastructure preparatoire, V1 encore actif) ---
+// --- HIST-V1B2B : decisionsRetention (V2 active en production) -------------
 
-test("HIST-V1B2A : CURRENT_SCHEMA_VERSION reste 1 (B2A n'active jamais V2)", () => {
-  assert.equal(CURRENT_SCHEMA_VERSION, 1);
+test("HIST-V1B2B : CURRENT_SCHEMA_VERSION === 2 (autorite unique, voir aussi stateValidator)", () => {
+  assert.equal(CURRENT_SCHEMA_VERSION, 2);
 });
 
-test("HIST-V1B2A : defaultState() reste V1 et ne porte aucun decisionsRetention", () => {
+test("HIST-V1B2B : defaultState() est V2 des la premiere installation, avec la forme decisionsRetention approuvee", () => {
   const state = defaultState();
-  assert.equal(state.schemaVersion, 1);
-  assert.equal("decisionsRetention" in state, false);
+  assert.equal(state.schemaVersion, 2);
+  assert.deepEqual(state.decisionsRetention, { perProject: {}, system: { evictedCount: 0 } });
 });
 
 test("sanitizeRetention : forme valide preservee telle quelle", () => {
@@ -183,13 +183,17 @@ test("sanitizeState : decisionsRetention ABSENT du fichier reste absent du resul
   assert.equal("decisionsRetention" in sanitized, false);
 });
 
-test("HIST-V1B2A : un aller-retour save/load d'un etat V1 ordinaire ne gagne jamais de decisionsRetention", () => {
+test("HIST-V1B2B : un aller-retour save/load d'un VRAI etat V1 (anterieur a B2B, construit explicitement) ne gagne jamais de decisionsRetention", () => {
   const file = tempFile();
   try {
-    saveState({ ...defaultState(), agents: [{ id: "a1" }] }, file);
+    // Construit a la main (jamais via defaultState(), qui est desormais V2)
+    // exactement la forme qu'un fichier ecrit par du code anterieur a B2B
+    // aurait reellement : schemaVersion 1, aucune trace de decisionsRetention.
+    const legacyV1State = { schemaVersion: 1, projects: [], agents: [{ id: "a1" }], tasks: [], runs: [], reviews: [], decisions: [] };
+    saveState(legacyV1State, file);
     const { state } = loadState(file);
-    assert.equal("decisionsRetention" in state, false);
-    assert.equal(state.schemaVersion, 1);
+    assert.equal("decisionsRetention" in state, false, "un vrai fichier V1 ne doit jamais gagner decisionsRetention hors migration explicite");
+    assert.equal(state.schemaVersion, 1, "sanitizeState ne bumpe jamais schemaVersion lui-meme -- seul migrateToV2 le fait");
   } finally {
     cleanup(file);
   }

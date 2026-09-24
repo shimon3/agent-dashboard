@@ -30,8 +30,21 @@
 const taskManager = require("./taskManager");
 const agentModel = require("./agentModel");
 const projectContext = require("./projectContext");
+const persistence = require("./persistence");
 
-const CURRENT_SCHEMA_VERSION = 1;
+// HIST-V1B2B : n'est PLUS une valeur independante — persistence.js est
+// desormais l'AUTORITE UNIQUE pour la version de schema courante dans tout
+// le depot (voir HIST-V1B2 FINAL DESIGN section 1 : la revue independante de
+// B2A avait prouve qu'une seconde constante maintenue a la main ici pouvait
+// silencieusement diverger de celle de persistence.js, faisant passer un
+// etat V2 fraichement migre pour "legacy"). persistence.js n'a AUCUNE
+// dependance vers ce module (aucun cycle possible, verifie) : deriver la
+// valeur ici plutot que de la dupliquer garantit qu'un futur bump de schema
+// (3, 4, ...) ne touche plus jamais qu'UNE seule ligne, dans persistence.js.
+// Reste exportee sous le meme nom pour compatibilite (rien d'autre dans le
+// depot ne la consomme aujourd'hui, mais rien n'empeche que ce soit le cas
+// demain).
+const CURRENT_SCHEMA_VERSION = persistence.CURRENT_SCHEMA_VERSION;
 
 const REASON_CODES = Object.freeze({
   SCHEMA_INVALID: "STATE_SCHEMA_INVALID",
@@ -310,6 +323,13 @@ function validateGraph(runs, tasks, agents) {
 function validateState(state, options = {}) {
   const activeRunStatuses = options.activeRunStatuses || DEFAULT_ACTIVE_RUN_STATUSES;
   const terminalRunStatuses = options.terminalRunStatuses || DEFAULT_TERMINAL_RUN_STATUSES;
+  // HIST-V1B2B : meme principe que activeRunStatuses/terminalRunStatuses
+  // ci-dessus — teamService.js passe sa VRAIE valeur vivante
+  // (persistence.CURRENT_SCHEMA_VERSION) a son unique appel reel ; ce defaut
+  // (deja lui-meme derive de persistence.js, jamais une constante
+  // independante) ne sert qu'aux appels directs de ce module (tests en
+  // isolation).
+  const currentSchemaVersion = Number.isInteger(options.currentSchemaVersion) ? options.currentSchemaVersion : CURRENT_SCHEMA_VERSION;
 
   const runs = Array.isArray(state.runs) ? state.runs : [];
   const tasks = Array.isArray(state.tasks) ? state.tasks : [];
@@ -318,9 +338,9 @@ function validateState(state, options = {}) {
 
   // 0 = jamais ecrit par une version qui posait ce marqueur (voir
   // persistence.sanitizeState) : traite comme "legacy", jamais comme
-  // CURRENT_SCHEMA_VERSION par defaut.
+  // currentSchemaVersion par defaut.
   const schemaVersion = Number.isInteger(state.schemaVersion) ? state.schemaVersion : 0;
-  const legacy = schemaVersion !== CURRENT_SCHEMA_VERSION;
+  const legacy = schemaVersion !== currentSchemaVersion;
 
   const invalidRuns = new Map(); // objet run (reference) -> issue
   const invalidTasks = new Map();

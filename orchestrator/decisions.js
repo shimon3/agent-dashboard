@@ -10,24 +10,15 @@ const decisionsRetention = require("./decisionsRetention");
 
 const MAX_EVENTS = 2000;
 
-// HIST-V1B2A : garde-fou ABSOLU, independant de configureRetention —
-// jamais le mecanisme d'application de la retention par bucket (qui reste
-// enforceRetentionSync ci-dessous), seulement un filet de derniere ligne si
-// celui-ci echouait a contenir la taille reelle malgre lui (ex. classify
-// systematiquement faux mais jamais lui-meme en exception, voir plus bas).
-// Tres au-dessus de la somme realiste des plafonds par bucket : ne doit
-// normalement jamais se declencher.
-const RETENTION_HARD_CEILING = 20000;
-
 let events = [];
 const listeners = new Set();
 
-// HIST-V1B2A : configuration OPTIONNELLE de la retention par bucket —
-// jamais active tant que createTeamService() ne l'appelle pas explicitement
-// (voir teamService.js, PAS encore fait en B2A). Tant que `retentionConfig`
-// est null, logEvent garde EXACTEMENT son comportement historique
-// (MAX_EVENTS global, voir plus bas) : aucun changement de comportement pour
-// un vrai fichier V1 tant que B2B n'active pas ceci.
+// HIST-V1B2B : configuration de la retention par bucket — activee pour de
+// vrai par createTeamService() a la construction (voir teamService.js).
+// Reste OPTIONNELLE au niveau de ce module (jamais un require d'un plafond
+// en dur ici) : tant que `retentionConfig` est null (jamais appelee, ou
+// tests en isolation), logEvent garde son comportement legacy MAX_EVENTS
+// global inchange, exactement comme avant B2B.
 let retentionConfig = null;
 
 // Erreur DISTINCTE et nommee (jamais une Error generique) pour qu'un echec
@@ -45,10 +36,16 @@ class RetentionInvariantError extends Error {
 }
 
 // `config` attendu : { classify, perProjectCap, systemCap, systemKey,
-// onEvicted }. Une configuration incomplete/mal formee est REFUSEE
-// (retentionConfig retombe a null, comportement legacy inchange) plutot que
-// d'activer une application partielle/silencieusement cassee de la
-// retention.
+// onEvicted }. Une configuration incomplete/mal formee est REFUSEE : renvoie
+// `false` et NE TOUCHE JAMAIS a une configuration deja active/valide (une
+// configuration invalide qui remplacerait silencieusement une configuration
+// qui fonctionnait serait exactement la desactivation silencieuse de la
+// retention que HIST-V1B2 FINAL DESIGN interdit) — jamais une reinitialisation
+// implicite a null en cas de rejet. C'est a l'APPELANT (voir
+// createTeamService, le seul point de production qui appelle ceci) de
+// traiter `false` comme fatal : un plafond de production est TOUJOURS un
+// entier litteral connu (2000/500), donc un rejet ici ne peut venir que d'un
+// vrai defaut de programmation, jamais d'une donnee externe a tolerer.
 function configureRetention(config) {
   const valid =
     !!config &&
@@ -56,8 +53,10 @@ function configureRetention(config) {
     Number.isInteger(config.perProjectCap) &&
     config.perProjectCap >= 0 &&
     Number.isInteger(config.systemCap) &&
-    config.systemCap >= 0;
-  retentionConfig = valid ? config : null;
+    config.systemCap >= 0 &&
+    (config.systemKey === undefined || (typeof config.systemKey === "string" && config.systemKey.length > 0));
+  if (valid) retentionConfig = config;
+  return valid;
 }
 
 // Applique la retention par bucket de facon SYNCHRONE, AVANT toute
@@ -65,10 +64,13 @@ function configureRetention(config) {
 // lui-meme (best-effort, exceptions avalees, donc inadapte a l'application
 // d'un invariant d'etat persiste, voir HIST-V1B2 FINAL DESIGN FIX1 section
 // 3). N'est appelee que si retentionConfig est deja valide (voir
-// configureRetention) : aucun try/catch ici delibermeent — computeEviction
-// et resolveEventProjectId sont concus pour etre TOTAUX (jamais
-// d'exception, voir leurs propres entetes), donc un echec ici serait un
-// vrai defaut de programmation, jamais un cas attendu a masquer.
+// configureRetention) : aucun try/catch ici deliberement — resolveEventProjectId
+// reste TOTAL (jamais d'exception, voir eventAttribution.js), et
+// computeEviction ne peut lever QUE InvalidRetentionCapError pour un plafond
+// mal forme (voir decisionsRetention.js) — impossible ici puisque
+// configureRetention a deja valide perProjectCap/systemCap avant d'accepter
+// cette config ; si cela se produisait quand meme, ce serait un vrai defaut
+// de programmation qui doit remonter fort, jamais un cas a masquer.
 function enforceRetentionSync() {
   const { classify, perProjectCap, systemCap, systemKey = decisionsRetention.SYSTEM_BUCKET, onEvicted } = retentionConfig;
   const { evictedIds, evictedByBucket } = decisionsRetention.computeEviction(events, classify, {
@@ -96,13 +98,14 @@ function enforceRetentionSync() {
       if (typeof onEvicted === "function") onEvicted(bucketKey, count);
     }
   }
-
-  // Garde-fou absolu (voir RETENTION_HARD_CEILING) : reduction brutale par
-  // ordre physique global, jamais un remplacement de la retention par
-  // bucket ci-dessus — ne doit normalement jamais s'executer.
-  if (events.length > RETENTION_HARD_CEILING) {
-    events = events.slice(events.length - RETENTION_HARD_CEILING);
-  }
+  // HIST-V1B2B : aucun plafond global apres ceci (voir HIST-V1B2 FINAL
+  // DESIGN section 3) — un ancien garde-fou fixe (RETENTION_HARD_CEILING)
+  // a ete retire deliberement : au-dela d'environ 10 projets actifs a
+  // 2000 chacun, un tel plafond global aurait fini par evincer par ordre
+  // physique GLOBAL, ignorant les buckets, recreant exactement l'iniquite
+  // inter-projets que la retention par bucket existe pour eliminer. Seuls
+  // les plafonds par bucket ci-dessus font foi ; aucun remplacement par un
+  // autre nombre arbitraire.
 }
 
 function onEvent(fn) {
@@ -173,8 +176,21 @@ function getEvents(runId) {
 // Reprend le journal persiste au demarrage (voir persistence.js). Ne
 // diffuse rien aux abonnes : ce n'est pas un nouvel evenement, juste un
 // rechargement d'etat.
+//
+// HIST-V1B2B : NE tronque PLUS a MAX_EVENTS (ce plafond global n'a de sens
+// que pour l'ancien comportement non configure — voir logEvent). Un etat V2
+// legitime peut porter LEGITIMEMENT plus de MAX_EVENTS decisions au total
+// (plusieurs buckets de projet a leur propre plafond de 2000 chacun, plus
+// System a 500) : tronquer ici par ordre physique GLOBAL detruirait de
+// l'historique valide au hasard des buckets a chaque redemarrage, exactement
+// l'iniquite que la retention par bucket existe pour eliminer (voir
+// HIST-V1B2 FINAL DESIGN section 4). Ce module n'a pas besoin de re-imposer
+// un plafond au chargement : qui a ECRIT ce tableau (l'ancien code global,
+// ou migrateToV2/enforceRetentionSync) l'a deja borne correctement.
+// `.slice()` (sans argument) copie le tableau recu sans jamais le muter,
+// exactement comme avant.
 function loadEvents(persisted) {
-  events = Array.isArray(persisted) ? persisted.slice(-MAX_EVENTS) : [];
+  events = Array.isArray(persisted) ? persisted.slice() : [];
 }
 
 // Reserve aux tests : repart d'un journal vierge entre deux cas. Reinitialise
@@ -196,11 +212,11 @@ module.exports = {
   onEvent,
   clearAll,
   MAX_EVENTS,
-  // HIST-V1B2A : infrastructure de retention preparatoire — removeEvents et
-  // configureRetention sont testables directement, mais AUCUN appelant de
-  // production (createTeamService en B2A) n'invoque encore configureRetention
-  // : tant qu'elle n'est pas appelee, logEvent garde son comportement
-  // MAX_EVENTS historique inchange.
+  // HIST-V1B2B : configureRetention est desormais appelee pour de vrai par
+  // createTeamService() a la construction (voir teamService.js) — reste
+  // testable directement ici (retentionConfig retombe au comportement
+  // MAX_EVENTS historique tant qu'elle n'a jamais ete appelee avec succes,
+  // ex. dans les tests en isolation de ce module).
   removeEvents,
   configureRetention,
   RetentionInvariantError,

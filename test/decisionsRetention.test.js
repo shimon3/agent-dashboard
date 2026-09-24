@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { computeEviction, resolveBucketKey, SYSTEM_BUCKET } = require("../orchestrator/decisionsRetention");
+const { computeEviction, resolveBucketKey, applyEvictionCounts, SYSTEM_BUCKET, InvalidRetentionCapError } = require("../orchestrator/decisionsRetention");
 
 function ev(id, bucket, time) {
   // `bucket` est une propriete de test arbitraire, jamais lue directement
@@ -147,11 +147,70 @@ test("computeEviction : classify absent/non-fonction -> tout retombe sur System"
   assert.equal(evictedByBucket.get(SYSTEM_BUCKET), 1);
 });
 
-test("computeEviction : plafond non exploitable (absent/negatif/non entier) -> jamais d'eviction pour ce bucket", () => {
-  const events = [ev("e1", "p1"), ev("e2", "p1"), ev("e3", "p1")];
-  const { evictedIds, evictedByBucket } = computeEviction(events, byBucketProp, { perProjectCap: -1, systemCap: 5 });
-  assert.deepEqual(evictedIds, []);
-  assert.equal(evictedByBucket.size, 0);
+// --- HIST-V1B2B : plafond mal forme -> echec FORT, jamais "aucune eviction" -
+
+const MALFORMED_CAPS = [
+  { label: "negatif", value: -1 },
+  { label: "fractionnaire", value: 2000.5 },
+  { label: "NaN", value: NaN },
+  { label: "Infinity", value: Infinity },
+  { label: "-Infinity", value: -Infinity },
+  { label: 'chaine "2000"', value: "2000" },
+  { label: "null", value: null },
+  { label: "undefined", value: undefined },
+];
+
+for (const { label, value } of MALFORMED_CAPS) {
+  test(`computeEviction : perProjectCap malforme (${label}) leve InvalidRetentionCapError, jamais interprete comme illimite`, () => {
+    const events = [ev("e1", "p1"), ev("e2", "p1"), ev("e3", "p1")];
+    assert.throws(() => computeEviction(events, byBucketProp, { perProjectCap: value, systemCap: 500 }), InvalidRetentionCapError);
+  });
+
+  test(`computeEviction : systemCap malforme (${label}) leve InvalidRetentionCapError, jamais interprete comme illimite`, () => {
+    const events = [ev("e1", null), ev("e2", null)];
+    assert.throws(() => computeEviction(events, byBucketProp, { perProjectCap: 2000, systemCap: value }), InvalidRetentionCapError);
+  });
+}
+
+test("computeEviction : plafond manquant (cle absente de options) leve InvalidRetentionCapError", () => {
+  assert.throws(() => computeEviction([ev("e1", "p1")], byBucketProp, { systemCap: 500 }), InvalidRetentionCapError);
+  assert.throws(() => computeEviction([ev("e1", null)], byBucketProp, { perProjectCap: 2000 }), InvalidRetentionCapError);
+});
+
+test("computeEviction : plafond mal forme est valide INCONDITIONNELLEMENT, meme avec un tableau vide (echoue tot, pas seulement quand ca aurait compte)", () => {
+  assert.throws(() => computeEviction([], byBucketProp, { perProjectCap: NaN, systemCap: 500 }), InvalidRetentionCapError);
+});
+
+test("computeEviction : plafonds valides (0) -> jamais confondu avec un plafond malforme (0 est un entier non-negatif exploitable)", () => {
+  // Cas limite deliberement distinct des cas malformes ci-dessus : 0 EST un
+  // plafond exploitable (aucune tolerance), jamais rejete comme "invalide".
+  const events = [ev("e1", "p1")];
+  const { evictedIds } = computeEviction(events, byBucketProp, { perProjectCap: 0, systemCap: 0 });
+  assert.deepEqual(evictedIds, ["e1"]);
+});
+
+test("InvalidRetentionCapError est une erreur nommee distincte (jamais une Error generique, jamais confondue avec RetentionInvariantError)", () => {
+  const err = new InvalidRetentionCapError("message de test");
+  assert.ok(err instanceof Error);
+  assert.equal(err.name, "InvalidRetentionCapError");
+});
+
+// --- HIST-V1B2B : applyEvictionCounts (partage migrateToV2 / onEvicted) ----
+
+test("applyEvictionCounts : plie une eviction System dans un objet retention, sans jamais muter l'original", () => {
+  const original = { perProject: {}, system: { evictedCount: 5 } };
+  const updated = applyEvictionCounts(original, SYSTEM_BUCKET, 3);
+  assert.deepEqual(updated, { perProject: {}, system: { evictedCount: 8 } });
+  assert.deepEqual(original, { perProject: {}, system: { evictedCount: 5 } }, "l'objet d'origine ne doit jamais etre mute");
+});
+
+test("applyEvictionCounts : plie une eviction de projet, cree l'entree si absente, preserve les autres projets", () => {
+  const original = { perProject: { projA: { evictedCount: 10 } }, system: { evictedCount: 0 } };
+  const afterA = applyEvictionCounts(original, "projA", 5);
+  assert.deepEqual(afterA.perProject, { projA: { evictedCount: 15 } });
+
+  const afterB = applyEvictionCounts(afterA, "projB", 2);
+  assert.deepEqual(afterB.perProject, { projA: { evictedCount: 15 }, projB: { evictedCount: 2 } }, "projA doit rester intact quand projB est plie a son tour");
 });
 
 test("resolveBucketKey : expose la meme regle de repli System que computeEviction, pour reutilisation (voir decisions.js)", () => {

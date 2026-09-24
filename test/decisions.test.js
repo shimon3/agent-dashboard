@@ -273,3 +273,68 @@ test("clearAll reinitialise retentionConfig : une configuration ne fuite jamais 
   // legacy MAX_EVENTS (2000) doit s'appliquer a la place.
   assert.equal(getEvents().length, MAX_EVENTS);
 });
+
+// --- HIST-V1B2B : configureRetention renvoie un booleen, protege une config valide ---
+
+test("configureRetention renvoie true sur acceptation, false sur rejet", () => {
+  assert.equal(configureRetention({ classify: byPayloadProject, perProjectCap: 2000, systemCap: 500 }), true);
+  clearAll();
+  assert.equal(configureRetention({ classify: byPayloadProject, perProjectCap: -1, systemCap: 500 }), false);
+});
+
+test("configureRetention : une configuration invalide NE REMPLACE JAMAIS une configuration deja active et valide", () => {
+  configureRetention({ classify: byPayloadProject, perProjectCap: 1, systemCap: 1 });
+  const rejected = configureRetention({ classify: "pas une fonction", perProjectCap: 2000, systemCap: 500 });
+  assert.equal(rejected, false);
+  // La configuration valide precedente (plafond 1) doit rester active — la
+  // preuve : logger 2 evenements du meme projet evince encore le PREMIER
+  // (plafond 1), exactement comme avant la tentative de rejet. Si le rejet
+  // avait silencieusement remis retentionConfig a null, le comportement
+  // legacy MAX_EVENTS (2000) s'appliquerait a la place et les DEUX
+  // survivraient.
+  const e1 = logEvent(null, "decision", { project: "p1" });
+  const e2 = logEvent(null, "decision", { project: "p1" });
+  assert.deepEqual(
+    getEvents().map((e) => e.id),
+    [e2.id]
+  );
+});
+
+test("configureRetention : systemKey mal forme (non-chaine ou chaine vide) est rejete", () => {
+  assert.equal(configureRetention({ classify: byPayloadProject, perProjectCap: 2000, systemCap: 500, systemKey: 123 }), false);
+  assert.equal(configureRetention({ classify: byPayloadProject, perProjectCap: 2000, systemCap: 500, systemKey: "" }), false);
+  assert.equal(configureRetention({ classify: byPayloadProject, perProjectCap: 2000, systemCap: 500, systemKey: "sys" }), true);
+});
+
+// --- HIST-V1B2B : loadEvents ne tronque plus, aucun plafond global -----------
+
+test("loadEvents preserve la TOTALITE d'un historique V2 legitime au-dela de MAX_EVENTS (aucune troncature globale)", () => {
+  const big = [];
+  for (let i = 0; i < MAX_EVENTS + 500; i++) big.push({ id: `e${i}`, runId: null, time: i, type: "tick", payload: {} });
+  loadEvents(big);
+  assert.equal(getEvents().length, MAX_EVENTS + 500, "un etat V2 legitime peut depasser MAX_EVENTS ; loadEvents ne doit plus jamais le tronquer");
+  assert.equal(getEvents()[0].id, "e0", "le debut de l'historique ne doit jamais etre coupe par un plafond global au chargement");
+});
+
+test("loadEvents ne mute jamais le TABLEAU recu (copie defensive du conteneur, meme garantie qu'avant B2B)", () => {
+  const source = [{ id: "e1", runId: null, time: 1, type: "tick", payload: {} }];
+  loadEvents(source);
+  removeEvents(["e1"]); // mute le journal INTERNE (events), jamais `source` lui-meme
+  assert.equal(source.length, 1, "removeEvents/logEvent ne doivent jamais atteindre le tableau source d'origine, seulement la copie interne de loadEvents");
+  logEvent(null, "tick", {});
+  assert.equal(source.length, 1, "logEvent ne doit jamais pousser dans le tableau source d'origine non plus");
+});
+
+test("HIST-V1B2B : aucun plafond global — 10 projets a 2000 chacun plus System a 500 (20 500 au total) coexistent sans eviction croisee", () => {
+  const classify = (event) => (event.payload.project === undefined ? null : event.payload.project);
+  configureRetention({ classify, perProjectCap: 2000, systemCap: 500 });
+  for (let p = 0; p < 10; p++) {
+    for (let i = 0; i < 2000; i++) logEvent(null, "tick", { project: `proj-${p}`, i });
+  }
+  for (let i = 0; i < 500; i++) logEvent(null, "tick", { i });
+  assert.equal(getEvents().length, 20500, "10 x 2000 + 500 = 20500 evenements legitimes doivent tous survivre, sans plafond global");
+  for (let p = 0; p < 10; p++) {
+    assert.equal(getEvents().filter((e) => e.payload.project === `proj-${p}`).length, 2000, `proj-${p} doit conserver exactement ses 2000 evenements`);
+  }
+  assert.equal(getEvents().filter((e) => e.payload.project === undefined).length, 500);
+});
