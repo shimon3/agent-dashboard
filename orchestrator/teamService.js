@@ -266,6 +266,25 @@ function createTeamService(deps) {
     }
   }
 
+  // HIST-V1B1 : regroupe une liste de taskId (potentiellement issues de
+  // PLUSIEURS runs/projets differents, voir reconcileAfterRestart ci-dessous)
+  // par leur runId reel — jamais un seul evenement generique melangeant des
+  // taches de runs distincts, qui ne serait par construction jamais
+  // attribuable a un projet (voir orchestrator/eventAttribution.js). Une
+  // tache dont le runId ne resout pas (ne devrait jamais arriver a ce stade,
+  // voir validateTaskShape) est simplement exclue du regroupement, jamais
+  // placee dans un groupe devine.
+  function groupTaskIdsByRunId(taskIds) {
+    const byRunId = new Map();
+    for (const taskId of taskIds) {
+      const task = findTask(taskId);
+      if (!task || typeof task.runId !== "string" || !task.runId) continue;
+      if (!byRunId.has(task.runId)) byRunId.set(task.runId, []);
+      byRunId.get(task.runId).push(taskId);
+    }
+    return byRunId;
+  }
+
   // Appelee une fois au demarrage du serveur (voir server.js) : recharge
   // l'etat, et ne laisse JAMAIS une tache "working"/"review" fantome depuis
   // un serveur precedent (aucun processus CLI n'est plus reellement en vie).
@@ -299,8 +318,21 @@ function createTeamService(deps) {
       logDebug("error", `Etat Equipe illisible, mis de cote (${corruptPath}) : redemarrage a vide.`);
     }
     if (reconciled.length) {
-      decisions.logEvent(null, "run_interrupted", { taskIds: reconciled, reason: "redemarrage du serveur" });
       logDebug("info", `${reconciled.length} tache(s) Equipe reconciliee(s) apres redemarrage (etaient en cours).`);
+
+      // HIST-V1B1 : un evenement "run_interrupted" PAR run reellement
+      // affecte (jamais un seul evenement generique runId=null melangeant
+      // des taches de runs/projets potentiellement differents) — chaque
+      // evenement porte le VRAI runId concerne, donc reste resolvable vers
+      // son projectId via orchestrator/eventAttribution.js (runId ->
+      // run.projectId), jamais un evenement non attribuable par construction
+      // alors que l'information etait deja disponible. Meme forme de
+      // payload que l'autre emetteur reel de "run_interrupted" (arret manuel
+      // via stopRun, voir plus bas : { reason, tasksInterrupted }).
+      const reconciledByRun = groupTaskIdsByRunId(reconciled);
+      for (const [runId, taskIds] of reconciledByRun) {
+        decisions.logEvent(runId, "run_interrupted", { reason: "redemarrage du serveur", tasksInterrupted: taskIds });
+      }
 
       // Choix DELIBEREMENT conservateur (voir le plan, section 5) : on
       // CONSTATE seulement l'etat du run apres coup (le regler a un statut
@@ -308,20 +340,22 @@ function createTeamService(deps) {
       // automatiquement scheduleReadyTasks ici — un redemarrage ne doit
       // jamais silencieusement reprendre des appels CLI reels (donc de la
       // consommation de tokens) sans action explicite de l'utilisateur.
-      const affectedRunIds = new Set(
-        reconciled.map((taskId) => findTask(taskId)?.runId).filter(Boolean)
-      );
-      for (const runId of affectedRunIds) maybeFinishRun(runId);
+      for (const runId of reconciledByRun.keys()) maybeFinishRun(runId);
     }
     if (integrationReconciled.length) {
-      decisions.logEvent(null, "integration_human_review", {
-        taskIds: integrationReconciled,
-        reason: "restart_during_integration",
-      });
       logDebug(
         "error",
         `${integrationReconciled.length} integration(s) Equipe interrompue(s) par un redemarrage (etat "integrating") : revue humaine requise.`
       );
+      // HIST-V1B1 : plus d'evenement generique "integration_human_review"
+      // (runId=null, jamais attribuable) ici — escalateToHumanReview(...)
+      // ci-dessous journalise DEJA, PAR RUN, un "run_needs_human_review"
+      // correctement rattache (voir sa propre implementation), ce qui rendait
+      // l'evenement generique a la fois non attribuable ET redondant.
+      // L'information reellement supplementaire qu'il portait (quelles
+      // taches precises, pour CE run) est desormais incluse dans la raison
+      // transmise a escalateToHumanReview, jamais perdue.
+      //
       // Meme choix conservateur que ci-dessus : jamais de nouvelle tentative
       // de cherry-pick automatique au redemarrage — juste escalader le(s)
       // run(s) concerne(s), toujours encore actifs a ce stade puisque
@@ -329,12 +363,15 @@ function createTeamService(deps) {
       // "integrating" en cours (voir maybeFinishRun, UNFINISHED_TASK_STATUSES
       // ne couvre pas ce champ — c'est integrationStatus qui bloquait deja
       // implicitement via la tache dependante encore "blocked"/"pending").
-      const integrationAffectedRunIds = new Set(
-        integrationReconciled.map((taskId) => findTask(taskId)?.runId).filter(Boolean)
-      );
-      for (const runId of integrationAffectedRunIds) {
+      const integrationReconciledByRun = groupTaskIdsByRunId(integrationReconciled);
+      for (const [runId, taskIds] of integrationReconciledByRun) {
         const run = findRun(runId);
-        if (run) escalateToHumanReview(run, "Integration interrompue par un redemarrage du serveur : verification manuelle requise avant toute reprise.");
+        if (run) {
+          escalateToHumanReview(
+            run,
+            `Integration interrompue par un redemarrage du serveur (tache(s) ${taskIds.join(", ")}) : verification manuelle requise avant toute reprise.`
+          );
+        }
       }
     }
     if (recovered || reconciled.length || integrationReconciled.length) persistNow();
@@ -505,7 +542,11 @@ function createTeamService(deps) {
 
     const validated = planValidator.validateTeamProposal(res.output, { maxAgents });
     if (!validated.ok) {
-      decisions.logEvent(null, "plan_rejected", { requestId, reason: validated.error });
+      // HIST-V1B1 : aucun run n'existe encore a ce stade (start() n'a pas
+      // ete appele) — projectId est deja connu (calcule ci-dessus), donc
+      // journalise explicitement dans le payload plutot que perdu (voir
+      // orchestrator/eventAttribution.js, PROJECT_SCOPED_WITHOUT_RUN).
+      decisions.logEvent(null, "plan_rejected", { requestId, reason: validated.error, projectId });
       throw apiError("INVALID_PLAN", validated.error);
     }
 
@@ -518,10 +559,14 @@ function createTeamService(deps) {
       value: validated.value,
     });
 
+    // HIST-V1B1 : aucun run n'existe encore (analyze() ne fait que produire
+    // une proposition) — projectId deja connu, transmis explicitement (voir
+    // orchestrator/eventAttribution.js, PROJECT_SCOPED_WITHOUT_RUN).
     decisions.logDecision(
       null,
       `Analyse terminee : complexite=${validated.value.complexity}, ${validated.value.agents.length} agent(s) propose(s), ${validated.value.tasks.length} tache(s).`,
-      "team_analysis"
+      "team_analysis",
+      { projectId }
     );
     broadcast({ type: "team-proposal", proposalId, proposal: validated.value, requestId });
 
@@ -575,10 +620,13 @@ function createTeamService(deps) {
         ...t,
         dependencies: t.dependencies.filter((depId) => !removedTaskIds.has(depId)),
       }));
+      // HIST-V1B1 : aucun run n'existe encore ; projectId deja connu (voir
+      // orchestrator/eventAttribution.js, PROJECT_SCOPED_WITHOUT_RUN).
       decisions.logDecision(
         null,
         `Proposition modifiee : agent "${agent.role}" retire (${removedTaskIds.size} tache(s) avec lui).`,
-        "team_proposal_edit"
+        "team_proposal_edit",
+        { projectId }
       );
     } else {
       if (typeof role === "string" && role.trim()) {
@@ -593,10 +641,12 @@ function createTeamService(deps) {
         if (!agentModel.isValidProvider(provider)) throw apiError("INVALID_PROVIDER", `Provider invalide: ${provider}`);
         agent.provider = provider;
       }
+      // HIST-V1B1 : idem, projectId deja connu.
       decisions.logDecision(
         null,
         `Proposition modifiee : agent mis a jour (${agent.role}, ${agent.provider}).`,
-        "team_proposal_edit"
+        "team_proposal_edit",
+        { projectId }
       );
     }
 

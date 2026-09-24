@@ -25,6 +25,51 @@ test("logDecision retombe sur la categorie 'info' par defaut", () => {
   assert.equal(entry.payload.category, "info");
 });
 
+// --- HIST-V1B1-FIX1 : extra ne peut JAMAIS ecraser message/category --------
+
+test("logDecision(extra) : projectId (champ reellement supplementaire) est preserve", () => {
+  const entry = logDecision("run-1", "Analyse terminee.", "team_analysis", { projectId: "proj-abc" });
+  assert.equal(entry.payload.projectId, "proj-abc");
+  assert.equal(entry.payload.message, "Analyse terminee.");
+  assert.equal(entry.payload.category, "team_analysis");
+});
+
+test("logDecision(extra) : extra.message ne peut jamais ecraser le message authentique", () => {
+  const entry = logDecision("run-1", "MESSAGE AUTHENTIQUE", "team_analysis", { message: "message forge" });
+  assert.equal(entry.payload.message, "MESSAGE AUTHENTIQUE", "le message transmis par l'appelant doit TOUJOURS gagner sur extra.message");
+});
+
+test("logDecision(extra) : extra.category ne peut jamais ecraser la categorie authentique", () => {
+  const entry = logDecision("run-1", "Message.", "categorie_authentique", { category: "categorie_forgee" });
+  assert.equal(entry.payload.category, "categorie_authentique", "la categorie transmise par l'appelant doit TOUJOURS gagner sur extra.category");
+});
+
+test("logDecision(extra) : meme un extra combinant projectId ET message/category forges ne laisse gagner que les champs authentiques", () => {
+  const entry = logDecision("run-1", "MESSAGE AUTHENTIQUE", "categorie_authentique", {
+    projectId: "proj-abc",
+    message: "message forge",
+    category: "categorie_forgee",
+  });
+  assert.deepEqual(entry.payload, {
+    projectId: "proj-abc",
+    message: "MESSAGE AUTHENTIQUE",
+    category: "categorie_authentique",
+  });
+});
+
+test("logDecision a 3 arguments (sans extra) : comportement strictement inchange", () => {
+  const entry = logDecision("run-1", "Message normal.", "categorie_normale");
+  assert.deepEqual(entry.payload, { message: "Message normal.", category: "categorie_normale" });
+});
+
+test("logDecision(extra) : un champ supplementaire arbitraire et inoffensif (contrat volontairement ouvert au-dela de projectId) est preserve", () => {
+  const entry = logDecision("run-1", "Message.", "categorie", { requestId: "req-123", note: "diagnostic" });
+  assert.equal(entry.payload.requestId, "req-123");
+  assert.equal(entry.payload.note, "diagnostic");
+  assert.equal(entry.payload.message, "Message.");
+  assert.equal(entry.payload.category, "categorie");
+});
+
 test("getEvents filtre par runId, ou renvoie tout si non precise", () => {
   logEvent("run-1", "task_started", {});
   logEvent("run-2", "task_started", {});

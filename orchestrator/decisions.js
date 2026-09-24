@@ -35,8 +35,25 @@ function logEvent(runId, type, payload) {
 // des charges) : meme mecanisme que logEvent, juste un type fixe + une forme
 // de payload stable ({message, category}) pour que l'UI n'ait qu'un seul
 // format a afficher.
-function logDecision(runId, message, category) {
-  return logEvent(runId, "decision", { message, category: category || "info" });
+//
+// HIST-V1B1 : `extra` (optionnel, retro-compatible) fusionne des champs
+// SUPPLEMENTAIRES dans ce meme payload — jamais un second format, jamais une
+// deuxieme fonction. Sert UNIQUEMENT a porter un projectId explicite pour
+// les rares decisions journalisees AVANT qu'un run existe (team_analysis,
+// team_proposal_edit — voir orchestrator/eventAttribution.js,
+// PROJECT_SCOPED_WITHOUT_RUN) ; tout appel existant a 3 arguments produit un
+// payload strictement identique a avant (message/category uniquement).
+//
+// HIST-V1B1-FIX1 (revue independante, defaut bloquant) : `extra` est etale
+// EN PREMIER, jamais en dernier — message/category restent TOUJOURS les
+// valeurs authentiques transmises par l'appelant de logDecision, jamais
+// ecrasables par un champ de meme nom glisse dans extra (par erreur ou
+// intentionnellement). Seuls des champs VRAIMENT supplementaires (ex.
+// projectId) peuvent survivre depuis extra ; message/category gagnent
+// TOUJOURS, sans exception, meme si un futur appelant passait extra =
+// { message: "...", category: "..." }.
+function logDecision(runId, message, category, extra) {
+  return logEvent(runId, "decision", { ...extra, message, category: category || "info" });
 }
 
 function getEvents(runId) {
