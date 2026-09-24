@@ -656,6 +656,9 @@ function connect() {
       case "config":
         document.getElementById("dirStatus").textContent = t("settings.activeFolderPrefix", { dir: msg.projectDir });
         applyConfigPayload(msg);
+        // HIST-V1D POST-CLOSE FIX : fire-and-forget, ne bloque jamais le
+        // traitement du message WS (voir refreshTimelineProjectsAfterWorkspaceSwitch).
+        refreshTimelineProjectsAfterWorkspaceSwitch();
         break;
       case "usage":
         renderUsage({ claude: msg.claude, codex: msg.codex });
@@ -2723,6 +2726,19 @@ let timelineError = null;
 // depend pas de la langue, seule sa presentation en depend.
 let timelineRequestToken = 0;
 
+// HIST-V1D POST-CLOSE FIX : autorite de fraicheur DEDIEE et UNIQUE pour
+// toute ecriture de timelineProjects — partagee par loadTimelineProjects()
+// ET refreshTimelineProjectsAfterWorkspaceSwitch() (voir plus bas).
+// Deliberement SEPAREE de timelineRequestToken : deux compteurs
+// independants protegeant le meme tableau permettaient a une reponse
+// /api/projects plus ancienne (issue de l'une des deux fonctions) d'ecraser
+// une reponse plus recente issue de l'autre, meme si timelineRequestToken
+// lui-meme n'avait pas change entre les deux (voir revue HIST-V1D
+// POST-CLOSE FIX — scenario A/B). timelineRequestToken garde son role
+// inchange : autorite de la SESSION de page (reset projet/kind,
+// preselection), pas de l'ecriture de ce tableau.
+let timelineProjectsFetchSeq = 0;
+
 // Appelee a chaque entree sur la page (voir le gestionnaire de clic sidebar
 // plus haut) — meme principe que refreshTeamHistory()/loadReports() : un
 // rafraichissement complet a chaque ouverture, jamais un etat qui resterait
@@ -2764,23 +2780,29 @@ async function initTimelineView() {
 // "loadTimelineProjects non protege").
 async function loadTimelineProjects(myToken) {
   if (timelineProjectPickerTrigger) timelineProjectPickerTrigger.disabled = true;
+  // HIST-V1D POST-CLOSE FIX : myFetchSeq (timelineProjectsFetchSeq, voir plus
+  // haut) protege specifiquement l'ecriture de timelineProjects, partagee
+  // avec refreshTimelineProjectsAfterWorkspaceSwitch() — myToken reste
+  // verifie plus bas, mais uniquement pour la session de page (rendu +
+  // preselection), jamais plus pour cette ecriture.
+  const myFetchSeq = ++timelineProjectsFetchSeq;
   let activeProjectId = null;
   try {
     const [projectsRes, stateRes] = await Promise.all([fetch("/api/projects"), fetch("/api/team/state")]);
     const projectsData = await projectsRes.json();
     if (!projectsData.ok) throw new Error(projectsData.message || "projects failed");
     const stateData = await stateRes.json();
-    if (myToken !== timelineRequestToken) return; // reponse perimee : jamais appliquee
+    if (myFetchSeq !== timelineProjectsFetchSeq) return; // reponse perimee (fetch /api/projects plus recent deja applique) : jamais appliquee
     timelineProjects = projectOptionsFromApiResponse(projectsData.projects);
     if (stateData.ok) activeProjectId = stateData.projectId || null;
   } catch (err) {
-    if (myToken !== timelineRequestToken) return; // reponse (ou echec) perime(e) : jamais applique(e)
+    if (myFetchSeq !== timelineProjectsFetchSeq) return; // reponse (ou echec) perime(e) : jamais applique(e)
     timelineProjects = [];
     showError(t("errors.projectsFailed"));
   } finally {
     if (timelineProjectPickerTrigger) timelineProjectPickerTrigger.disabled = false;
   }
-  if (myToken !== timelineRequestToken) return; // perime entre-temps : jamais de rendu/preselection
+  if (myToken !== timelineRequestToken) return; // session de page perimee entre-temps : jamais de rendu/preselection
   renderTimelineProjectMenu();
 
   // Preselection du projet ACTIF s'il figure dans la liste (voir HIST-V1D
@@ -2792,6 +2814,46 @@ async function loadTimelineProjects(myToken) {
     renderTimelineProjectPicker();
     renderTimelineEvents();
   }
+}
+
+// HIST-V1D POST-CLOSE FIX : reagit au broadcast WS "config" (changement de
+// workspace actif, voir case "config" plus bas dans le handler WS) quand
+// Timeline est deja ouverte — sans quoi le picker restait fige sur la liste
+// chargee a la derniere entree sur la page (voir diagnostic POST-V1D
+// PROJECT REGISTRY). Ne rafraichit QUE le menu des projets disponibles :
+// ne touche JAMAIS timelineSelectedProjectId/timelineSelectedKind/
+// timelineEvents/timelinePageInfo/timelineRequestToken — un changement de
+// workspace ailleurs dans l'appli ne doit jamais faire basculer
+// silencieusement ce que l'utilisateur consulte ici, ni interrompre un
+// "Charger plus" ou un filtre kind en cours (timelineRequestToken n'est ni
+// lu ni ecrit ici, donc totalement insensible a cette fonction). Jamais de
+// POST /api/config depuis Timeline.
+//
+// Partage timelineProjectsFetchSeq (voir plus haut) avec
+// loadTimelineProjects() : SEULE autorite de fraicheur pour toute ecriture
+// de timelineProjects — deux compteurs independants permettaient a une
+// reponse plus ancienne d'ecraser une reponse plus recente issue de
+// l'autre fonction (voir revue HIST-V1D POST-CLOSE FIX).
+async function refreshTimelineProjectsAfterWorkspaceSwitch() {
+  if (currentView !== "timeline") return;
+  const myFetchSeq = ++timelineProjectsFetchSeq;
+  try {
+    const res = await fetch("/api/projects");
+    const data = await res.json();
+    if (myFetchSeq !== timelineProjectsFetchSeq) return; // reponse perimee : jamais appliquee
+    if (!data.ok) throw new Error(data.message || "projects failed");
+    timelineProjects = projectOptionsFromApiResponse(data.projects);
+  } catch (err) {
+    if (myFetchSeq !== timelineProjectsFetchSeq) return; // reponse (ou echec) perime(e) : jamais applique(e)
+    // Echec silencieux : rafraichissement passif d'un picker deja
+    // fonctionnel — l'ancienne liste reste affichee telle quelle, jamais
+    // videe ni signalee par un toast (contrairement a l'echec initial de
+    // loadTimelineProjects, qui lui communique une absence totale de
+    // donnees a l'entree sur la page).
+    return;
+  }
+  renderTimelineProjectMenu();
+  renderTimelineProjectPicker();
 }
 
 function renderTimelineProjectMenu() {
