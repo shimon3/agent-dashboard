@@ -108,6 +108,13 @@
         <button type="button" class="nav-item" data-view="history">
           <span class="nav-icon" data-icon="clock"></span><span data-i18n="nav.history">History</span>
         </button>
+        <!-- Timeline (HIST-V1D) : journal complet des evenements d'UN
+             projet, pas necessairement le projet actif (voir view-timeline
+             plus bas + orchestrator/teamService.js:getProjectTimeline,
+             HIST-V1C). -->
+        <button type="button" class="nav-item" data-view="timeline">
+          <span class="nav-icon" data-icon="list"></span><span data-i18n="nav.timeline">Timeline</span>
+        </button>
         <!-- Reports V1 : lecture seule des runs Team termines (voir
              orchestrator/reportService.js + view-reports plus bas). -->
         <button type="button" class="nav-item" data-view="reports">
@@ -624,6 +631,47 @@
       </section>
     </section>
 
+    <!-- TIMELINE (HIST-V1D) — journal complet des evenements d'UN projet,
+         choisi via GET /api/projects, pas necessairement le projet actif
+         (contrairement a Activity/History ci-dessus). Selecteur de projet
+         INDEPENDANT du Workspace Picker (#workspacePickerTrigger dans
+         app-topbar) : jamais de POST /api/config depuis cette page, jamais
+         de modification du Workspace actif (voir initTimelineView dans
+         app.js). Filtre "kind" en texte libre + datalist de suggestions
+         (jamais une liste fermee qui masquerait un type d'evenement valide,
+         voir HIST-V1D FINAL DESIGN section 1). -->
+    <section class="view-page" id="view-timeline" hidden>
+      <div class="view-page-header"><div><h2 data-i18n="nav.timeline">Timeline</h2><p data-i18n="timeline.subtitle">Journal complet des evenements d'un projet, evenement par evenement</p></div></div>
+
+      <section class="timeline-controls panel-card">
+        <div class="timeline-project-picker" id="timelineProjectPickerField">
+          <button type="button" class="timeline-project-picker-trigger" id="timelineProjectPickerTrigger" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="timelineProjectPickerCurrent" data-i18n-title="timeline.projectPickerAriaLabel" data-i18n-aria-label="timeline.projectPickerAriaLabel">
+            <span class="icon icon-sm" data-icon="folder" aria-hidden="true"></span>
+            <span class="timeline-project-picker-current" id="timelineProjectPickerCurrent" data-i18n="timeline.selectProject">Sélectionner un projet</span>
+            <span class="timeline-project-picker-unreachable icon icon-sm" data-icon="alert-triangle" id="timelineProjectPickerUnreachableIcon" data-i18n-title="timeline.projectUnreachableHint" hidden aria-hidden="true"></span>
+            <span class="timeline-project-picker-chevron icon icon-sm" data-icon="chevron-down" aria-hidden="true"></span>
+          </button>
+          <ul class="timeline-project-picker-menu" id="timelineProjectPickerMenu" role="listbox" data-i18n-aria-label="timeline.projectPickerAriaLabel" hidden></ul>
+          <p class="timeline-project-picker-empty" id="timelineProjectPickerEmpty" data-i18n="timeline.noProjectsYet" hidden></p>
+        </div>
+
+        <div class="timeline-filter-field">
+          <label for="timelineKindFilter" data-i18n="timeline.filterKindLabel">Filtrer par type</label>
+          <input type="text" id="timelineKindFilter" list="timelineKindSuggestions" dir="ltr" data-i18n-placeholder="timeline.filterKindPlaceholder" placeholder="Tous" autocomplete="off" />
+          <datalist id="timelineKindSuggestions"></datalist>
+        </div>
+      </section>
+
+      <p class="timeline-retention-warning" id="timelineRetentionWarning" hidden></p>
+
+      <section class="panel-card">
+        <p class="timeline-loading" id="timelineLoading" data-i18n="timeline.loading" hidden></p>
+        <p class="timeline-empty" id="timelineEmpty" data-i18n="timeline.empty" hidden></p>
+        <div class="timeline" id="timelineList" aria-live="polite"></div>
+        <button type="button" class="btn-ghost timeline-load-more" id="timelineLoadMoreBtn" data-i18n="timeline.loadMore" hidden></button>
+      </section>
+    </section>
+
     <!-- REPORTS (V1) — resultats/activite des runs Team TERMINES uniquement
          (voir orchestrator/reportService.js) : lecture seule au-dessus de
          teamService.getHistory()/getRunDetail(), aucun nouvel etat/aucune
@@ -918,6 +966,7 @@
 
 <script src="i18n.js"></script>
 <script src="icons.js"></script>
+<script src="timelineHelpers.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

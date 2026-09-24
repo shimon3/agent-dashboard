@@ -2323,6 +2323,152 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 }
 
 /* ============================================================================
+   TIMELINE VIEW — HIST-V1D. Selecteur de projet calque sur .lang-picker-*
+   (meme famille visuelle/tokens, memes proprietes logiques deja RTL-safe),
+   JAMAIS sur .workspace-picker-* (qui affiche volontairement un chemin et
+   sert a changer le Workspace actif — deux controles independants, voir
+   index.html). .timeline-item/.timeline-* ci-dessus restent reutilises tels
+   quels pour le rendu des evenements.
+   ============================================================================ */
+
+.timeline-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.timeline-project-picker { position: relative; flex: 1 1 260px; min-width: 220px; }
+.timeline-project-picker-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  font-family: var(--font-head);
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.timeline-project-picker-trigger:hover { border-color: var(--accent); background: var(--surface-hover); }
+.timeline-project-picker-trigger:focus-visible,
+.timeline-project-picker-trigger.is-open {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-subtle);
+}
+.timeline-project-picker-current { flex: 1; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-project-picker-unreachable { color: var(--warning); flex-shrink: 0; }
+/* .icon fixe deja `display: inline-block` (meme specificite qu'un attribut,
+   origine "auteur" qui gagne TOUJOURS sur le style utilisateur-agent de
+   [hidden]) : sans cette regle explicite, l'icone resterait visible malgre
+   l'attribut hidden — meme raison que .timeline-project-picker-menu[hidden]/
+   .lang-picker-menu[hidden] ci-dessous, deja necessaires pour la meme cause. */
+.timeline-project-picker-unreachable[hidden] { display: none; }
+.timeline-project-picker-chevron { color: var(--text-tertiary); flex-shrink: 0; transition: transform 0.15s ease; }
+.timeline-project-picker-trigger.is-open .timeline-project-picker-chevron { transform: rotate(180deg); }
+
+.timeline-project-picker-menu {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px;
+  position: absolute;
+  inset-inline: 0;
+  top: 100%;
+  z-index: 30;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+.timeline-project-picker-menu[hidden] { display: none; }
+
+.timeline-project-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  background: none;
+  border-radius: var(--radius-sm);
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+}
+.timeline-project-picker-item:hover { background: var(--surface-hover); }
+.timeline-project-picker-item:focus-visible { outline: none; background: var(--surface-hover); box-shadow: inset 0 0 0 2px var(--accent); }
+.timeline-project-picker-item[aria-selected="true"] { background: var(--accent-subtle); color: var(--accent); font-weight: 600; }
+.timeline-project-picker-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-project-picker-item .timeline-project-picker-unreachable { opacity: 0.85; }
+
+.timeline-project-picker-empty {
+  margin: 6px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+}
+
+.timeline-filter-field { display: flex; flex-direction: column; gap: 6px; flex: 1 1 200px; min-width: 180px; }
+.timeline-filter-field label { font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); }
+.timeline-filter-field input {
+  height: 44px;
+  padding: 0 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  font-size: 0.86rem;
+  color: var(--text-primary);
+}
+.timeline-filter-field input:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
+
+.timeline-retention-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: var(--space-4) 0 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--warning-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+  color: var(--warning);
+}
+.timeline-retention-warning[hidden] { display: none; }
+
+.timeline-loading { color: var(--text-tertiary); font-size: 0.82rem; margin: 0; }
+.timeline-loading[hidden] { display: none; }
+
+/* En-tete de regroupement par jour — purement visuel, n'affecte jamais
+   l'ordre des .timeline-item deja fourni par l'API (voir renderTimelineEvents
+   dans app.js : un simple element insere ENTRE deux items existants). */
+.timeline-group-header {
+  margin: var(--space-4) 0 var(--space-2);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+.timeline-group-header:first-child { margin-top: 0; }
+
+.timeline-load-more { display: block; width: 100%; margin-top: var(--space-4); text-align: center; justify-content: center; }
+.timeline-load-more[hidden] { display: none; }
+
+@media (max-width: 767px) {
+  .timeline-controls { flex-direction: column; align-items: stretch; }
+  .timeline-project-picker,
+  .timeline-filter-field { flex: 1 1 auto; min-width: 0; }
+}
+
+/* ============================================================================
    PROVIDERS — etape 7
    ============================================================================ */
 

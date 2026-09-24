@@ -286,6 +286,7 @@ const sidebarViewPages = {
   overview: document.getElementById("view-overview"),
   activity: document.getElementById("view-activity"),
   history: document.getElementById("view-history"),
+  timeline: document.getElementById("view-timeline"),
   reports: document.getElementById("view-reports"),
   providers: document.getElementById("view-providers"),
   templates: document.getElementById("view-templates"),
@@ -323,6 +324,7 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     setView(view);
     if (view === "team" || view === "tasks") refreshTeamState();
     if (view === "history") refreshTeamHistory();
+    if (view === "timeline") initTimelineView();
     if (view === "templates") renderTemplatesGrid();
     if (view === "reports") loadReports();
     if (view === "tasks") {
@@ -2576,9 +2578,36 @@ function renderTeamEmptyRecent(state) {
 // libelle/de la severite d'un evenement, jamais deux implementations qui
 // pourraient diverger. Aucun evenement synthetique : uniquement ce que
 // `decisions` contient reellement.
-function buildTimelineItems(container, decisions, { limit, emptyText, showTag } = {}) {
+// Libelle du groupe-jour d'un timestamp (regroupement PUREMENT visuel — voir
+// buildTimelineItems ci-dessous : n'affecte JAMAIS l'ordre des entrees,
+// seulement l'insertion d'un en-tete ENTRE deux entrees deja dans l'ordre
+// fourni par l'appelant). "Aujourd'hui"/"Hier" compares sur le debut de
+// journee LOCALE (pas UTC, pas un simple delta de 24h qui glisserait au fil
+// de la journee) ; toute autre date retombe sur un format localise standard.
+function timelineDayGroupLabel(time) {
+  const d = new Date(time);
+  const now = new Date();
+  const startOfDay = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86400000);
+  if (diffDays === 0) return t("timeline.todayGroup");
+  if (diffDays === 1) return t("timeline.yesterdayGroup");
+  return d.toLocaleDateString(currentLocale());
+}
+
+// HIST-V1D : `alreadyOrdered` (defaut false, comportement INCHANGE pour
+// Activity/Run Panel) — l'API GET /api/projects/:projectId/timeline (V1C)
+// fournit deja les evenements les plus recents en premier, dans l'ordre
+// physique/d'insertion du journal (jamais un tri sur `time`, voir HIST-V1C
+// FINAL DESIGN section "ordre") : quand `alreadyOrdered` est vrai, cette
+// fonction ne doit JAMAIS re-trier ni re-inverser cet ordre deja correct —
+// seul le cas historique (decisions.js brut, oldest-first, voir
+// getState().decisions) continue a etre tronque/inverse comme avant.
+// `groupByDay` insere un `.timeline-group-header` ENTRE deux entrees dont le
+// jour local differe — jamais un reordonnancement, seulement une insertion
+// dans la sequence deja fixee par `list`.
+function buildTimelineItems(container, decisions, { limit, emptyText, showTag, alreadyOrdered, groupByDay } = {}) {
   container.innerHTML = "";
-  const list = (limit ? decisions.slice(-limit) : decisions).slice().reverse();
+  const list = alreadyOrdered ? decisions : (limit ? decisions.slice(-limit) : decisions).slice().reverse();
   if (!list.length) {
     const empty = document.createElement("p");
     empty.className = "timeline-empty";
@@ -2586,7 +2615,18 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
     container.appendChild(empty);
     return;
   }
+  let lastDayKey = null;
   list.forEach((entry) => {
+    if (groupByDay) {
+      const dayKey = new Date(entry.time).toDateString();
+      if (dayKey !== lastDayKey) {
+        lastDayKey = dayKey;
+        const header = document.createElement("div");
+        header.className = "timeline-group-header";
+        header.textContent = timelineDayGroupLabel(entry.time);
+        container.appendChild(header);
+      }
+    }
     const severity = severityForEntry(entry);
     const item = document.createElement("div");
     item.className = `timeline-item is-${severity}`;
@@ -2601,7 +2641,11 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
     top.className = "timeline-top";
     const label = document.createElement("span");
     label.className = "timeline-label";
-    label.textContent = entry.type === "decision" ? decisionCategoryLabel(entry.payload.category) : teamEventLabel(entry.type);
+    // kindLabel (public/timelineHelpers.js) generalise teamEventLabel()/
+    // decisionCategoryLabel() avec un `translate` injecte — memes cles i18n,
+    // meme repli sur le kind/categorie technique brut si aucune traduction
+    // n'existe (voir test/timelineHelpers.test.js), jamais un evenement masque.
+    label.textContent = kindLabel(entry.type, entry.payload && entry.payload.category, t);
     const time = document.createElement("span");
     time.className = "timeline-time";
     time.textContent = new Date(entry.time).toLocaleString(currentLocale());
@@ -2628,6 +2672,426 @@ function buildTimelineItems(container, decisions, { limit, emptyText, showTag } 
 function renderActivityTeamTimeline(decisions) {
   buildTimelineItems(activityTeamTimeline, decisions, { emptyText: t("activity.noTeamRuns"), showTag: true });
 }
+
+// --- TIMELINE (HIST-V1D) -----------------------------------------------
+// Page de premier niveau (groupe Monitoring, entre History et Reports) :
+// journal complet des evenements d'UN projet EXPLICITE — via GET
+// /api/projects (selecteur) puis GET /api/projects/:projectId/timeline
+// (HIST-V1C, aucune route nouvelle). A la difference d'Activity/History,
+// jamais borne au projet actif : le selecteur de projet ci-dessous ne fait
+// JAMAIS POST /api/config (voir initWorkspacePicker plus haut, entierement
+// distinct) — changer le projet consulte ici ne modifie jamais le Workspace
+// actif de l'application.
+//
+// Logique pure (construction d'URL, detection de reset de requete, forme du
+// selecteur, etat d'affichage, repli i18n) deplacee dans
+// public/timelineHelpers.js — testee independamment du DOM (voir
+// test/timelineHelpers.test.js) ; tout ce qui reste ici est de l'orchestration
+// DOM/fetch qui appelle ces fonctions pures.
+
+const timelineProjectPickerTrigger = document.getElementById("timelineProjectPickerTrigger");
+const timelineProjectPickerCurrent = document.getElementById("timelineProjectPickerCurrent");
+const timelineProjectPickerUnreachableIcon = document.getElementById("timelineProjectPickerUnreachableIcon");
+const timelineProjectPickerMenu = document.getElementById("timelineProjectPickerMenu");
+const timelineProjectPickerEmpty = document.getElementById("timelineProjectPickerEmpty");
+const timelineKindFilterEl = document.getElementById("timelineKindFilter");
+const timelineKindSuggestionsEl = document.getElementById("timelineKindSuggestions");
+const timelineRetentionWarningEl = document.getElementById("timelineRetentionWarning");
+const timelineLoadingEl = document.getElementById("timelineLoading");
+const timelineEmptyEl = document.getElementById("timelineEmpty");
+const timelineListEl = document.getElementById("timelineList");
+const timelineLoadMoreBtn = document.getElementById("timelineLoadMoreBtn");
+
+let timelineProjects = []; // forme normalisee (voir projectOptionsFromApiResponse), jamais `path`
+let timelineSelectedProjectId = null;
+let timelineSelectedKind = ""; // "" = Tous
+let timelineKindSuggestionSet = new Set();
+let timelineEvents = []; // accumules au fil des pages POUR LA REQUETE COURANTE
+let timelinePageInfo = { nextCursor: null, hasMore: false, limit: 50 };
+let timelineRetentionEvictedCount = 0;
+let timelineLoading = false;
+let timelineLoadingMore = false;
+let timelineError = null;
+
+// HIST-V1D FINAL DESIGN section 4 (protection anti-course) : incremente
+// pour CHAQUE nouvelle requete de fond (reset projet/kind, y compris
+// implicitement via "Charger plus" qui capture la valeur courante) ; une
+// reponse dont le jeton capture ne correspond plus a la valeur ACTUELLE au
+// moment ou elle arrive est ignoree integralement — jamais rendue, jamais
+// fusionnee dans l'etat courant. Un changement de LANGUE n'incremente
+// jamais ce jeton (voir onLanguageChange plus bas) : la donnee demandee ne
+// depend pas de la langue, seule sa presentation en depend.
+let timelineRequestToken = 0;
+
+// Appelee a chaque entree sur la page (voir le gestionnaire de clic sidebar
+// plus haut) — meme principe que refreshTeamHistory()/loadReports() : un
+// rafraichissement complet a chaque ouverture, jamais un etat qui resterait
+// perime silencieusement.
+async function initTimelineView() {
+  // HIST-V1D-FIX1 : entrer sur la page est, tout comme un changement de
+  // projet/kind, une nouvelle "session" logique Timeline — reutilise le
+  // MEME jeton que fetchTimelinePage (jamais une seconde autorite de
+  // fraicheur parallele) : incrementer ici invalide deja tout appel de
+  // loadTimelineProjects()/fetchTimelinePage() en vol issu d'une entree
+  // precedente sur cette page, exactement comme un changement de
+  // projet/kind invalide deja une requete Timeline en vol (voir
+  // startTimelineQuery ci-dessous).
+  timelineRequestToken++;
+  const myToken = timelineRequestToken;
+  timelineSelectedProjectId = null;
+  timelineSelectedKind = "";
+  if (timelineKindFilterEl) timelineKindFilterEl.value = "";
+  timelineKindSuggestionSet = new Set();
+  renderTimelineKindSuggestions();
+  timelineEvents = [];
+  timelinePageInfo = { nextCursor: null, hasMore: false, limit: 50 };
+  timelineRetentionEvictedCount = 0;
+  timelineError = null;
+  closeTimelineProjectMenu(false);
+  renderTimelineProjectPicker();
+  renderTimelineEvents();
+  await loadTimelineProjects(myToken);
+}
+
+// HIST-V1D-FIX1 : `myToken` capture la valeur de timelineRequestToken au
+// moment ou CET appel a demarre (voir initTimelineView ci-dessus). Une
+// initialisation Timeline plus recente (nouvelle entree sur la page, ou
+// une selection/changement de kind survenu entre-temps, qui incrementent
+// tous deja ce meme jeton) rend cet appel perime — verifie AVANT toute
+// mutation de timelineProjects/du selecteur/de la preselection, jamais
+// apres coup : un appel perime ne doit JAMAIS ecraser un etat plus recent,
+// meme partiellement (voir la revue independante HIST-V1D, finding
+// "loadTimelineProjects non protege").
+async function loadTimelineProjects(myToken) {
+  if (timelineProjectPickerTrigger) timelineProjectPickerTrigger.disabled = true;
+  let activeProjectId = null;
+  try {
+    const [projectsRes, stateRes] = await Promise.all([fetch("/api/projects"), fetch("/api/team/state")]);
+    const projectsData = await projectsRes.json();
+    if (!projectsData.ok) throw new Error(projectsData.message || "projects failed");
+    const stateData = await stateRes.json();
+    if (myToken !== timelineRequestToken) return; // reponse perimee : jamais appliquee
+    timelineProjects = projectOptionsFromApiResponse(projectsData.projects);
+    if (stateData.ok) activeProjectId = stateData.projectId || null;
+  } catch (err) {
+    if (myToken !== timelineRequestToken) return; // reponse (ou echec) perime(e) : jamais applique(e)
+    timelineProjects = [];
+    showError(t("errors.projectsFailed"));
+  } finally {
+    if (timelineProjectPickerTrigger) timelineProjectPickerTrigger.disabled = false;
+  }
+  if (myToken !== timelineRequestToken) return; // perime entre-temps : jamais de rendu/preselection
+  renderTimelineProjectMenu();
+
+  // Preselection du projet ACTIF s'il figure dans la liste (voir HIST-V1D
+  // FINAL DESIGN section 3) — sinon on laisse l'utilisateur choisir, jamais
+  // d'appel Timeline avec un projectId devine/absent.
+  if (activeProjectId && timelineProjects.some((p) => p.projectId === activeProjectId)) {
+    selectTimelineProject(activeProjectId);
+  } else {
+    renderTimelineProjectPicker();
+    renderTimelineEvents();
+  }
+}
+
+function renderTimelineProjectMenu() {
+  if (!timelineProjectPickerMenu) return;
+  timelineProjectPickerMenu.innerHTML = "";
+  if (timelineProjectPickerEmpty) timelineProjectPickerEmpty.hidden = timelineProjects.length > 0;
+  timelineProjects.forEach((p) => {
+    const li = document.createElement("li");
+    li.className = "timeline-project-picker-item";
+    li.setAttribute("role", "option");
+    li.tabIndex = -1;
+    li.dataset.projectId = p.projectId;
+    li.setAttribute("aria-selected", String(p.projectId === timelineSelectedProjectId));
+    const label = document.createElement("span");
+    label.className = "timeline-project-picker-item-label";
+    label.textContent = p.displayName || p.projectId;
+    li.appendChild(label);
+    if (!p.reachable) {
+      const warn = document.createElement("span");
+      warn.className = "timeline-project-picker-unreachable";
+      warn.innerHTML = icon("alert-triangle", "icon-sm");
+      warn.title = t("timeline.projectUnreachableHint");
+      li.appendChild(warn);
+    }
+    timelineProjectPickerMenu.appendChild(li);
+  });
+}
+
+// Reflete la selection courante sur le trigger (jamais `path`, voir
+// projectOptionsFromApiResponse) + sur les options deja rendues du menu.
+function renderTimelineProjectPicker() {
+  if (!timelineProjectPickerCurrent) return;
+  const selected = timelineProjects.find((p) => p.projectId === timelineSelectedProjectId);
+  if (selected) {
+    timelineProjectPickerCurrent.textContent = selected.displayName || selected.projectId;
+    if (timelineProjectPickerUnreachableIcon) timelineProjectPickerUnreachableIcon.hidden = !!selected.reachable;
+  } else {
+    timelineProjectPickerCurrent.textContent = t("timeline.selectProject");
+    if (timelineProjectPickerUnreachableIcon) timelineProjectPickerUnreachableIcon.hidden = true;
+  }
+  if (timelineProjectPickerMenu) {
+    Array.from(timelineProjectPickerMenu.querySelectorAll(".timeline-project-picker-item")).forEach((li) => {
+      li.setAttribute("aria-selected", String(li.dataset.projectId === timelineSelectedProjectId));
+    });
+  }
+}
+
+function openTimelineProjectMenu() {
+  if (!timelineProjectPickerMenu || !timelineProjects.length) return;
+  timelineProjectPickerMenu.hidden = false;
+  timelineProjectPickerTrigger.setAttribute("aria-expanded", "true");
+  timelineProjectPickerTrigger.classList.add("is-open");
+  const items = Array.from(timelineProjectPickerMenu.querySelectorAll(".timeline-project-picker-item"));
+  const active = items.find((el) => el.dataset.projectId === timelineSelectedProjectId) || items[0];
+  if (active) active.focus();
+  document.addEventListener("click", onTimelineProjectPickerOutsideClick, true);
+}
+function closeTimelineProjectMenu(refocusTrigger) {
+  if (!timelineProjectPickerMenu || timelineProjectPickerMenu.hidden) return;
+  timelineProjectPickerMenu.hidden = true;
+  timelineProjectPickerTrigger.setAttribute("aria-expanded", "false");
+  timelineProjectPickerTrigger.classList.remove("is-open");
+  document.removeEventListener("click", onTimelineProjectPickerOutsideClick, true);
+  if (refocusTrigger) timelineProjectPickerTrigger.focus();
+}
+function onTimelineProjectPickerOutsideClick(evt) {
+  if (!timelineProjectPickerMenu.contains(evt.target) && evt.target !== timelineProjectPickerTrigger) closeTimelineProjectMenu(false);
+}
+
+// Selection reelle — JAMAIS un POST /api/config ici (voir l'entete de
+// section) : ne touche que l'etat local de cette page. Changement de
+// projet => reset complet (kind, suggestions, cursor, events), voir HIST-V1D
+// FINAL DESIGN section 1/5.
+function selectTimelineProject(projectId) {
+  closeTimelineProjectMenu(true);
+  // isTimelineResetChange (public/timelineHelpers.js) est l'autorite UNIQUE
+  // pour decider si projet/kind different exige un reset — meme fonction
+  // pure testee independamment (voir test/timelineHelpers.test.js), jamais
+  // une deuxieme comparaison qui pourrait diverger.
+  const isReset = isTimelineResetChange(
+    { projectId: timelineSelectedProjectId, kind: timelineSelectedKind },
+    { projectId, kind: timelineSelectedKind }
+  );
+  if (!isReset) return; // meme projet re-selectionne : rien a faire
+  timelineSelectedProjectId = projectId;
+  timelineSelectedKind = "";
+  if (timelineKindFilterEl) timelineKindFilterEl.value = "";
+  timelineKindSuggestionSet = new Set();
+  renderTimelineKindSuggestions();
+  renderTimelineProjectPicker();
+  startTimelineQuery();
+}
+
+if (timelineProjectPickerTrigger) {
+  timelineProjectPickerTrigger.addEventListener("click", () => {
+    if (timelineProjectPickerMenu.hidden) openTimelineProjectMenu();
+    else closeTimelineProjectMenu(false);
+  });
+  timelineProjectPickerTrigger.addEventListener("keydown", (evt) => {
+    if (evt.key === "ArrowDown" || evt.key === "ArrowUp" || evt.key === "Enter" || evt.key === " ") {
+      evt.preventDefault();
+      openTimelineProjectMenu();
+    } else if (evt.key === "Escape") {
+      closeTimelineProjectMenu(false);
+    }
+  });
+}
+if (timelineProjectPickerMenu) {
+  timelineProjectPickerMenu.addEventListener("click", (evt) => {
+    const item = evt.target.closest(".timeline-project-picker-item");
+    if (item) selectTimelineProject(item.dataset.projectId);
+  });
+  timelineProjectPickerMenu.addEventListener("keydown", (evt) => {
+    const items = Array.from(timelineProjectPickerMenu.querySelectorAll(".timeline-project-picker-item"));
+    const index = items.indexOf(document.activeElement);
+    if (evt.key === "Enter" || evt.key === " ") {
+      if (index === -1) return;
+      evt.preventDefault();
+      selectTimelineProject(items[index].dataset.projectId);
+    } else if (evt.key === "Escape") {
+      evt.preventDefault();
+      closeTimelineProjectMenu(true);
+    } else if (evt.key === "ArrowDown") {
+      evt.preventDefault();
+      const next = items[index + 1] || items[0];
+      if (next) next.focus();
+    } else if (evt.key === "ArrowUp") {
+      evt.preventDefault();
+      const prev = items[index - 1] || items[items.length - 1];
+      if (prev) prev.focus();
+    } else if (evt.key === "Home") {
+      evt.preventDefault();
+      if (items[0]) items[0].focus();
+    } else if (evt.key === "End") {
+      evt.preventDefault();
+      if (items[items.length - 1]) items[items.length - 1].focus();
+    } else if (evt.key === "Tab") {
+      closeTimelineProjectMenu(false);
+    }
+  });
+}
+
+function renderTimelineKindSuggestions() {
+  if (!timelineKindSuggestionsEl) return;
+  timelineKindSuggestionsEl.innerHTML = "";
+  Array.from(timelineKindSuggestionSet)
+    .sort()
+    .forEach((k) => {
+      const opt = document.createElement("option");
+      opt.value = k;
+      timelineKindSuggestionsEl.appendChild(opt);
+    });
+}
+
+// "change" (pas "input") : evite une requete par frappe sur un champ texte
+// libre — se declenche a la perte de focus, a Entree, ou a la selection
+// d'une suggestion <datalist> (voir HIST-V1D FINAL DESIGN section 1 : le
+// filtre accepte TOUJOURS n'importe quelle valeur tapee, les suggestions ne
+// sont jamais une contrainte).
+if (timelineKindFilterEl) {
+  timelineKindFilterEl.addEventListener("change", () => {
+    const value = timelineKindFilterEl.value.trim();
+    const isReset = isTimelineResetChange(
+      { projectId: timelineSelectedProjectId, kind: timelineSelectedKind },
+      { projectId: timelineSelectedProjectId, kind: value }
+    );
+    if (!isReset) return;
+    timelineSelectedKind = value;
+    startTimelineQuery();
+  });
+}
+
+// Nouvelle requete de fond (reset) : projet ou filtre kind different de la
+// requete precedente — jamais utilisee pour "Charger plus" (voir
+// loadMoreTimeline ci-dessous, qui ne fait JAMAIS repartir de zero).
+function startTimelineQuery() {
+  timelineRequestToken++;
+  const myToken = timelineRequestToken;
+  timelineEvents = [];
+  timelinePageInfo = { nextCursor: null, hasMore: false, limit: 50 };
+  timelineRetentionEvictedCount = 0;
+  timelineError = null;
+  timelineLoading = true;
+  renderTimelineEvents();
+  fetchTimelinePage(myToken, undefined);
+}
+
+// "Charger plus" : continuation de la MEME requete logique — ne modifie que
+// le cursor (voir HIST-V1D FINAL DESIGN section 6), projet/kind identiques,
+// jamais reinitialises. Garde anti-double-clic SEPAREE du jeton de requete
+// (voir section 4) : deux clics rapides sur CE bouton ne sont pas une course
+// entre deux CIBLES differentes, juste un doublon a empecher a la source.
+function loadMoreTimeline() {
+  if (timelineLoadingMore || !timelinePageInfo.hasMore) return;
+  timelineLoadingMore = true;
+  if (timelineLoadMoreBtn) timelineLoadMoreBtn.disabled = true;
+  const myToken = timelineRequestToken; // capture la valeur COURANTE, jamais incrementee ici
+  fetchTimelinePage(myToken, timelinePageInfo.nextCursor).finally(() => {
+    timelineLoadingMore = false;
+    if (timelineLoadMoreBtn) timelineLoadMoreBtn.disabled = false;
+  });
+}
+if (timelineLoadMoreBtn) timelineLoadMoreBtn.addEventListener("click", loadMoreTimeline);
+
+async function fetchTimelinePage(myToken, cursor) {
+  const projectId = timelineSelectedProjectId;
+  const kind = timelineSelectedKind;
+  try {
+    const url = buildTimelineUrl(projectId, { cursor, kind: kind || undefined, limit: timelinePageInfo.limit });
+    const res = await fetch(url);
+    const data = await res.json();
+    // Reponse perimee (une selection/filtre plus recent est deja parti) :
+    // jamais rendue, jamais fusionnee — voir HIST-V1D FINAL DESIGN section 4.
+    if (myToken !== timelineRequestToken) return;
+    if (!data.ok) {
+      timelineError = data.code || "error";
+      timelineLoading = false;
+      renderTimelineEvents();
+      showError(data.message || t("errors.timelineFailed"));
+      return;
+    }
+    timelineEvents = timelineEvents.concat(data.events);
+    timelinePageInfo = data.pageInfo;
+    timelineRetentionEvictedCount = (data.retention && data.retention.evictedCount) || 0;
+    data.events.forEach((e) => {
+      const suggestion = e.kind === "decision" ? e.category : e.kind;
+      if (suggestion) timelineKindSuggestionSet.add(suggestion);
+    });
+    renderTimelineKindSuggestions();
+    timelineError = null;
+    timelineLoading = false;
+    renderTimelineEvents();
+  } catch (err) {
+    if (myToken !== timelineRequestToken) return;
+    timelineError = "network";
+    timelineLoading = false;
+    renderTimelineEvents();
+    showError(t("errors.timelineFailed"));
+  }
+}
+
+// Rendu de la zone Timeline (hors selecteur de projet, gere par
+// renderTimelineProjectPicker) — s'appuie sur timelineDisplayState (pure,
+// voir public/timelineHelpers.js) pour decider QUEL etat afficher, et sur
+// buildTimelineItems (alreadyOrdered:true — jamais de re-tri/re-reverse,
+// voir son entete) pour le rendu reel de la liste.
+function renderTimelineEvents() {
+  const display = timelineDisplayState({
+    noProjectSelected: !timelineSelectedProjectId,
+    loading: timelineLoading,
+    error: timelineError,
+    eventsCount: timelineEvents.length,
+    retentionEvictedCount: timelineRetentionEvictedCount,
+  });
+
+  if (timelineLoadingEl) timelineLoadingEl.hidden = display.state !== "loading";
+
+  if (timelineEmptyEl) {
+    timelineEmptyEl.hidden = display.state !== "empty" && display.state !== "no-project";
+    if (display.state === "empty") timelineEmptyEl.textContent = t("timeline.empty");
+    else if (display.state === "no-project") timelineEmptyEl.textContent = t("timeline.selectProject");
+  }
+
+  if (timelineListEl) {
+    if (display.state === "list") {
+      // Adapte la forme V1C ({kind, payload, ...}) vers la forme deja
+      // attendue par buildTimelineItems ({type, payload, ...}) — meme
+      // reference `payload` (jamais copiee/transformee), voir HIST-V1D
+      // FINAL DESIGN section 8.
+      const adapted = timelineEvents.map((e) => ({ id: e.id, runId: e.runId, time: e.time, type: e.kind, payload: e.payload }));
+      buildTimelineItems(timelineListEl, adapted, { emptyText: t("timeline.empty"), showTag: true, alreadyOrdered: true, groupByDay: true });
+    } else {
+      timelineListEl.innerHTML = "";
+    }
+  }
+
+  if (timelineRetentionWarningEl) {
+    timelineRetentionWarningEl.hidden = !display.showRetentionWarning;
+    if (display.showRetentionWarning) {
+      timelineRetentionWarningEl.textContent = t("timeline.retentionWarning", { n: timelineRetentionEvictedCount });
+    }
+  }
+
+  if (timelineLoadMoreBtn) timelineLoadMoreBtn.hidden = display.state !== "list" || !timelinePageInfo.hasMore;
+}
+
+// Changement de langue EN COURS d'une requete : ne touche jamais
+// timelineRequestToken (la donnee demandee ne depend pas de la langue) —
+// simplement rejoue le rendu depuis les donnees deja en memoire, sans
+// nouvel appel reseau (meme principe que lastHistoryDetailData pour
+// History). Si une requete etait en vol, son resultat, a son arrivee,
+// se rend automatiquement dans la langue courante (t()/currentLocale()
+// sont lus au moment du RENDU, pas de la requete).
+onLanguageChange(() => {
+  if (sidebarViewPages.timeline && !sidebarViewPages.timeline.hidden) {
+    renderTimelineProjectMenu();
+    renderTimelineProjectPicker();
+    renderTimelineEvents();
+  }
+});
 
 // --- Run Panel : Current Run (etape 5) --------------------------------------
 // Uniquement des champs reels de `run`/`tasks` — jamais de temps restant, ETA
