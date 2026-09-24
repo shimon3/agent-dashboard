@@ -29,6 +29,33 @@ function defaultState() {
   return state;
 }
 
+// HIST-V1B2A : forme cible (future V2, PAS encore active — voir
+// CURRENT_SCHEMA_VERSION plus haut, reste a 1 dans ce lot) pour
+// state.decisionsRetention : { perProject: { "<projectId>": { evictedCount
+// } }, system: { evictedCount } }. Compteurs UNIQUEMENT (jamais de liste
+// d'ids evinces, jamais d'horodatage) — voir orchestrator/decisions.js et
+// orchestrator/decisionsRetention.js pour ce qui les alimente.
+//
+// Un champ individuellement mal forme (compteur negatif/non entier) est
+// remis a 0 SANS jamais detruire les autres compteurs valides du meme objet
+// — meme principe que sanitizeState pour COLLECTIONS ci-dessous, jamais une
+// reinitialisation totale pour une seule valeur suspecte.
+function sanitizeRetentionCounter(raw) {
+  return raw && typeof raw === "object" && Number.isInteger(raw.evictedCount) && raw.evictedCount >= 0
+    ? { evictedCount: raw.evictedCount }
+    : { evictedCount: 0 };
+}
+
+function sanitizeRetention(raw) {
+  const perProject = {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.perProject && typeof raw.perProject === "object" && !Array.isArray(raw.perProject)) {
+    for (const [projectId, entry] of Object.entries(raw.perProject)) {
+      perProject[projectId] = sanitizeRetentionCounter(entry);
+    }
+  }
+  return { perProject, system: sanitizeRetentionCounter(raw && typeof raw === "object" ? raw.system : null) };
+}
+
 // Ne fait confiance a aucun champ individuellement : un objet bien forme
 // mais avec un champ du mauvais type (ex: "agents": "oups") est assaini en
 // silence vers le defaut de CE champ, sans reinitialiser tout le fichier —
@@ -43,6 +70,16 @@ function sanitizeState(parsed) {
   result.schemaVersion = Number.isInteger(parsed.schemaVersion) && parsed.schemaVersion >= 0 ? parsed.schemaVersion : 0;
   for (const key of COLLECTIONS) {
     result[key] = Array.isArray(parsed[key]) ? parsed[key] : base[key];
+  }
+  // HIST-V1B2A : round-trip PUREMENT OPTIONNEL — jamais synthetise pour un
+  // fichier qui ne porte pas ce champ (un vrai fichier V1 aujourd'hui n'en a
+  // jamais). Preserve/assainit `decisionsRetention` UNIQUEMENT s'il est deja
+  // present dans `parsed`, pour que ce champ ne soit jamais silencieusement
+  // perdu au prochain load/save d'un fichier qui le porterait deja (tests,
+  // ou futur fichier V2 une fois B2B active) — sans jamais faire gagner de
+  // semantique V2 a un fichier V1 ordinaire qui ne l'a jamais eu.
+  if (parsed.decisionsRetention !== undefined) {
+    result.decisionsRetention = sanitizeRetention(parsed.decisionsRetention);
   }
   return result;
 }
@@ -98,4 +135,18 @@ function quarantine(file) {
   return { state: defaultState(), recovered: true, corruptPath };
 }
 
-module.exports = { DEFAULT_STATE_FILE, COLLECTIONS, CURRENT_SCHEMA_VERSION, defaultState, sanitizeState, saveState, loadState };
+module.exports = {
+  DEFAULT_STATE_FILE,
+  COLLECTIONS,
+  CURRENT_SCHEMA_VERSION,
+  defaultState,
+  sanitizeState,
+  saveState,
+  loadState,
+  // HIST-V1B2A : infrastructure preparatoire pour la future migration V1->V2
+  // (voir orchestrator/teamService.js, migrateToV2 — pas encore appelee en
+  // B2A). Exportee pour reutilisation directe par cette migration (meme
+  // fonction d'assainissement que sanitizeState, jamais une deuxieme
+  // implementation) et par ses tests.
+  sanitizeRetention,
+};

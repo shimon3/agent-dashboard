@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { defaultState, sanitizeState, saveState, loadState } = require("../orchestrator/persistence");
+const { defaultState, sanitizeState, saveState, loadState, sanitizeRetention, CURRENT_SCHEMA_VERSION } = require("../orchestrator/persistence");
 
 // Jamais le vrai ~/.agent-dashboard/orchestrator-state.json dans les tests :
 // un fichier temporaire dedie par test, nettoye juste apres.
@@ -114,6 +114,82 @@ test("un crash simule entre l'ecriture du temporaire et le rename ne corrompt ja
     const { state, recovered } = loadState(file);
     assert.equal(recovered, false);
     assert.deepEqual(state.agents, [{ id: "avant" }]); // l'ancien contenu est toujours intact
+  } finally {
+    cleanup(file);
+  }
+});
+
+// --- HIST-V1B2A : decisionsRetention (infrastructure preparatoire, V1 encore actif) ---
+
+test("HIST-V1B2A : CURRENT_SCHEMA_VERSION reste 1 (B2A n'active jamais V2)", () => {
+  assert.equal(CURRENT_SCHEMA_VERSION, 1);
+});
+
+test("HIST-V1B2A : defaultState() reste V1 et ne porte aucun decisionsRetention", () => {
+  const state = defaultState();
+  assert.equal(state.schemaVersion, 1);
+  assert.equal("decisionsRetention" in state, false);
+});
+
+test("sanitizeRetention : forme valide preservee telle quelle", () => {
+  const input = { perProject: { proj1: { evictedCount: 5 }, proj2: { evictedCount: 0 } }, system: { evictedCount: 12 } };
+  assert.deepEqual(sanitizeRetention(input), input);
+});
+
+test("sanitizeRetention : forme manquante/mal formee retombe sur des compteurs a zero, jamais une exception", () => {
+  const empty = { perProject: {}, system: { evictedCount: 0 } };
+  assert.deepEqual(sanitizeRetention(undefined), empty);
+  assert.deepEqual(sanitizeRetention(null), empty);
+  assert.deepEqual(sanitizeRetention("pas un objet"), empty);
+  assert.deepEqual(sanitizeRetention([1, 2, 3]), empty);
+  assert.deepEqual(sanitizeRetention({}), empty);
+});
+
+test("sanitizeRetention : un compteur de projet mal forme ne detruit jamais les compteurs valides des autres projets", () => {
+  const sanitized = sanitizeRetention({
+    perProject: {
+      bon: { evictedCount: 3 },
+      negatif: { evictedCount: -1 },
+      texte: { evictedCount: "oups" },
+      manquant: {},
+    },
+    system: { evictedCount: 7 },
+  });
+  assert.deepEqual(sanitized, {
+    perProject: {
+      bon: { evictedCount: 3 },
+      negatif: { evictedCount: 0 },
+      texte: { evictedCount: 0 },
+      manquant: { evictedCount: 0 },
+    },
+    system: { evictedCount: 7 },
+  });
+});
+
+test("sanitizeRetention : compteur systeme negatif/non entier est remis a zero", () => {
+  assert.deepEqual(sanitizeRetention({ system: { evictedCount: -3 } }), { perProject: {}, system: { evictedCount: 0 } });
+  assert.deepEqual(sanitizeRetention({ system: { evictedCount: 1.5 } }), { perProject: {}, system: { evictedCount: 0 } });
+  assert.deepEqual(sanitizeRetention({ system: { evictedCount: "oups" } }), { perProject: {}, system: { evictedCount: 0 } });
+});
+
+test("sanitizeState : decisionsRetention deja present dans le fichier est preserve/assaini (round-trip)", () => {
+  const parsed = { decisions: [], decisionsRetention: { perProject: { p1: { evictedCount: 4 } }, system: { evictedCount: 1 } } };
+  const sanitized = sanitizeState(parsed);
+  assert.deepEqual(sanitized.decisionsRetention, { perProject: { p1: { evictedCount: 4 } }, system: { evictedCount: 1 } });
+});
+
+test("sanitizeState : decisionsRetention ABSENT du fichier reste absent du resultat (jamais synthetise pour un vrai fichier V1)", () => {
+  const sanitized = sanitizeState({ agents: [] });
+  assert.equal("decisionsRetention" in sanitized, false);
+});
+
+test("HIST-V1B2A : un aller-retour save/load d'un etat V1 ordinaire ne gagne jamais de decisionsRetention", () => {
+  const file = tempFile();
+  try {
+    saveState({ ...defaultState(), agents: [{ id: "a1" }] }, file);
+    const { state } = loadState(file);
+    assert.equal("decisionsRetention" in state, false);
+    assert.equal(state.schemaVersion, 1);
   } finally {
     cleanup(file);
   }

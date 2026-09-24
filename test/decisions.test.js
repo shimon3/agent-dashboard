@@ -1,6 +1,18 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { logEvent, logDecision, getEvents, loadEvents, onEvent, clearAll, MAX_EVENTS } = require("../orchestrator/decisions");
+const {
+  logEvent,
+  logDecision,
+  getEvents,
+  loadEvents,
+  onEvent,
+  clearAll,
+  MAX_EVENTS,
+  removeEvents,
+  configureRetention,
+  RetentionInvariantError,
+} = require("../orchestrator/decisions");
+const { SYSTEM_BUCKET } = require("../orchestrator/decisionsRetention");
 
 test.beforeEach(() => clearAll());
 
@@ -115,4 +127,149 @@ test("loadEvents reprend un journal persiste sans le rediffuser aux abonnes", ()
 test("loadEvents ignore une valeur non-tableau et repart d'un journal vide", () => {
   loadEvents("pas un tableau");
   assert.deepEqual(getEvents(), []);
+});
+
+// --- HIST-V1B2A : removeEvents ----------------------------------------------
+
+test("removeEvents retire exactement les id demandes et preserve l'ordre relatif des survivants", () => {
+  const e1 = logEvent(null, "tick", { i: 1 });
+  const e2 = logEvent(null, "tick", { i: 2 });
+  const e3 = logEvent(null, "tick", { i: 3 });
+  removeEvents([e2.id]);
+  assert.deepEqual(
+    getEvents().map((e) => e.id),
+    [e1.id, e3.id]
+  );
+});
+
+test("removeEvents : un id inconnu est un no-op silencieux", () => {
+  const e1 = logEvent(null, "tick", {});
+  removeEvents(["id-qui-n-existe-pas"]);
+  assert.deepEqual(getEvents(), [e1]);
+});
+
+test("removeEvents : entree vide/non-tableau ne fait rien", () => {
+  const e1 = logEvent(null, "tick", {});
+  removeEvents([]);
+  removeEvents(undefined);
+  removeEvents("pas un tableau");
+  assert.deepEqual(getEvents(), [e1]);
+});
+
+test("removeEvents ne notifie JAMAIS les abonnes onEvent (ce n'est pas un nouvel evenement)", () => {
+  const e1 = logEvent(null, "tick", {});
+  const received = [];
+  onEvent((entry) => received.push(entry));
+  removeEvents([e1.id]);
+  assert.deepEqual(received, []);
+});
+
+// --- HIST-V1B2A : configureRetention / enforcement synchrone ---------------
+
+function byPayloadProject(event) {
+  return event && event.payload && typeof event.payload.project === "string" ? event.payload.project : null;
+}
+
+test("configureRetention non appelee (ou config invalide) : comportement legacy MAX_EVENTS strictement inchange", () => {
+  for (let i = 0; i < MAX_EVENTS + 5; i++) logEvent(null, "tick", { i });
+  assert.equal(getEvents().length, MAX_EVENTS);
+
+  // Une configuration incomplete/mal formee est REFUSEE (retentionConfig
+  // retombe a null) plutot que d'activer une application partielle.
+  clearAll();
+  configureRetention({ classify: byPayloadProject }); // perProjectCap/systemCap manquants
+  configureRetention(null);
+  configureRetention({ classify: "pas une fonction", perProjectCap: 2, systemCap: 2 });
+  for (let i = 0; i < MAX_EVENTS + 5; i++) logEvent(null, "tick", { i });
+  assert.equal(getEvents().length, MAX_EVENTS, "une configuration invalide ne doit jamais activer la retention par bucket");
+});
+
+test("configureRetention valide : eviction synchrone par bucket, la plus ancienne d'abord, DES le retour de logEvent", () => {
+  configureRetention({ classify: byPayloadProject, perProjectCap: 2, systemCap: 5 });
+  const p1 = logEvent(null, "decision", { project: "p1", n: 1 });
+  const p2 = logEvent(null, "decision", { project: "p1", n: 2 });
+  // Des le retour de CET appel, p1 doit deja avoir ete evince — aucun etat
+  // intermediaire observable ou p1 serait encore present alors que le
+  // bucket "p1" est au-dessus de son plafond.
+  const p3 = logEvent(null, "decision", { project: "p1", n: 3 });
+  const remaining = getEvents().map((e) => e.id);
+  assert.deepEqual(remaining, [p2.id, p3.id]);
+});
+
+test("configureRetention valide : onEvicted recoit le bucket et le compte EXACTS", () => {
+  const evictions = [];
+  configureRetention({
+    classify: byPayloadProject,
+    perProjectCap: 1,
+    systemCap: 1,
+    onEvicted: (bucketKey, count) => evictions.push({ bucketKey, count }),
+  });
+  logEvent(null, "decision", { project: "p1" });
+  logEvent(null, "decision", { project: "p1" }); // evince le 1er p1 -> +1 pour "p1"
+  logEvent(null, "decision", {}); // System
+  logEvent(null, "decision", {}); // evince le 1er System -> +1 pour System
+  assert.deepEqual(evictions, [
+    { bucketKey: "p1", count: 1 },
+    { bucketKey: SYSTEM_BUCKET, count: 1 },
+  ]);
+});
+
+test("configureRetention valide : l'evenement qui vient d'etre journalise atteint quand meme les abonnes onEvent apres l'application de la retention", () => {
+  configureRetention({ classify: byPayloadProject, perProjectCap: 1, systemCap: 5 });
+  const received = [];
+  onEvent((entry) => received.push(entry.payload.n));
+  logEvent(null, "decision", { project: "p1", n: 1 });
+  logEvent(null, "decision", { project: "p1", n: 2 }); // evince n:1, mais n:2 doit quand meme etre diffuse
+  assert.deepEqual(received, [1, 2]);
+  // L'evenement qui vient d'etre evince (n:1) n'apparait plus dans le
+  // journal — la retention a converge de facon SYNCHRONE avant meme que le
+  // deuxieme appel a logEvent ne rende la main.
+  assert.deepEqual(
+    getEvents().map((e) => e.payload.n),
+    [2]
+  );
+});
+
+test("RetentionInvariantError est une erreur nommee distincte (jamais une Error generique)", () => {
+  const err = new RetentionInvariantError("message de test");
+  assert.ok(err instanceof Error);
+  assert.equal(err.name, "RetentionInvariantError");
+  assert.equal(err.message, "message de test");
+});
+
+test("configureRetention : une classification incoherente entre l'eviction et la re-verification declenche RetentionInvariantError (filet de securite)", () => {
+  // Scenario delibermeent pathologique : `classify` renvoie une reponse
+  // DIFFERENTE selon le nombre total d'appels deja recus, pour simuler ce
+  // qui ne devrait structurellement jamais arriver avec un resolveur
+  // deterministe comme resolveEventProjectId (voir HIST-V1B1) — a savoir
+  // qu'un meme evenement soit classe differemment entre le regroupement
+  // initial (computeEviction, appele sur la totalite du tableau courant a
+  // CHAQUE logEvent) et la re-verification post-eviction. La sequence exacte
+  // ci-dessous est deduite de l'implementation de enforceRetentionSync :
+  //  - push e1 : computeEviction([e1])                    -> 1 appel
+  //  - push e2 : computeEviction([e1,e2])                 -> 2 appels
+  //  - push e3 : computeEviction([e1,e2,e3])               -> 3 appels
+  //    (e1,e3 -> "A" ; e2 -> "B" ; plafond "A"=1 -> e1 evince)
+  //    -> re-verification du bucket "A" sur les survivants [e2,e3]  -> 2 appels
+  // En forcant la re-verification a classer AUSSI e2 dans "A" (alors que le
+  // regroupement l'avait mis dans "B"), le compte re-verifie (2) depasse le
+  // plafond (1) -> RetentionInvariantError.
+  const script = ["ignore1", "ignore2", "ignore3", "A", "B", "A", "A", "A"];
+  let call = 0;
+  const classify = () => script[call++];
+  configureRetention({ classify, perProjectCap: 1, systemCap: 5 });
+
+  logEvent(null, "tick", { tag: "e1" });
+  logEvent(null, "tick", { tag: "e2" });
+  assert.throws(() => logEvent(null, "tick", { tag: "e3" }), RetentionInvariantError);
+});
+
+test("clearAll reinitialise retentionConfig : une configuration ne fuite jamais vers le test/journal suivant", () => {
+  configureRetention({ classify: byPayloadProject, perProjectCap: 1, systemCap: 1 });
+  clearAll();
+  for (let i = 0; i < MAX_EVENTS + 5; i++) logEvent(null, "tick", { project: "p1", i });
+  // Sans le reset de clearAll, la retention par bucket (plafond 1) serait
+  // restee active et n'aurait laisse qu'un seul evenement — le comportement
+  // legacy MAX_EVENTS (2000) doit s'appliquer a la place.
+  assert.equal(getEvents().length, MAX_EVENTS);
 });
