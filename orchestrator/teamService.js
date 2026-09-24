@@ -25,6 +25,7 @@ const stateValidator = require("./stateValidator");
 const projectRegistry = require("./projectRegistry");
 const eventAttribution = require("./eventAttribution");
 const decisionsRetention = require("./decisionsRetention");
+const timelineCursor = require("./timelineCursor");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -654,10 +655,26 @@ function createTeamService(deps) {
 
   // Lecture seule — copie defensive (jamais la reference interne de state.projects,
   // pour qu'un appelant ne puisse jamais muter le registre en dehors de
-  // registerProjectOpen). Ordre non garanti : un appelant qui a besoin d'un
-  // ordre precis (le plus recent d'abord, etc.) trie lui-meme.
+  // registerProjectOpen).
+  //
+  // HIST-V1C : deux ajouts, strictement additifs, pour /api/projects —
+  // aucun champ existant retire/transforme, donc aucune regression pour un
+  // appelant qui n'attendait que la forme d'avant :
+  //  - `reachable` (voir projectRegistry.isProjectReachable) : calcule ICI, a
+  //    la LECTURE, jamais persiste (memes garanties que la fonction elle-
+  //    meme : un dossier absent aujourd'hui peut redevenir accessible
+  //    demain) ;
+  //  - tri par `lastOpenedAt` decroissant (le plus recent d'abord), desormais
+  //    garanti plutot que laisse a la charge de chaque appelant. Ceci N'EST
+  //    PAS une reintroduction de `time` comme autorite de retention/
+  //    attribution (voir getProjectTimeline plus haut, qui n'utilise QUE
+  //    l'ordre physique du tableau pour les evenements) : state.projects est
+  //    une collection totalement distincte, sans notion d'eviction/retention,
+  //    ou trier par horodatage n'a jamais ete que du confort d'affichage.
   function getProjects() {
-    return state.projects.map((p) => ({ ...p }));
+    return state.projects
+      .map((p) => ({ ...p, reachable: projectRegistry.isProjectReachable(p) }))
+      .sort((a, b) => (a.lastOpenedAt < b.lastOpenedAt ? 1 : a.lastOpenedAt > b.lastOpenedAt ? -1 : 0));
   }
 
   function findAgent(agentId) {
@@ -2918,6 +2935,178 @@ function createTeamService(deps) {
     };
   }
 
+  // --- HIST-V1C : Timeline persistee d'UN projet, pas necessairement le ----
+  // projet actif (jamais currentProjectId() — a la difference de
+  // getHistory()/getRunDetail() ci-dessus, qui restent volontairement bornes
+  // au projet courant). La donnee sous-jacente (state.runs,
+  // decisions.getEvents()) n'a jamais ete scopee au projet courant au niveau
+  // du STOCKAGE — seules ces deux fonctions choisissaient de filtrer sur
+  // currentProjectId(). getProjectTimeline accepte donc un `projectId`
+  // EXPLICITE, pour n'importe quel projet CONNU (registre OU au moins un
+  // run), pas seulement celui actuellement ouvert.
+  //
+  // ISOLATION : reutilise EXCLUSIVEMENT eventAttribution.resolveEventProjectId
+  // (meme autorite d'attribution que la retention, voir
+  // decisions.configureRetention plus haut) — jamais une deuxieme regle qui
+  // pourrait diverger. Le filtre `resolveEventProjectId(...) === projectId`
+  // exclut STRUCTURELLEMENT System et tout evenement non-attribuable (les
+  // deux resolvent vers null, qui n'egale jamais un projectId reel) — ce
+  // n'est jamais un cas particulier code a part.
+  //
+  // ORDRE : decisions.js est append-only par construction (voir son entete)
+  // — la liste isolee est donc DEJA dans l'ordre physique/chronologique.
+  // "Plus recent d'abord" est un .reverse() de CET ordre, JAMAIS un tri sur
+  // `event.time` : deux evenements a horodatage identique ou non-monotone
+  // (collision possible de Date.now() sous forte frequence) conservent ainsi
+  // TOUJOURS le meme ordre relatif que celui dans lequel logEvent les a
+  // reellement recus — exactement la meme autorite que
+  // decisionsRetention.computeEviction ("seule la position dans le tableau
+  // recu compte, jamais event.time"). Le curseur resout sa position dans CE
+  // MEME tableau .reverse() par recherche d'`id` — jamais par time, jamais
+  // par index de page precedente, jamais par un chemin (voir
+  // timelineCursor.js et la resolution ci-dessous).
+  const PROJECT_ID_FORMAT = /^[0-9a-f]{16}$/i;
+
+  // "Connu" = present dans le registre (voir projectRegistry.js) OU au moins
+  // un run lui appartient deja dans state.runs — les deux sont verifies car
+  // aucune relation stricte n'existe entre eux (un projet peut avoir des
+  // runs sans jamais avoir ete enregistre via registerProjectOpen, voir son
+  // entete : "aucune exigence d'appartenance ni de joignabilite du dossier
+  // projet pour attribuer un evenement historique").
+  function isKnownProject(projectId) {
+    if (projectRegistry.findProject(state.projects, projectId)) return true;
+    return state.runs.some((r) => r && r.projectId === projectId);
+  }
+
+  // Un `kind` filtre soit sur event.type directement, soit (pour un
+  // evenement "decision") sur payload.category — meme distinction que
+  // eventAttribution.eventKey, rendue explicite ici plutot que fusionnee.
+  // Repetable : matche des qu'UN SEUL des kinds demandes correspond.
+  function timelineEventMatchesKind(event, kinds) {
+    if (!kinds.length) return true;
+    for (const kind of kinds) {
+      if (event.type === kind) return true;
+      if (event.type === "decision" && event.payload && event.payload.category === kind) return true;
+    }
+    return false;
+  }
+
+  // Forme STABLE, independante de la langue de l'interface (voir HIST-V1C
+  // FINAL DESIGN) : `kind` = event.type tel quel ; `category` seulement
+  // present pour un evenement "decision" qui en porte une — jamais fusionne,
+  // jamais invente pour un evenement qui n'en a pas. `payload` jamais
+  // filtre/resume, transmis tel quel (memes garanties que
+  // getRunDetail().decisions aujourd'hui).
+  function shapeTimelineEvent(event) {
+    const shaped = { id: event.id, runId: event.runId, time: event.time, kind: event.type, payload: event.payload };
+    if (event.type === "decision" && event.payload && typeof event.payload.category === "string") {
+      shaped.category = event.payload.category;
+    }
+    return shaped;
+  }
+
+  function getProjectTimeline(projectId, options = {}) {
+    if (typeof projectId !== "string" || !PROJECT_ID_FORMAT.test(projectId)) {
+      throw apiError("INVALID_PROJECT_ID", "projectId invalide : doit etre exactement 16 caracteres hexadecimaux.");
+    }
+    if (!isKnownProject(projectId)) {
+      throw apiError("PROJECT_NOT_FOUND", "Ce projet est inconnu (jamais ouvert, aucun run associe).");
+    }
+
+    // limit : 50 par defaut, [1,200] sinon rejet explicite — jamais un clamp
+    // silencieux (meme philosophie que decisions.configureRetention, qui
+    // refuse deja une config mal formee plutot que de deviner une valeur a
+    // sa place).
+    let limit = 50;
+    if (options.limit !== undefined) {
+      const n = typeof options.limit === "string" ? Number(options.limit) : options.limit;
+      if (!Number.isInteger(n) || n < 1 || n > 200) {
+        throw apiError("INVALID_LIMIT", "limit doit etre un entier entre 1 et 200.");
+      }
+      limit = n;
+    }
+
+    const kinds = (Array.isArray(options.kind) ? options.kind : options.kind !== undefined ? [options.kind] : []).filter(
+      (k) => typeof k === "string" && k
+    );
+    const runIdFilter = typeof options.runId === "string" && options.runId ? options.runId : null;
+
+    // since/until : bornes ISO 8601 optionnelles sur event.time — un filtre
+    // d'AFFICHAGE supplementaire seulement, jamais une autorite de
+    // retention/attribution (celles-ci restent exclusivement
+    // resolveEventProjectId + l'ordre physique du tableau, entierement
+    // inchangees par ce filtre). Mal forme -> rejet explicite, jamais une
+    // plage silencieusement ignoree.
+    let sinceMs = null;
+    let untilMs = null;
+    if (options.since !== undefined) {
+      const parsed = Date.parse(options.since);
+      if (Number.isNaN(parsed)) throw apiError("INVALID_DATE_RANGE", "since doit etre une date ISO 8601 valide.");
+      sinceMs = parsed;
+    }
+    if (options.until !== undefined) {
+      const parsed = Date.parse(options.until);
+      if (Number.isNaN(parsed)) throw apiError("INVALID_DATE_RANGE", "until doit etre une date ISO 8601 valide.");
+      untilMs = parsed;
+    }
+    if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) {
+      throw apiError("INVALID_DATE_RANGE", "since doit etre anterieur ou egal a until.");
+    }
+
+    // ISOLATION : unique autorite d'attribution, identique a la retention.
+    const isolated = decisions
+      .getEvents()
+      .filter((event) => eventAttribution.resolveEventProjectId(event, state.runs) === projectId);
+
+    const filtered = isolated.filter((event) => {
+      if (!timelineEventMatchesKind(event, kinds)) return false;
+      if (runIdFilter !== null && event.runId !== runIdFilter) return false;
+      if (sinceMs !== null && event.time < sinceMs) return false;
+      if (untilMs !== null && event.time > untilMs) return false;
+      return true;
+    });
+
+    // "Plus recent d'abord" = .reverse() de l'ordre physique/append-only —
+    // JAMAIS un .sort() sur event.time (voir l'entete ci-dessus).
+    const ordered = filtered.slice().reverse();
+
+    let startIndex = 0;
+    if (options.cursor !== undefined) {
+      const decoded = timelineCursor.decodeCursor(options.cursor);
+      if (!decoded) {
+        throw apiError("INVALID_CURSOR", "Le curseur fourni est illisible ou mal forme.");
+      }
+      // Resolution UNIQUEMENT dans `ordered`, deja isole a `projectId` (et
+      // deja filtre par kind/runId/since/until) : un id evince par la
+      // retention, un id invente, ou un id d'un AUTRE projet produisent
+      // EXACTEMENT la meme reponse — jamais de distinction (indemontrable
+      // avec les donnees existantes, voir HIST-V1C FINAL DESIGN section 1).
+      // Chercher dans le journal NON isole revelerait qu'un id existe
+      // ailleurs — une fuite d'isolation — d'ou la recherche exclusivement
+      // dans `ordered`.
+      const idx = ordered.findIndex((event) => event.id === decoded.id);
+      if (idx === -1) {
+        throw apiError("CURSOR_EXPIRED", "Ce curseur ne correspond plus a une position connue pour ce projet.");
+      }
+      startIndex = idx + 1;
+    }
+
+    const page = ordered.slice(startIndex, startIndex + limit);
+    const hasMore = startIndex + limit < ordered.length;
+    const nextCursor = hasMore ? timelineCursor.encodeCursor(page[page.length - 1].id) : null;
+
+    const retentionEntry =
+      state.decisionsRetention && state.decisionsRetention.perProject ? state.decisionsRetention.perProject[projectId] : null;
+    const evictedCount = retentionEntry && Number.isInteger(retentionEntry.evictedCount) ? retentionEntry.evictedCount : 0;
+
+    return {
+      projectId,
+      events: page.map(shapeTimelineEvent),
+      pageInfo: { nextCursor, hasMore, limit },
+      retention: { evictedCount },
+    };
+  }
+
   // --- Arret du run Equipe courant (pas le chat, pas l'orchestration classique)
   function stopRun({ requestId }) {
     const dir = getProjectDir();
@@ -3337,6 +3526,9 @@ function createTeamService(deps) {
     // HIST-V1A : registre de projets (voir orchestrator/projectRegistry.js).
     registerProjectOpen,
     getProjects,
+    // HIST-V1C : Timeline par projet EXPLICITE — jamais currentProjectId(),
+    // voir sa definition plus haut.
+    getProjectTimeline,
     // Expose pour l'inspection dans les tests uniquement.
     _dispatcher: dispatcher,
     _attemptIntegrations: attemptIntegrations,

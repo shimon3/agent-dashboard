@@ -1547,6 +1547,17 @@ const TEAM_ERROR_STATUS = {
   TEAM_ALREADY_RUNNING: 409,
   RUN_NOT_FOUND: 404,
   AGENT_NOT_FOUND: 404,
+  // HIST-V1C : GET /api/projects/:projectId/timeline.
+  INVALID_PROJECT_ID: 400,
+  PROJECT_NOT_FOUND: 404,
+  INVALID_LIMIT: 400,
+  INVALID_CURSOR: 400,
+  // Curseur syntaxiquement valide mais dont l'id ne resout a rien dans ce
+  // projet — evince, invente, ou d'un autre projet produisent EXACTEMENT ce
+  // meme code (jamais de distinction, voir orchestrator/teamService.js:
+  // getProjectTimeline).
+  CURSOR_EXPIRED: 400,
+  INVALID_DATE_RANGE: 400,
 };
 
 function sendTeamError(res, err, requestId) {
@@ -1674,6 +1685,53 @@ app.get("/api/reports", (_req, res) => {
 app.get("/api/reports/:runId", (req, res) => {
   try {
     res.json({ ok: true, report: reportService.getReport(req.params.runId) });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// HIST-V1C — registre des projets connus (voir orchestrator/projectRegistry.js
+// et teamService.getProjects()). N'expose JAMAIS `path` (le chemin brut du
+// dossier) dans cette reponse HTTP : cette route sert uniquement a decouvrir
+// des projectId pour /api/projects/:projectId/timeline ci-dessous, qui n'a
+// structurellement pas besoin du chemin — teamService.getProjects() le garde
+// tel quel en interne (pour un futur usage interne), seule cette route
+// l'omet a la sortie. Aucun parametre en V1 : le nombre de projets reellement
+// ouverts reste petit.
+app.get("/api/projects", (_req, res) => {
+  try {
+    const projects = teamService
+      .getProjects()
+      .map(({ projectId, displayName, firstOpenedAt, lastOpenedAt, reachable }) => ({
+        projectId,
+        displayName,
+        firstOpenedAt,
+        lastOpenedAt,
+        reachable,
+      }));
+    res.json({ ok: true, projects });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// HIST-V1C — Timeline persistee d'UN projet, pas necessairement le projet
+// actif (isolation stricte par :projectId, voir
+// orchestrator/teamService.js:getProjectTimeline — jamais currentProjectId()
+// comme /api/team/history). Route strictement un adaptateur HTTP : ne touche
+// jamais state/decisions elle-meme, seulement teamService.getProjectTimeline().
+app.get("/api/projects/:projectId/timeline", (req, res) => {
+  const { cursor, limit, kind, runId, since, until } = req.query;
+  try {
+    const result = teamService.getProjectTimeline(req.params.projectId, {
+      cursor: typeof cursor === "string" ? cursor : undefined,
+      limit: limit === undefined ? undefined : limit,
+      kind: kind === undefined ? undefined : kind,
+      runId: typeof runId === "string" ? runId : undefined,
+      since: typeof since === "string" ? since : undefined,
+      until: typeof until === "string" ? until : undefined,
+    });
+    res.json({ ok: true, ...result });
   } catch (err) {
     sendTeamError(res, err, null);
   }
