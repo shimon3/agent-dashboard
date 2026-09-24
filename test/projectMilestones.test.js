@@ -401,6 +401,43 @@ test("sortMilestones : date/time manquante ou malformee ne fait jamais planter l
   assert.doesNotThrow(() => projectMilestones.sortMilestones(input));
 });
 
+// HIST-V2B : tie-break explicite par id ASC quand date+time sont strictement
+// identiques -- jamais un repli sur le tri stable du moteur (qui dependrait
+// de l'ordre physique d'insertion). Le critere prouve ici : un MEME ensemble
+// de milestones, fourni dans DEUX ordres physiques differents, doit produire
+// EXACTEMENT le meme resultat trie (voir HIST-V2B FINAL DESIGN section 2).
+test("sortMilestones : date+time identiques -> tie-break par id ASC", () => {
+  const m1 = { id: "imp_bbbb000000000000", date: "2026-09-24", time: "21:23:02+03:00" };
+  const m2 = { id: "imp_aaaa000000000000", date: "2026-09-24", time: "21:23:02+03:00" };
+  const sorted = projectMilestones.sortMilestones([m1, m2]);
+  assert.deepEqual(
+    sorted.map((m) => m.id),
+    ["imp_aaaa000000000000", "imp_bbbb000000000000"]
+  );
+});
+
+test("sortMilestones : le resultat d'un MEME ensemble de milestones est identique quel que soit l'ordre physique d'insertion fourni", () => {
+  const a = { id: "imp_aaaa000000000000", date: "2026-09-24", time: "21:23:02+03:00" };
+  const b = { id: "imp_bbbb000000000000", date: "2026-09-24", time: "21:23:02+03:00" };
+  const c = { id: "imp_cccc000000000000", date: "2026-09-24", time: "21:23:02+03:00" };
+
+  const orderX = projectMilestones.sortMilestones([c, a, b]).map((m) => m.id);
+  const orderY = projectMilestones.sortMilestones([b, c, a]).map((m) => m.id);
+  const orderZ = projectMilestones.sortMilestones([a, b, c]).map((m) => m.id);
+
+  assert.deepEqual(orderX, ["imp_aaaa000000000000", "imp_bbbb000000000000", "imp_cccc000000000000"]);
+  assert.deepEqual(orderX, orderY);
+  assert.deepEqual(orderX, orderZ);
+});
+
+test("sortMilestones : tie-break id ne fait jamais planter le tri si id est manquant/mal type", () => {
+  const input = [
+    { date: "2026-09-24", time: "21:23:02+03:00" }, // id absent
+    { id: 42, date: "2026-09-24", time: "21:23:02+03:00" }, // id mal type
+  ];
+  assert.doesNotThrow(() => projectMilestones.sortMilestones(input));
+});
+
 test("dedupeMilestonesById : conserve la derniere occurrence par id, ignore les entrees malformees", () => {
   const input = [
     { id: "x", title: "ancienne version" },

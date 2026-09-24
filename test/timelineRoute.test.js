@@ -1,9 +1,18 @@
-// test/timelineRoute.test.js — HIST-V1C : couverture HTTP REELLE des deux
-// nouvelles routes (GET /api/projects, GET /api/projects/:projectId/timeline)
-// — pas seulement des tests de fonctions internes (voir
-// test/teamServiceTimeline.test.js pour la couverture exhaustive
-// isolation/pagination/cursor/retention au niveau teamService, qui reste la
-// couche la plus precise/rapide pour ces scenarios).
+// test/timelineRoute.test.js — HIST-V1C : couverture HTTP REELLE des routes
+// (GET /api/projects, GET /api/projects/:projectId/timeline) — pas seulement
+// des tests de fonctions internes (voir test/teamServiceTimeline.test.js
+// pour la couverture exhaustive isolation/pagination/cursor/retention au
+// niveau teamService, qui reste la couche la plus precise/rapide pour ces
+// scenarios).
+//
+// HIST-V2B : etend ce meme fichier (meme harnais spawn/HTTP reutilise tel
+// quel, jamais duplique) avec GET /api/projects/:projectId/milestones — voir
+// test/teamServiceMilestones.test.js pour la couverture exhaustive
+// isolation/ordre/tie-break/whitelist au niveau teamService ; cette suite HTTP
+// prouve uniquement le CABLAGE reel de la nouvelle route (codes de statut,
+// forme JSON, non-regression de /timeline). Aucun import reel de milestones
+// n'est exerce ici (aucune route d'ecriture n'existe en V2B) : les scenarios
+// necessitant de vraies donnees de milestone restent au niveau teamService.
 //
 // Reutilise EXACTEMENT le meme precedent que test/chatRoute.test.js : spawn
 // de server.js comme process REEL, requetes HTTP brutes. AJOUT propre a ce
@@ -273,6 +282,75 @@ test("GET /api/projects/:projectId/timeline : cursor valide mais id introuvable 
     });
     assert.equal(res.status, 400);
     assert.equal(JSON.parse(res.body).code, "CURSOR_EXPIRED");
+  } finally {
+    stopServer(srv);
+  }
+});
+
+// --- HIST-V2B : GET /api/projects/:projectId/milestones ----------------
+
+test("GET /api/projects/:projectId/milestones : projectId mal forme -> 400 INVALID_PROJECT_ID", async () => {
+  const srv = await startServer();
+  try {
+    const res = await request(srv.port, { path: "/api/projects/not-a-valid-id/milestones", headers: HEADERS(srv) });
+    assert.equal(res.status, 400);
+    const parsed = JSON.parse(res.body);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, "INVALID_PROJECT_ID");
+  } finally {
+    stopServer(srv);
+  }
+});
+
+test("GET /api/projects/:projectId/milestones : projectId bien forme mais jamais vu -> 404 PROJECT_NOT_FOUND", async () => {
+  const srv = await startServer();
+  try {
+    const res = await request(srv.port, { path: `/api/projects/${"f".repeat(16)}/milestones`, headers: HEADERS(srv) });
+    assert.equal(res.status, 404);
+    assert.equal(JSON.parse(res.body).code, "PROJECT_NOT_FOUND");
+  } finally {
+    stopServer(srv);
+  }
+});
+
+test("GET /api/projects/:projectId/milestones : projet connu (switch reel) -> 200, forme exacte {ok, projectId, milestones}, sans pagination/cursor", async () => {
+  const srv = await startServer();
+  try {
+    const dir = tempProjectDir();
+    const projectId = await switchProject(srv, dir);
+
+    const res = await request(srv.port, { path: `/api/projects/${projectId}/milestones`, headers: HEADERS(srv) });
+    assert.equal(res.status, 200);
+    const parsed = JSON.parse(res.body);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.projectId, projectId);
+    assert.deepEqual(parsed.milestones, [], "aucun import reel en V2B : le registre de milestones est toujours vide");
+    assert.deepEqual(
+      Object.keys(parsed).sort(),
+      ["milestones", "ok", "projectId"],
+      "aucun champ de pagination (pageInfo/cursor) ne doit apparaitre : V2B n'est jamais paginee"
+    );
+  } finally {
+    stopServer(srv);
+  }
+});
+
+test("GET /api/projects/:projectId/milestones : un appel a cette route n'a AUCUN effet sur une reponse /timeline ulterieure pour le meme projet", async () => {
+  const srv = await startServer();
+  try {
+    const dir = tempProjectDir();
+    const projectId = await switchProject(srv, dir);
+
+    await request(srv.port, { path: `/api/projects/${projectId}/milestones`, headers: HEADERS(srv) });
+
+    const res = await request(srv.port, { path: `/api/projects/${projectId}/timeline`, headers: HEADERS(srv) });
+    assert.equal(res.status, 200);
+    const parsed = JSON.parse(res.body);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.projectId, projectId);
+    assert.deepEqual(parsed.events, []);
+    assert.deepEqual(parsed.pageInfo, { nextCursor: null, hasMore: false, limit: 50 });
+    assert.deepEqual(parsed.retention, { evictedCount: 0 });
   } finally {
     stopServer(srv);
   }

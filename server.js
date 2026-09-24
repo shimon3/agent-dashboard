@@ -1737,6 +1737,23 @@ app.get("/api/projects/:projectId/timeline", (req, res) => {
   }
 });
 
+// HIST-V2B — Milestones persistes d'UN projet (creation, grandes etapes,
+// jalons historiques), lecture seule, jamais paginee (voir
+// orchestrator/teamService.js:getProjectMilestones). Route strictement un
+// adaptateur HTTP mince : ne touche jamais state.projectMilestones
+// elle-meme, ne fait aucun reshape ici (deja fait par teamService via
+// shapeMilestone) — meme patron que /timeline ci-dessus. Aucun parametre de
+// requete : pas de cursor, pas de filtre, pas de pagination (voir HIST-V2
+// FINAL DESIGN FIX2).
+app.get("/api/projects/:projectId/milestones", (req, res) => {
+  try {
+    const result = teamService.getProjectMilestones(req.params.projectId);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
 // Arrete uniquement le run Equipe courant (pas le chat, pas l'orchestration
 // classique) — idempotent : sans run actif, renvoie alreadyStopped=true.
 app.post("/api/team/stop", (req, res) => {

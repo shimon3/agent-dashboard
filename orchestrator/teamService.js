@@ -26,6 +26,7 @@ const projectRegistry = require("./projectRegistry");
 const eventAttribution = require("./eventAttribution");
 const decisionsRetention = require("./decisionsRetention");
 const timelineCursor = require("./timelineCursor");
+const projectMilestonesModule = require("./projectMilestones");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -3107,6 +3108,52 @@ function createTeamService(deps) {
     };
   }
 
+  // HIST-V2B : forme PUBLIQUE d'un enregistrement projectMilestones[] --
+  // whitelist EXPLICITE champ par champ (jamais un spread brut de
+  // l'enregistrement persiste), meme discipline que shapeTimelineEvent
+  // ci-dessus. Aucun champ filesystem n'existe sur ce schema (rien a
+  // retirer pour cette raison), mais l'enumeration explicite protege quand
+  // meme contre une fuite future si le schema interne gagnait un jour un
+  // champ purement interne.
+  function shapeMilestone(m) {
+    const { id, sourceEntryId, projectId, date, time, category, title, commit, description, status, source, createdAt, updatedAt } = m;
+    return { id, sourceEntryId, projectId, date, time, category, title, commit, description, status, source, createdAt, updatedAt };
+  }
+
+  // HIST-V2B — Milestones persistes d'UN projet (creation, grandes etapes,
+  // jalons historiques -- voir orchestrator/projectMilestones.js), lecture
+  // seule, jamais paginee (ensemble petit et cure, voir HIST-V2 FINAL DESIGN
+  // FIX2). Reutilise EXACTEMENT isKnownProject ci-dessus -- state.projects[]
+  // et state.runs[] restent l'unique autorite de "projet connu" ; un
+  // projectId qui n'existe QUE dans state.projectMilestones[] (jamais dans
+  // projects[]/runs[]) reste PROJECT_NOT_FOUND, jamais une deuxieme
+  // definition de projet connu, jamais projectMilestones[] promu au rang
+  // d'autorite.
+  //
+  // Pipeline : isolation stricte par projectId (projectMilestonesModule.
+  // filterByProjectId, meme garantie d'isolation que resolveEventProjectId
+  // pour V1C) -> exclusion des enregistrements malformes
+  // (projectMilestonesModule.validateMilestone, defense en profondeur contre
+  // un state.json corrompu/edite a la main) -> tri chronologique
+  // deterministe (projectMilestonesModule.sortMilestones, autorite
+  // INDEPENDANTE de l'ordre physique qui fait foi pour V1C -- jamais un
+  // .sort(time) sur decisions[], jamais touche ici) -> shaping public
+  // explicite (shapeMilestone ci-dessus).
+  function getProjectMilestones(projectId) {
+    if (typeof projectId !== "string" || !PROJECT_ID_FORMAT.test(projectId)) {
+      throw apiError("INVALID_PROJECT_ID", "projectId invalide : doit etre exactement 16 caracteres hexadecimaux.");
+    }
+    if (!isKnownProject(projectId)) {
+      throw apiError("PROJECT_NOT_FOUND", "Ce projet est inconnu (jamais ouvert, aucun run associe).");
+    }
+
+    const isolated = projectMilestonesModule.filterByProjectId(state.projectMilestones, projectId);
+    const valid = isolated.filter((m) => projectMilestonesModule.validateMilestone(m).ok);
+    const ordered = projectMilestonesModule.sortMilestones(valid);
+
+    return { projectId, milestones: ordered.map(shapeMilestone) };
+  }
+
   // --- Arret du run Equipe courant (pas le chat, pas l'orchestration classique)
   function stopRun({ requestId }) {
     const dir = getProjectDir();
@@ -3529,6 +3576,9 @@ function createTeamService(deps) {
     // HIST-V1C : Timeline par projet EXPLICITE — jamais currentProjectId(),
     // voir sa definition plus haut.
     getProjectTimeline,
+    // HIST-V2B : Milestones par projet EXPLICITE, jamais paginee — voir sa
+    // definition plus haut.
+    getProjectMilestones,
     // Expose pour l'inspection dans les tests uniquement.
     _dispatcher: dispatcher,
     _attemptIntegrations: attemptIntegrations,

@@ -350,11 +350,31 @@ function milestoneSortKey(m) {
   return `${date}T${time}`;
 }
 
+// HIST-V2B : tie-break EXPLICITE par `id` (ASC) quand deux milestones
+// partagent exactement la meme cle date+time — jamais un repli implicite sur
+// le tri stable du moteur JS, qui ferait dependre le resultat de l'ORDRE
+// PHYSIQUE d'insertion dans le tableau recu (lui-meme un artefact de
+// l'historique des appels upsertMilestones, jamais une propriete du contenu
+// des milestones eux-memes). `id` est deterministe et derive UNIQUEMENT du
+// contenu (projectId+sourceEntryId pour un import, voir computeImportedId) —
+// deux reconstructions independantes du MEME ensemble de milestones, meme
+// arrivees dans un ordre d'insertion different, produisent donc TOUJOURS le
+// meme resultat trie (voir HIST-V2B FINAL DESIGN section 2). Un `id`
+// manquant/mal type ne fait jamais planter le tri : repli sur une chaine
+// vide, meme discipline que milestoneSortKey ci-dessus.
 function sortMilestones(milestones) {
   if (!Array.isArray(milestones)) return [];
-  return milestones
-    .slice()
-    .sort((a, b) => (milestoneSortKey(a) < milestoneSortKey(b) ? -1 : milestoneSortKey(a) > milestoneSortKey(b) ? 1 : 0));
+  return milestones.slice().sort((a, b) => {
+    const keyA = milestoneSortKey(a);
+    const keyB = milestoneSortKey(b);
+    if (keyA < keyB) return -1;
+    if (keyA > keyB) return 1;
+    const idA = typeof a.id === "string" ? a.id : "";
+    const idB = typeof b.id === "string" ? b.id : "";
+    if (idA < idB) return -1;
+    if (idA > idB) return 1;
+    return 0;
+  });
 }
 
 // Dedoublonnage DEFENSIF en lecture (jamais cense se produire si
