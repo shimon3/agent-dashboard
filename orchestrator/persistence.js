@@ -21,20 +21,30 @@ const COLLECTIONS = ["projects", "agents", "tasks", "runs", "reviews", "decision
 // si un schemaVersion absent (0) peut quand meme etre prouve sur, jamais ce
 // module — persistence.js reste volontairement ignorant de ce que "sur"
 // veut dire.
-const CURRENT_SCHEMA_VERSION = 1;
+//
+// HIST-V1B2B : passage a 2 — AUTORITE UNIQUE pour la version de schema dans
+// tout le depot (voir orchestrator/stateValidator.js, qui derive desormais
+// la sienne de celle-ci au lieu de maintenir sa propre valeur independante —
+// voir HIST-V1B2 FINAL DESIGN section 1). Un futur bump (3, 4, ...) ne
+// touchera plus jamais qu'UNE seule ligne, ici.
+const CURRENT_SCHEMA_VERSION = 2;
 
+// HIST-V1B2B : forme V2 par defaut (voir sanitizeRetention plus bas) —
+// state.decisionsRetention est desormais un champ REEL d'un etat frais,
+// jamais absent (contrairement a B2A ou aucun fichier n'atteignait jamais
+// schemaVersion 2 en production) : une toute nouvelle installation demarre
+// directement en V2, sans jamais avoir besoin de migrateToV2.
 function defaultState() {
-  const state = { schemaVersion: CURRENT_SCHEMA_VERSION };
+  const state = { schemaVersion: CURRENT_SCHEMA_VERSION, decisionsRetention: { perProject: {}, system: { evictedCount: 0 } } };
   for (const key of COLLECTIONS) state[key] = [];
   return state;
 }
 
-// HIST-V1B2A : forme cible (future V2, PAS encore active — voir
-// CURRENT_SCHEMA_VERSION plus haut, reste a 1 dans ce lot) pour
-// state.decisionsRetention : { perProject: { "<projectId>": { evictedCount
-// } }, system: { evictedCount } }. Compteurs UNIQUEMENT (jamais de liste
-// d'ids evinces, jamais d'horodatage) — voir orchestrator/decisions.js et
-// orchestrator/decisionsRetention.js pour ce qui les alimente.
+// HIST-V1B2B : forme V2 de state.decisionsRetention : { perProject: {
+// "<projectId>": { evictedCount } }, system: { evictedCount } }. Compteurs
+// UNIQUEMENT (jamais de liste d'ids evinces, jamais d'horodatage) — voir
+// orchestrator/decisions.js et orchestrator/decisionsRetention.js pour ce
+// qui les alimente.
 //
 // Un champ individuellement mal forme (compteur negatif/non entier) est
 // remis a 0 SANS jamais detruire les autres compteurs valides du meme objet
@@ -71,13 +81,15 @@ function sanitizeState(parsed) {
   for (const key of COLLECTIONS) {
     result[key] = Array.isArray(parsed[key]) ? parsed[key] : base[key];
   }
-  // HIST-V1B2A : round-trip PUREMENT OPTIONNEL — jamais synthetise pour un
-  // fichier qui ne porte pas ce champ (un vrai fichier V1 aujourd'hui n'en a
-  // jamais). Preserve/assainit `decisionsRetention` UNIQUEMENT s'il est deja
-  // present dans `parsed`, pour que ce champ ne soit jamais silencieusement
-  // perdu au prochain load/save d'un fichier qui le porterait deja (tests,
-  // ou futur fichier V2 une fois B2B active) — sans jamais faire gagner de
-  // semantique V2 a un fichier V1 ordinaire qui ne l'a jamais eu.
+  // HIST-V1B2B : round-trip OPTIONNEL au niveau du sanitizer — jamais
+  // synthetise ici pour un fichier qui ne porte pas ce champ. Un VRAI
+  // fichier V1 anterieur a B2B n'en a jamais eu : il reste absent du
+  // resultat de sanitizeState, exactement comme avant — c'est
+  // orchestrator/teamService.js:migrateToV2() qui l'ajoute explicitement,
+  // UNE FOIS, au moment de la migration (jamais ce module, qui reste
+  // volontairement ignorant de la notion de migration). Un fichier qui le
+  // porte deja (tout fichier ecrit par du code V2, y compris un etat frais
+  // via defaultState() ci-dessus) le voit correctement preserve/assaini.
   if (parsed.decisionsRetention !== undefined) {
     result.decisionsRetention = sanitizeRetention(parsed.decisionsRetention);
   }
@@ -143,9 +155,7 @@ module.exports = {
   sanitizeState,
   saveState,
   loadState,
-  // HIST-V1B2A : infrastructure preparatoire pour la future migration V1->V2
-  // (voir orchestrator/teamService.js, migrateToV2 — pas encore appelee en
-  // B2A). Exportee pour reutilisation directe par cette migration (meme
+  // Reutilisee directement par orchestrator/teamService.js:migrateToV2 (meme
   // fonction d'assainissement que sanitizeState, jamais une deuxieme
   // implementation) et par ses tests.
   sanitizeRetention,

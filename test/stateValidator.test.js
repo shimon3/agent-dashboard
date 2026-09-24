@@ -11,6 +11,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const stateValidator = require("../orchestrator/stateValidator");
+const persistence = require("../orchestrator/persistence");
 const agentModel = require("../orchestrator/agentModel");
 const { captureProjectContext } = require("../orchestrator/projectContext");
 
@@ -98,7 +99,13 @@ function makeRun(overrides = {}) {
   };
 }
 
-function state({ schemaVersion = 1, runs = [], tasks = [], agents = [] } = {}) {
+// HIST-V1B2B : le defaut represente desormais l'etat COURANT (schemaVersion
+// 2, voir orchestrator/persistence.js) — jamais un litteral independant :
+// derive directement de stateValidator.CURRENT_SCHEMA_VERSION (elle-meme
+// derivee de persistence.js) pour que ce fichier ne puisse plus jamais
+// diverger silencieusement d'un futur bump de schema, exactement le defaut
+// que HIST-V1B2 FINAL DESIGN section 1 corrige.
+function state({ schemaVersion = stateValidator.CURRENT_SCHEMA_VERSION, runs = [], tasks = [], agents = [] } = {}) {
   const s = { runs, tasks, agents };
   if (schemaVersion !== undefined) s.schemaVersion = schemaVersion;
   return s;
@@ -451,4 +458,29 @@ test("deux enregistrements projects[] partageant le meme projectId sont tous deu
   for (const { code } of result.invalidProjects) {
     assert.equal(code, stateValidator.REASON_CODES.GRAPH_INVALID);
   }
+});
+
+// --- HIST-V1B2B : autorite unique du schema (voir HIST-V1B2 FINAL DESIGN section 1) ---
+
+test("HIST-V1B2B : stateValidator.CURRENT_SCHEMA_VERSION === persistence.CURRENT_SCHEMA_VERSION (garde-fou permanent anti-divergence)", () => {
+  assert.equal(stateValidator.CURRENT_SCHEMA_VERSION, persistence.CURRENT_SCHEMA_VERSION);
+});
+
+test("validateState : options.currentSchemaVersion explicite prend le pas sur le defaut, dans les deux sens", () => {
+  const asLegacy = stateValidator.validateState(
+    { schemaVersion: 2, runs: [], tasks: [], agents: [] },
+    { currentSchemaVersion: 3 }
+  );
+  assert.equal(asLegacy.legacy, true, "schemaVersion 2 doit etre juge legacy si l'appelant declare que le courant est 3");
+
+  const asCurrent = stateValidator.validateState(
+    { schemaVersion: 1, runs: [], tasks: [], agents: [] },
+    { currentSchemaVersion: 1 }
+  );
+  assert.equal(asCurrent.legacy, false, "schemaVersion 1 ne doit PAS etre juge legacy si l'appelant declare que le courant est 1");
+});
+
+test("validateState : sans options.currentSchemaVersion, retombe sur le defaut derive de persistence.js (jamais une constante independante)", () => {
+  const result = stateValidator.validateState({ schemaVersion: persistence.CURRENT_SCHEMA_VERSION, runs: [], tasks: [], agents: [] });
+  assert.equal(result.legacy, false);
 });
