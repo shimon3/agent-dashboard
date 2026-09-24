@@ -19,6 +19,7 @@ const decisions = require("../orchestrator/decisions");
 const fileLocks = require("../orchestrator/fileLocks");
 const timelineCursor = require("../orchestrator/timelineCursor");
 const projectContext = require("../orchestrator/projectContext");
+const projectMilestones = require("../orchestrator/projectMilestones");
 
 const PROJECT_A = "a".repeat(16);
 const PROJECT_B = "b".repeat(16);
@@ -532,4 +533,76 @@ test("HIST-V1C : getProjects() trie par lastOpenedAt decroissant (le plus recent
 
   const order = service.getProjects().map((p) => p.displayName);
   assert.deepEqual(order, ["newest", "middle", "oldest"]);
+});
+
+// --- HIST-V2A : preuve de non-regression -- V1C ne voit JAMAIS
+// projectMilestones[] (voir HIST-V2 FINAL DESIGN FIX2 section 7 : contenu
+// display/history uniquement, jamais une autorite d'execution ni une
+// donnee que getProjectTimeline pourrait consulter) ------------------------
+
+test("HIST-V2A : getProjectTimeline() est BYTE-IDENTIQUE avec ou sans projectMilestones peuple dans le meme etat", () => {
+  const runs = [{ id: "run-a", projectId: PROJECT_A, status: "done" }];
+  const e1 = seedEntry("run-a", "task_completed", { taskId: "t1" });
+  const e2 = seedEntry("run-a", "decision", { message: "ok", category: "info" });
+  const stateFile = seedV1StateFile([e1, e2], runs);
+  const service = createTeamService(baseDeps({ stateFile }));
+  service.init();
+
+  const before = service.getProjectTimeline(PROJECT_A);
+
+  // Peuple projectMilestones[] directement dans l'etat interne (introspection
+  // de test uniquement, voir _getState) avec des entrees plausibles pour LE
+  // MEME projet -- si V1C les consultait de quelque facon que ce soit, le
+  // resultat changerait forcement ici.
+  const imported = projectMilestones.importMilestones(
+    service._getState().projectMilestones,
+    PROJECT_A,
+    [
+      {
+        id: "hist-v1c",
+        date: "2026-09-24",
+        time: "16:38:45+03:00",
+        category: "HISTORY",
+        title: "HIST-V1C",
+        commit: "8088c32",
+        description: "Ajout de l'API de lecture Timeline paginee par projet.",
+        status: "CONFIRMÉ PAR GIT",
+      },
+    ],
+    "2026-09-25T00:00:00.000Z"
+  );
+  assert.equal(imported.ok, true);
+  service._getState().projectMilestones = imported.milestones;
+  assert.equal(service._getState().projectMilestones.length, 1, "le peuplement a bien eu lieu, sinon ce test ne prouve rien");
+
+  const after = service.getProjectTimeline(PROJECT_A);
+  assert.deepEqual(after, before, "getProjectTimeline() doit etre totalement insensible a projectMilestones[]");
+});
+
+test("HIST-V2A : isKnownProject() reste inchange -- un projectId connu UNIQUEMENT via projectMilestones (jamais via projects[]/runs[]) reste PROJECT_NOT_FOUND pour V1C", () => {
+  const stateFile = seedV1StateFile([], []);
+  const service = createTeamService(baseDeps({ stateFile }));
+  service.init();
+
+  const onlyInMilestones = "d".repeat(16);
+  const imported = projectMilestones.importMilestones(
+    [],
+    onlyInMilestones,
+    [
+      {
+        id: "hist-v1a",
+        date: "2026-09-23",
+        time: "23:30:15+03:00",
+        category: "HISTORY",
+        title: "HIST-V1A",
+        commit: "0587c34",
+        description: "Ajout du registre persistant des projets.",
+        status: "CONFIRMÉ PAR GIT",
+      },
+    ],
+    "2026-09-25T00:00:00.000Z"
+  );
+  service._getState().projectMilestones = imported.milestones;
+
+  assert.throws(() => service.getProjectTimeline(onlyInMilestones), (err) => err.apiCode === "PROJECT_NOT_FOUND");
 });

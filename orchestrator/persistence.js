@@ -10,7 +10,17 @@ const os = require("os");
 
 const DEFAULT_STATE_FILE = path.join(os.homedir(), ".agent-dashboard", "orchestrator-state.json");
 
-const COLLECTIONS = ["projects", "agents", "tasks", "runs", "reviews", "decisions"];
+// HIST-V2A : "projectMilestones" ajoute ici, jamais comme champ dedie a la
+// decisionsRetention.js — un membre de COLLECTIONS est deja assaini/default
+// a [] pour tout etat existant qui ne le porte pas (voir sanitizeState
+// ci-dessous), SANS aucun bump de schemaVersion : contrairement a
+// decisionsRetention (HIST-V1B2B), qui necessitait une migration reelle
+// (eviction retroactive de decisions[] deja existantes), l'ajout de cette
+// collection ne transforme JAMAIS de donnee preexistante — un etat qui ne
+// l'a jamais eue obtient simplement [] au chargement, exactement comme
+// "reviews"/"decisions" l'ont toujours fait pour un fichier plus ancien qui
+// ne les portait pas encore. Voir test/persistence.test.js pour la preuve.
+const COLLECTIONS = ["projects", "agents", "tasks", "runs", "reviews", "decisions", "projectMilestones"];
 
 // SEC-P0.6A : marqueur explicite de version du format persiste. Un etat
 // FRAIS (fichier absent, voir loadState ENOENT plus bas) est le SEUL cas ou

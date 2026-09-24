@@ -198,3 +198,98 @@ test("HIST-V1B2B : un aller-retour save/load d'un VRAI etat V1 (anterieur a B2B,
     cleanup(file);
   }
 });
+
+// --- HIST-V2A : projectMilestones[] (membre de COLLECTIONS, AUCUN bump de
+// schemaVersion -- voir orchestrator/persistence.js, commentaire au-dessus
+// de COLLECTIONS : contrairement a decisionsRetention, cet ajout ne
+// transforme jamais de donnee preexistante) ---------------------------------
+
+test("HIST-V2A : defaultState() porte projectMilestones: [] sans toucher CURRENT_SCHEMA_VERSION", () => {
+  const state = defaultState();
+  assert.deepEqual(state.projectMilestones, []);
+  assert.equal(state.schemaVersion, CURRENT_SCHEMA_VERSION);
+});
+
+test("HIST-V2A : sanitizeState comble projectMilestones absent par [] pour un etat SCHEMA V2 existant", () => {
+  const sanitized = sanitizeState({ schemaVersion: 2, agents: [{ id: "a1" }] });
+  assert.deepEqual(sanitized.projectMilestones, []);
+});
+
+test("HIST-V2A : sanitizeState comble projectMilestones absent par [] pour un VRAI etat V1 (anterieur a toute notion de milestones), SANS bump de schemaVersion", () => {
+  const legacyV1State = { schemaVersion: 1, projects: [], agents: [], tasks: [], runs: [], reviews: [], decisions: [] };
+  const sanitized = sanitizeState(legacyV1State);
+  assert.deepEqual(sanitized.projectMilestones, []);
+  assert.equal(sanitized.schemaVersion, 1, "aucun bump : cet ajout ne necessite aucune migration, contrairement a decisionsRetention/B2B");
+});
+
+test("HIST-V2A : sanitizeState comble projectMilestones absent par [] pour un etat SANS schemaVersion du tout (fichier tres ancien)", () => {
+  const sanitized = sanitizeState({ agents: [] });
+  assert.deepEqual(sanitized.projectMilestones, []);
+  assert.equal(sanitized.schemaVersion, 0);
+});
+
+test("HIST-V2A : un champ projectMilestones du mauvais type est assaini vers [] sans planter, sans detruire le reste de l'etat", () => {
+  const sanitized = sanitizeState({ agents: [{ id: "a1" }], projectMilestones: "oups" });
+  assert.deepEqual(sanitized.projectMilestones, []);
+  assert.deepEqual(sanitized.agents, [{ id: "a1" }]);
+});
+
+test("HIST-V2A : sanitizeState preserve projectMilestones deja bien forme (round-trip)", () => {
+  const milestone = {
+    id: "imp_0123456789abcdef",
+    sourceEntryId: "hist-v1d",
+    projectId: "a".repeat(16),
+    date: "2026-09-24",
+    time: "21:23:02+03:00",
+    category: "HISTORY",
+    title: "HIST-V1D",
+    commit: "685d0d6",
+    description: "Ajout de l'interface Timeline.",
+    status: "CONFIRMÉ PAR GIT",
+    source: "import:PROJECT_TIMELINE",
+    createdAt: "2026-09-25T00:00:00.000Z",
+    updatedAt: null,
+  };
+  const sanitized = sanitizeState({ agents: [], projectMilestones: [milestone] });
+  assert.deepEqual(sanitized.projectMilestones, [milestone]);
+});
+
+test("HIST-V2A : saveState puis loadState fait un aller-retour fidele pour projectMilestones", () => {
+  const file = tempFile();
+  try {
+    const milestone = {
+      id: "man_11111111-1111-1111-1111-111111111111",
+      sourceEntryId: null,
+      projectId: "b".repeat(16),
+      date: "2026-09-25",
+      time: null,
+      category: "FEATURE",
+      title: "Jalon manuel",
+      commit: null,
+      description: "Ajoute a la main.",
+      status: "MANUEL",
+      source: "manual",
+      createdAt: "2026-09-25T00:00:00.000Z",
+      updatedAt: null,
+    };
+    const state = { ...defaultState(), projectMilestones: [milestone] };
+    saveState(state, file);
+    const { state: loaded } = loadState(file);
+    assert.deepEqual(loaded.projectMilestones, [milestone]);
+  } finally {
+    cleanup(file);
+  }
+});
+
+test("HIST-V2A : un aller-retour save/load d'un VRAI etat V1 (jamais projectMilestones) obtient [] au chargement, jamais une exception", () => {
+  const file = tempFile();
+  try {
+    const legacyV1State = { schemaVersion: 1, projects: [], agents: [{ id: "a1" }], tasks: [], runs: [], reviews: [], decisions: [] };
+    saveState(legacyV1State, file);
+    const { state } = loadState(file);
+    assert.deepEqual(state.projectMilestones, []);
+    assert.equal(state.schemaVersion, 1);
+  } finally {
+    cleanup(file);
+  }
+});
