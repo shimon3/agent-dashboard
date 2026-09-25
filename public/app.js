@@ -2698,12 +2698,17 @@ const timelineProjectPickerUnreachableIcon = document.getElementById("timelinePr
 const timelineProjectPickerMenu = document.getElementById("timelineProjectPickerMenu");
 const timelineProjectPickerEmpty = document.getElementById("timelineProjectPickerEmpty");
 const timelineKindFilterEl = document.getElementById("timelineKindFilter");
+const timelineKindFilterFieldEl = document.getElementById("timelineKindFilterField");
 const timelineKindSuggestionsEl = document.getElementById("timelineKindSuggestions");
 const timelineRetentionWarningEl = document.getElementById("timelineRetentionWarning");
+const timelineSourceWarningEl = document.getElementById("timelineSourceWarning");
+const timelineAllProgressiveNoticeEl = document.getElementById("timelineAllProgressiveNotice");
 const timelineLoadingEl = document.getElementById("timelineLoading");
 const timelineEmptyEl = document.getElementById("timelineEmpty");
 const timelineListEl = document.getElementById("timelineList");
 const timelineLoadMoreBtn = document.getElementById("timelineLoadMoreBtn");
+const timelineModeTabsEl = document.getElementById("timelineModeTabs");
+const timelineTabpanelEl = document.getElementById("timelineTabpanel");
 
 let timelineProjects = []; // forme normalisee (voir projectOptionsFromApiResponse), jamais `path`
 let timelineSelectedProjectId = null;
@@ -2715,6 +2720,26 @@ let timelineRetentionEvictedCount = 0;
 let timelineLoading = false;
 let timelineLoadingMore = false;
 let timelineError = null;
+
+// HIST-V2D — mode selectionne (Tous / Jalons / Événements, voir
+// public/timelineHelpers.js:TIMELINE_MODES). "events" par defaut : PRESERVE
+// le comportement V1D des l'entree sur la page, jamais un mode different par
+// defaut qui changerait ce que voit un utilisateur n'ayant jamais touche au
+// selecteur. Changer de MODE seul n'est JAMAIS un isTimelineResetChange —
+// voir setTimelineMode plus bas : aucune donnee deja chargee (events OU
+// milestones) n'est jamais invalidee par un simple changement de mode.
+let timelineMode = "events";
+
+// HIST-V2D — cache milestones du projet Timeline COURANT uniquement (jamais
+// multi-projets, voir HIST-V2D DESIGN section 13) : charge au plus UNE fois
+// par projet (voir ensureTimelineMilestonesLoaded), reutilise tel quel entre
+// Jalons/Tous, jamais retrie cote client (voir
+// timelineHelpers.js:timelineMilestonesRenderOrder — l'ordre ASC de V2B,
+// "naissance du projet -> aujourd'hui", reste EXACTEMENT celui recu).
+let timelineMilestones = [];
+let timelineMilestonesLoaded = false;
+let timelineMilestonesLoading = false;
+let timelineMilestonesError = null;
 
 // HIST-V1D FINAL DESIGN section 4 (protection anti-course) : incremente
 // pour CHAQUE nouvelle requete de fond (reset projet/kind, y compris
@@ -2763,9 +2788,22 @@ async function initTimelineView() {
   timelinePageInfo = { nextCursor: null, hasMore: false, limit: 50 };
   timelineRetentionEvictedCount = 0;
   timelineError = null;
+  // HIST-V2D : mode initial = "events", pour PRESERVER le comportement V1D
+  // par defaut a chaque nouvelle entree sur la page (meme philosophie que le
+  // reset complet ci-dessus, deja applique a tout le reste de l'etat) —
+  // jamais un mode different qui persisterait silencieusement d'une session
+  // de page a l'autre. Milestones egalement invalidees : nouvelle session
+  // logique Timeline, jamais des donnees d'un projet precedent.
+  timelineMode = "events";
+  timelineMilestones = [];
+  timelineMilestonesLoaded = false;
+  timelineMilestonesLoading = false;
+  timelineMilestonesError = null;
+  renderTimelineModeTabs();
   closeTimelineProjectMenu(false);
   renderTimelineProjectPicker();
-  renderTimelineEvents();
+  renderTimelineFilterVisibility();
+  renderTimelineContent();
   await loadTimelineProjects(myToken);
 }
 
@@ -2944,7 +2982,13 @@ function selectTimelineProject(projectId) {
   timelineKindSuggestionSet = new Set();
   renderTimelineKindSuggestions();
   renderTimelineProjectPicker();
-  startTimelineQuery();
+  // HIST-V2D : un changement de PROJET invalide toujours milestones (events
+  // deja invalides ci-dessous par startTimelineQuery) — jamais un changement
+  // de kind seul (voir le handler timelineKindFilterEl plus bas, qui passe
+  // `false`) : le filtre kind n'a aucun sens pour les milestones (HIST-V2D
+  // DESIGN section 7), les invalider sur un simple changement de kind serait
+  // un refetch reseau inutile pour une donnee que ce filtre ne touche pas.
+  startTimelineQuery(true);
 }
 
 if (timelineProjectPickerTrigger) {
@@ -3022,14 +3066,22 @@ if (timelineKindFilterEl) {
     );
     if (!isReset) return;
     timelineSelectedKind = value;
-    startTimelineQuery();
+    // HIST-V2D : un changement de KIND seul ne touche JAMAIS milestones (le
+    // filtre kind n'a pas de sens pour elles, voir DESIGN section 7) —
+    // `false` ici, contrairement a selectTimelineProject ci-dessus.
+    startTimelineQuery(false);
   });
 }
 
 // Nouvelle requete de fond (reset) : projet ou filtre kind different de la
 // requete precedente — jamais utilisee pour "Charger plus" (voir
 // loadMoreTimeline ci-dessous, qui ne fait JAMAIS repartir de zero).
-function startTimelineQuery() {
+// HIST-V2D : `resetMilestones` distingue un changement de PROJET (true —
+// milestones invalidees, elles appartiennent a un projet different) d'un
+// changement de KIND seul (false — milestones inchangees, ce filtre ne les
+// concerne jamais). events/cursor/pageInfo sont TOUJOURS reinitialises dans
+// les deux cas (comportement V1D inchange).
+function startTimelineQuery(resetMilestones) {
   timelineRequestToken++;
   const myToken = timelineRequestToken;
   timelineEvents = [];
@@ -3037,8 +3089,19 @@ function startTimelineQuery() {
   timelineRetentionEvictedCount = 0;
   timelineError = null;
   timelineLoading = true;
-  renderTimelineEvents();
+  if (resetMilestones) {
+    timelineMilestones = [];
+    timelineMilestonesLoaded = false;
+    timelineMilestonesLoading = false;
+    timelineMilestonesError = null;
+  }
+  renderTimelineContent();
   fetchTimelinePage(myToken, undefined);
+  // Milestones : jamais fetchees en mode Evenements (HIST-V2D DESIGN "Mode
+  // switching/cache" — economie reseau tant que l'utilisateur ne demande
+  // jamais Jalons/Tous). ensureTimelineMilestonesLoaded reste idempotent :
+  // no-op si deja chargees/en vol/en erreur pour ce projet.
+  if (timelineMode !== "events") ensureTimelineMilestonesLoaded(myToken);
 }
 
 // "Charger plus" : continuation de la MEME requete logique — ne modifie que
@@ -3067,11 +3130,15 @@ async function fetchTimelinePage(myToken, cursor) {
     const data = await res.json();
     // Reponse perimee (une selection/filtre plus recent est deja parti) :
     // jamais rendue, jamais fusionnee — voir HIST-V1D FINAL DESIGN section 4.
-    if (myToken !== timelineRequestToken) return;
+    // HIST-V2D : isTimelineResponseStale (public/timelineHelpers.js) reste le
+    // MEME point de decision reutilise par ensureTimelineMilestonesLoaded
+    // ci-dessous — comportement identique a l'ancien `!==` inline (V1D),
+    // seulement factorise pour rester prouvable par mutation test.
+    if (isTimelineResponseStale(myToken, timelineRequestToken)) return;
     if (!data.ok) {
       timelineError = data.code || "error";
       timelineLoading = false;
-      renderTimelineEvents();
+      renderTimelineContent();
       showError(data.message || t("errors.timelineFailed"));
       return;
     }
@@ -3085,13 +3152,54 @@ async function fetchTimelinePage(myToken, cursor) {
     renderTimelineKindSuggestions();
     timelineError = null;
     timelineLoading = false;
-    renderTimelineEvents();
+    renderTimelineContent();
   } catch (err) {
-    if (myToken !== timelineRequestToken) return;
+    if (isTimelineResponseStale(myToken, timelineRequestToken)) return;
     timelineError = "network";
     timelineLoading = false;
-    renderTimelineEvents();
+    renderTimelineContent();
     showError(t("errors.timelineFailed"));
+  }
+}
+
+// HIST-V2D — charge les milestones du projet Timeline COURANT, UNE SEULE
+// FOIS (voir timelineMilestonesLoaded/timelineMilestonesError ci-dessus,
+// DESIGN "Mode switching/cache" : jamais reessaye automatiquement apres une
+// erreur, jamais reessaye si deja en vol ou deja charge). Reutilise
+// EXACTEMENT timelineRequestToken (JAMAIS un second jeton dedie) : une
+// reponse tardive du projet A, arrivant apres un changement de projet vers
+// B, est rejetee par la MEME comparaison que fetchTimelinePage ci-dessus —
+// symetrie deliberee avec la protection anti-course V1D deja en place.
+async function ensureTimelineMilestonesLoaded(myToken) {
+  if (timelineMilestonesLoaded || timelineMilestonesLoading || timelineMilestonesError) return;
+  const projectId = timelineSelectedProjectId;
+  if (!projectId) return;
+  timelineMilestonesLoading = true;
+  renderTimelineContent();
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/milestones`);
+    const data = await res.json();
+    // Reponse perimee (changement de projet/kind entre-temps) : jamais
+    // appliquee — MEME primitive isTimelineResponseStale que fetchTimelinePage
+    // ci-dessus (HIST-V2D IMPLEMENTATION "Race protection" : reutilise
+    // timelineRequestToken pour Events + Milestones, jamais un second jeton).
+    if (isTimelineResponseStale(myToken, timelineRequestToken)) return;
+    if (!data.ok) {
+      timelineMilestonesError = data.code || "error";
+      timelineMilestonesLoading = false;
+      renderTimelineContent();
+      return;
+    }
+    timelineMilestones = data.milestones;
+    timelineMilestonesLoaded = true;
+    timelineMilestonesError = null;
+    timelineMilestonesLoading = false;
+    renderTimelineContent();
+  } catch (err) {
+    if (isTimelineResponseStale(myToken, timelineRequestToken)) return;
+    timelineMilestonesError = "network";
+    timelineMilestonesLoading = false;
+    renderTimelineContent();
   }
 }
 
@@ -3140,6 +3248,367 @@ function renderTimelineEvents() {
   if (timelineLoadMoreBtn) timelineLoadMoreBtn.hidden = display.state !== "list" || !timelinePageInfo.hasMore;
 }
 
+// ============================================================================
+// HIST-V2D — mode selector (Tous / Jalons / Événements). renderTimelineEvents
+// ci-dessus reste EXACTEMENT le rendu du mode Evenements, INCHANGE (voir
+// IMPLEMENTATION "Preserve le comportement V1D") — tout ce qui suit est un
+// AJOUT : un dispatcher (renderTimelineContent) et deux nouveaux rendus
+// (Jalons, Tous), jamais une modification du chemin Evenements existant.
+// ============================================================================
+
+// HIST-V2D-FIX1 (finding C) : les 3 tabs partagent l'UNIQUE panel
+// #timelineTabpanel (jamais 3 sous-arbres separes, voir index.html) — son
+// aria-labelledby doit donc suivre dynamiquement l'id du tab ACTUELLEMENT
+// selectionne, mis a jour a chaque changement de mode, pour que la relation
+// tab <-> panel reste correcte pour un lecteur d'ecran.
+function renderTimelineModeTabs() {
+  if (!timelineModeTabsEl) return;
+  Array.from(timelineModeTabsEl.querySelectorAll(".timeline-mode-tab")).forEach((btn) => {
+    const active = btn.dataset.mode === timelineMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
+    if (active && timelineTabpanelEl && btn.id) timelineTabpanelEl.setAttribute("aria-labelledby", btn.id);
+  });
+}
+
+// Visibilite du filtre kind selon le mode (timelineModeFilterVisibility,
+// pure — voir public/timelineHelpers.js et HIST-V2D DESIGN section 7) :
+// MASQUE (jamais desactive-en-place) en Jalons/Tous, pour ne jamais laisser
+// croire qu'il filtre une source qu'il ne touche pas.
+function renderTimelineFilterVisibility() {
+  if (!timelineKindFilterFieldEl) return;
+  const visibility = timelineModeFilterVisibility(timelineMode);
+  timelineKindFilterFieldEl.hidden = !visibility.kind;
+}
+
+// Point d'entree UNIQUE de rendu de la zone Timeline (hors selecteur de
+// projet/mode) — TOUS les call-sites qui re-rendaient renderTimelineEvents()
+// directement en V1D appellent desormais celui-ci, pour que le mode
+// EFFECTIVEMENT actif au moment ou une reponse arrive determine le rendu
+// (et non plus toujours le mode Evenements). Masque par defaut les zones
+// specifiques au mode Tous avant de dispatcher : evite qu'un avertissement/
+// bandeau du mode Tous reste visible apres un retour a Evenements/Jalons,
+// sans dupliquer cette remise a zero dans renderTimelineEvents (INCHANGE).
+function renderTimelineContent() {
+  if (timelineSourceWarningEl) timelineSourceWarningEl.hidden = true;
+  if (timelineAllProgressiveNoticeEl) timelineAllProgressiveNoticeEl.hidden = true;
+  if (timelineMode === "milestones") return renderTimelineMilestonesView();
+  if (timelineMode === "all") return renderTimelineAllView();
+  return renderTimelineEvents();
+}
+
+// Mode "Jalons" seul : reutilise timelineDisplayState (meme fonction pure
+// que le mode Evenements, DESIGN section 5 : la priorite d'etat
+// no-project > loading > error > empty > list est generique, pas specifique
+// aux events) — jamais de pagination (timelineLoadMoreBtn toujours cache),
+// jamais de retention (concept propre aux events runtime). L'ordre affiche
+// est EXACTEMENT celui recu de l'API (timelineMilestonesRenderOrder,
+// identite stricte — voir DESIGN "Ne retrie pas Jalons en descendant").
+function renderTimelineMilestonesView() {
+  const display = timelineDisplayState({
+    noProjectSelected: !timelineSelectedProjectId,
+    loading: timelineMilestonesLoading,
+    error: timelineMilestonesError,
+    eventsCount: timelineMilestones.length,
+  });
+
+  if (timelineLoadingEl) timelineLoadingEl.hidden = display.state !== "loading";
+
+  if (timelineEmptyEl) {
+    timelineEmptyEl.hidden = display.state !== "empty" && display.state !== "no-project" && display.state !== "error";
+    if (display.state === "empty") timelineEmptyEl.textContent = t("timeline.emptyMilestones");
+    else if (display.state === "no-project") timelineEmptyEl.textContent = t("timeline.selectProject");
+    else if (display.state === "error") timelineEmptyEl.textContent = t("errors.timelineFailed");
+  }
+
+  if (timelineListEl) {
+    if (display.state === "list") renderTimelineMilestonesList(timelineListEl, timelineMilestones);
+    else timelineListEl.innerHTML = "";
+  }
+
+  if (timelineRetentionWarningEl) timelineRetentionWarningEl.hidden = true;
+  if (timelineLoadMoreBtn) timelineLoadMoreBtn.hidden = true;
+}
+
+// Mode "Tous" : union honnete milestones complets + events runtime
+// actuellement charges (HIST-V2D DESIGN section 6) — timelineAllModeDisplayState
+// (pure) decide priorite d'etat + degradation honnete (une source valide
+// reste visible meme si l'autre echoue, jamais masquee a cause de l'echec de
+// l'autre) + si le bandeau de pagination progressive doit apparaitre.
+function renderTimelineAllView() {
+  const display = timelineAllModeDisplayState({
+    noProjectSelected: !timelineSelectedProjectId,
+    milestonesLoading: timelineMilestonesLoading,
+    milestonesError: timelineMilestonesError,
+    milestonesLoaded: timelineMilestonesLoaded,
+    milestonesCount: timelineMilestones.length,
+    // eventsLoaded reutilise EXACTEMENT l'etat V1D existant (!timelineLoading)
+    // plutot qu'une nouvelle autorite parallele — timelineError est deja
+    // remis a null AVANT que timelineLoading passe a true (startTimelineQuery),
+    // donc aucune valeur perimee ne fuite pendant un chargement en cours.
+    eventsLoading: timelineLoading,
+    eventsError: timelineError,
+    eventsLoaded: !timelineLoading,
+    eventsCount: timelineEvents.length,
+    hasMore: timelinePageInfo.hasMore,
+  });
+
+  if (timelineLoadingEl) timelineLoadingEl.hidden = display.state !== "loading";
+
+  if (timelineEmptyEl) {
+    timelineEmptyEl.hidden = display.state !== "empty" && display.state !== "no-project" && display.state !== "error";
+    if (display.state === "empty") timelineEmptyEl.textContent = t("timeline.emptyAll");
+    else if (display.state === "no-project") timelineEmptyEl.textContent = t("timeline.selectProject");
+    else if (display.state === "error") timelineEmptyEl.textContent = t("errors.timelineFailed");
+  }
+
+  if (timelineListEl) {
+    if (display.state === "list") {
+      // HIST-V2D-FIX1 (BLOCKER) : adaptRuntimeEvent (public/timelineHelpers.js)
+      // convertit chaque event brut ({kind,...}, forme API V1C) vers la forme
+      // attendue par buildTimelineEventNode ({type,...}) AVANT le merge —
+      // meme adaptation que celle deja appliquee par renderTimelineEvents()
+      // pour le mode Evenements, ici appliquee au mode Tous ou elle manquait
+      // (cause racine du bug "events.undefined").
+      const adaptedEvents = display.eventsVisible ? timelineEvents.map(adaptRuntimeEvent) : [];
+      const merged = mergeTimelineEntries(display.milestonesVisible ? timelineMilestones : [], adaptedEvents);
+      renderTimelineMergedList(timelineListEl, merged);
+    } else {
+      timelineListEl.innerHTML = "";
+    }
+  }
+
+  if (timelineRetentionWarningEl) timelineRetentionWarningEl.hidden = true; // concept Evenements uniquement
+
+  if (timelineSourceWarningEl) {
+    if (display.milestonesWarning) {
+      timelineSourceWarningEl.hidden = false;
+      timelineSourceWarningEl.textContent = t("timeline.milestonesUnavailableWarning");
+    } else if (display.eventsWarning) {
+      timelineSourceWarningEl.hidden = false;
+      timelineSourceWarningEl.textContent = t("timeline.eventsUnavailableWarning");
+    } else {
+      timelineSourceWarningEl.hidden = true;
+    }
+  }
+
+  // Jamais pretendre que "Tous" est l'historique runtime complet tant que
+  // hasMore=true (DESIGN section 6) — visible uniquement si des events sont
+  // effectivement affiches ET qu'il en reste a charger.
+  if (timelineAllProgressiveNoticeEl) timelineAllProgressiveNoticeEl.hidden = !display.showAllModeProgressiveNotice;
+
+  if (timelineLoadMoreBtn) timelineLoadMoreBtn.hidden = display.state !== "list" || !display.eventsVisible || !timelinePageInfo.hasMore;
+}
+
+// --- Construction des noeuds DOM Jalons/Tous --------------------------
+// Duplique DELIBEREMENT une petite partie de la construction par-item deja
+// faite dans buildTimelineItems (evenements) plutot que de refactoriser
+// cette fonction partagee avec Activity/Run Panel — HIST-V2D reste
+// scope-limite a la page Timeline, et toucher une fonction partagee avec
+// d'autres pages pour un besoin propre a UNE page augmenterait le risque de
+// regression hors-perimetre sans necessite reelle.
+
+// Jalons : distinct visuellement d'un event runtime PAR STRUCTURE (icone
+// dediee "rocket", categorie + commit + description longue), jamais
+// seulement par couleur (HIST-V2D DESIGN section 5/14). N'affiche JAMAIS
+// id/sourceEntryId/source/createdAt/updatedAt — details d'implementation
+// import, aucune valeur pour l'utilisateur.
+function buildMilestoneNode(m) {
+  const item = document.createElement("div");
+  item.className = "milestone-item";
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className = "milestone-icon";
+  iconWrap.innerHTML = icon("rocket", "icon-sm");
+
+  const body = document.createElement("div");
+  body.className = "milestone-body";
+
+  const top = document.createElement("div");
+  top.className = "milestone-top";
+  const category = document.createElement("span");
+  category.className = "milestone-category";
+  category.textContent = m.category;
+  const time = document.createElement("span");
+  time.className = "milestone-time";
+  time.textContent = m.time ? `${m.date} ${m.time}` : m.date;
+  top.append(category, time);
+  body.appendChild(top);
+
+  const title = document.createElement("div");
+  title.className = "milestone-title";
+  title.textContent = m.title;
+  body.appendChild(title);
+
+  if (m.description) {
+    const desc = document.createElement("div");
+    desc.className = "milestone-description";
+    desc.textContent = m.description;
+    body.appendChild(desc);
+  }
+
+  if (m.commit || m.status) {
+    const meta = document.createElement("div");
+    meta.className = "milestone-meta";
+    if (m.commit) {
+      const commitEl = document.createElement("span");
+      commitEl.className = "milestone-commit";
+      commitEl.textContent = m.commit;
+      meta.appendChild(commitEl);
+    }
+    if (m.status) {
+      const statusEl = document.createElement("span");
+      statusEl.className = "milestone-status";
+      statusEl.textContent = m.status;
+      meta.appendChild(statusEl);
+    }
+    body.appendChild(meta);
+  }
+
+  item.append(iconWrap, body);
+  return item;
+}
+
+// Event runtime en mode Tous : meme vocabulaire visuel que buildTimelineItems
+// (.timeline-item/is-<severity>, icone ACTIVITY_ICONS, kindLabel) — sans le
+// groupement par jour (gere globalement par renderTimelineMergedList
+// ci-dessous, uniforme sur les 2 sources).
+function buildTimelineEventNode(e) {
+  const severity = severityForEntry(e);
+  const item = document.createElement("div");
+  item.className = `timeline-item is-${severity}`;
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className = "timeline-icon";
+  iconWrap.innerHTML = icon(ACTIVITY_ICONS[e.type] || "activity", "icon-sm");
+
+  const body = document.createElement("div");
+  body.className = "timeline-body";
+  const top = document.createElement("div");
+  top.className = "timeline-top";
+  const label = document.createElement("span");
+  label.className = "timeline-label";
+  label.textContent = kindLabel(e.type, e.payload && e.payload.category, t);
+  const time = document.createElement("span");
+  time.className = "timeline-time";
+  time.textContent = new Date(e.time).toLocaleString(currentLocale());
+  top.append(label, time);
+  body.appendChild(top);
+
+  const detail = document.createElement("div");
+  detail.className = "timeline-detail";
+  detail.textContent = e.type === "decision" ? e.payload.message : "";
+  if (detail.textContent) body.appendChild(detail);
+
+  item.append(iconWrap, body);
+  return item;
+}
+
+// Mode Jalons seul : ordre IDENTITE stricte (timelineMilestonesRenderOrder),
+// jamais un tri cote client, jamais un groupement par jour (pas demande par
+// le design — liste simple, complete, non paginee).
+function renderTimelineMilestonesList(container, milestones) {
+  container.innerHTML = "";
+  timelineMilestonesRenderOrder(milestones).forEach((m) => container.appendChild(buildMilestoneNode(m)));
+}
+
+// Mode Tous : `mergedEntries` est DEJA trie/tie-broken par mergeTimelineEntries
+// (pure, voir public/timelineHelpers.js) — cette fonction ne fait QUE
+// dispatcher chaque entree vers le bon constructeur de noeud et inserer un
+// en-tete de groupe-jour entre deux entrees dont le jour local differe
+// (purement visuel, jamais un reordonnancement — meme principe que
+// buildTimelineItems/groupByDay).
+function renderTimelineMergedList(container, mergedEntries) {
+  container.innerHTML = "";
+  let lastDayKey = null;
+  mergedEntries.forEach((entry) => {
+    const d = new Date(entry.sortKeyMs);
+    const dayKey = d.toDateString();
+    if (dayKey !== lastDayKey) {
+      lastDayKey = dayKey;
+      const header = document.createElement("div");
+      header.className = "timeline-group-header";
+      header.textContent = timelineDayGroupLabel(entry.sortKeyMs);
+      container.appendChild(header);
+    }
+    container.appendChild(entry.kind === "milestone" ? buildMilestoneNode(entry.raw) : buildTimelineEventNode(entry.raw));
+  });
+}
+
+// Changement de MODE (Tous/Jalons/Evenements) : JAMAIS un isTimelineResetChange
+// (HIST-V2D DESIGN section 8) — aucune donnee deja chargee (events OU
+// milestones) n'est invalidee, timelineRequestToken n'est PAS incremente
+// ici. Charge les milestones au premier passage vers Jalons/Tous pour ce
+// projet (idempotent, voir ensureTimelineMilestonesLoaded) ; en mode Tous,
+// charge egalement la premiere page d'events SEULEMENT si, pour une raison
+// reelle, aucune n'a encore ete chargee et qu'aucun chargement n'est deja en
+// cours (jamais un refetch si les events existent deja — meme projet, meme
+// requete logique que le mode Evenements).
+function setTimelineMode(mode) {
+  if (!isValidTimelineMode(mode) || mode === timelineMode) return;
+  timelineMode = mode;
+  renderTimelineModeTabs();
+  renderTimelineFilterVisibility();
+
+  // HIST-V2D-FIX1 (finding B) : entrer en mode Tous alors qu'un filtre kind
+  // est actif rendrait "Tous" trompeur — les events deja charges (et tout
+  // Load More ulterieur, qui reutilise toujours timelineSelectedKind)
+  // resteraient silencieusement filtres, alors que le champ filtre est
+  // masque dans ce mode (voir renderTimelineFilterVisibility). Efface le
+  // filtre ET son champ UI, puis reutilise EXACTEMENT startTimelineQuery
+  // (meme fonction, meme protection timelineRequestToken, meme chemin que
+  // n'importe quel autre reset events) avec resetMilestones=false : les
+  // milestones du meme projet ne sont JAMAIS invalidees par un changement
+  // de filtre kind (DESIGN section 7) — ensureTimelineMilestonesLoaded,
+  // appele par startTimelineQuery des lors que timelineMode!=="events", est
+  // idempotent et ne refait rien si elles sont deja chargees/en vol/en
+  // erreur pour ce projet. Revenir ensuite a Evenements reutilise ces MEMES
+  // events desormais non filtres (changement de mode seul = jamais un
+  // refetch, voir setTimelineMode plus bas).
+  if (mode === "all" && timelineSelectedKind) {
+    timelineSelectedKind = "";
+    if (timelineKindFilterEl) timelineKindFilterEl.value = "";
+    startTimelineQuery(false);
+    return;
+  }
+
+  renderTimelineContent();
+  if (mode === "events") return;
+  ensureTimelineMilestonesLoaded(timelineRequestToken);
+  if (mode === "all" && timelineSelectedProjectId && !timelineEvents.length && !timelineLoading && !timelineError) {
+    timelineLoading = true;
+    renderTimelineContent();
+    fetchTimelinePage(timelineRequestToken, undefined);
+  }
+}
+
+if (timelineModeTabsEl) {
+  timelineModeTabsEl.addEventListener("click", (evt) => {
+    const btn = evt.target.closest(".timeline-mode-tab");
+    if (btn) setTimelineMode(btn.dataset.mode);
+  });
+  // Pattern tablist standard (APG "automatic activation") : les fleches
+  // deplacent le focus ET activent immediatement l'onglet cible — adapte a
+  // un petit tablist de 3 items comme celui-ci. tabIndex roving (0 sur
+  // l'onglet actif, -1 sur les autres, voir renderTimelineModeTabs) pour que
+  // Tab n'entre qu'une seule fois dans le groupe.
+  timelineModeTabsEl.addEventListener("keydown", (evt) => {
+    const tabs = Array.from(timelineModeTabsEl.querySelectorAll(".timeline-mode-tab"));
+    const index = tabs.indexOf(document.activeElement);
+    if (index === -1) return;
+    let target = null;
+    if (evt.key === "ArrowRight") target = tabs[(index + 1) % tabs.length];
+    else if (evt.key === "ArrowLeft") target = tabs[(index - 1 + tabs.length) % tabs.length];
+    else if (evt.key === "Home") target = tabs[0];
+    else if (evt.key === "End") target = tabs[tabs.length - 1];
+    if (!target) return;
+    evt.preventDefault();
+    target.focus();
+    setTimelineMode(target.dataset.mode);
+  });
+}
+
 // Changement de langue EN COURS d'une requete : ne touche jamais
 // timelineRequestToken (la donnee demandee ne depend pas de la langue) —
 // simplement rejoue le rendu depuis les donnees deja en memoire, sans
@@ -3151,7 +3620,7 @@ onLanguageChange(() => {
   if (sidebarViewPages.timeline && !sidebarViewPages.timeline.hidden) {
     renderTimelineProjectMenu();
     renderTimelineProjectPicker();
-    renderTimelineEvents();
+    renderTimelineContent();
   }
 });
 

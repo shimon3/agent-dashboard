@@ -643,6 +643,25 @@
     <section class="view-page" id="view-timeline" hidden>
       <div class="view-page-header"><div><h2 data-i18n="nav.timeline">Timeline</h2><p data-i18n="timeline.subtitle">Journal complet des evenements d'un projet, evenement par evenement</p></div></div>
 
+      <!-- HIST-V2D : selecteur de mode Tous/Jalons/Evenements — meme pattern
+           accessible deja eprouve que .task-board-tabs (role=tablist/tab,
+           aria-selected), avec en plus une navigation clavier fleches/Home/End
+           (voir public/app.js). Mode initial = Evenements (data-mode="events"
+           actif), pour preserver le comportement V1D par defaut. -->
+      <!-- HIST-V2D-FIX1 (finding C) : aria-controls sur chaque tab pointe vers
+           l'UNIQUE panel de contenu partage ci-dessous (#timelineTabpanel) —
+           les 3 modes rendent dans la MEME region DOM (jamais 3 sous-arbres
+           caches/affiches independamment, a la difference de .mode-tabs
+           Chat/Orchestration/Equipe) ; aria-labelledby du panel est mis a
+           jour dynamiquement vers l'id du tab actif (voir
+           renderTimelineModeTabs dans public/app.js), pattern standard pour
+           un tablist a panel unique dynamiquement rempli. -->
+      <div class="timeline-mode-tabs" id="timelineModeTabs" role="tablist" data-i18n-aria-label="timeline.modeSelectorAriaLabel">
+        <button type="button" class="timeline-mode-tab" id="timelineModeTabAll" role="tab" aria-selected="false" tabindex="-1" aria-controls="timelineTabpanel" data-mode="all" data-i18n="timeline.modeAll">Tous</button>
+        <button type="button" class="timeline-mode-tab" id="timelineModeTabMilestones" role="tab" aria-selected="false" tabindex="-1" aria-controls="timelineTabpanel" data-mode="milestones" data-i18n="timeline.modeMilestones">Jalons</button>
+        <button type="button" class="timeline-mode-tab active" id="timelineModeTabEvents" role="tab" aria-selected="true" tabindex="0" aria-controls="timelineTabpanel" data-mode="events" data-i18n="timeline.modeEvents">Événements</button>
+      </div>
+
       <section class="timeline-controls panel-card">
         <div class="timeline-project-picker" id="timelineProjectPickerField">
           <button type="button" class="timeline-project-picker-trigger" id="timelineProjectPickerTrigger" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="timelineProjectPickerCurrent" data-i18n-title="timeline.projectPickerAriaLabel" data-i18n-aria-label="timeline.projectPickerAriaLabel">
@@ -655,7 +674,11 @@
           <p class="timeline-project-picker-empty" id="timelineProjectPickerEmpty" data-i18n="timeline.noProjectsYet" hidden></p>
         </div>
 
-        <div class="timeline-filter-field">
+        <!-- HIST-V2D : masque (jamais desactive-en-place, voir
+             timelineModeFilterVisibility dans public/timelineHelpers.js) en
+             mode Jalons/Tous — ce filtre n'a jamais de sens pour les
+             milestones (vocabulaire disjoint des events runtime). -->
+        <div class="timeline-filter-field" id="timelineKindFilterField">
           <label for="timelineKindFilter" data-i18n="timeline.filterKindLabel">Filtrer par type</label>
           <input type="text" id="timelineKindFilter" list="timelineKindSuggestions" dir="ltr" data-i18n-placeholder="timeline.filterKindPlaceholder" placeholder="Tous" autocomplete="off" />
           <datalist id="timelineKindSuggestions"></datalist>
@@ -663,8 +686,15 @@
       </section>
 
       <p class="timeline-retention-warning" id="timelineRetentionWarning" hidden></p>
+      <!-- HIST-V2D : degradation honnete mode Tous -- nomme explicitement LA
+           source en echec, jamais un message generique, jamais masquer la
+           source valide restante (voir renderTimelineAllView). -->
+      <p class="timeline-retention-warning timeline-source-warning" id="timelineSourceWarning" hidden></p>
+      <!-- HIST-V2D : mode Tous — visible tant que pageInfo.hasMore=true,
+           jamais pretendre que "Tous" est l'historique runtime complet. -->
+      <p class="timeline-retention-warning timeline-all-progressive-notice" id="timelineAllProgressiveNotice" data-i18n="timeline.allProgressiveNotice" hidden></p>
 
-      <section class="panel-card">
+      <section class="panel-card" id="timelineTabpanel" role="tabpanel" tabindex="0" aria-labelledby="timelineModeTabEvents">
         <p class="timeline-loading" id="timelineLoading" data-i18n="timeline.loading" hidden></p>
         <p class="timeline-empty" id="timelineEmpty" data-i18n="timeline.empty" hidden></p>
         <div class="timeline" id="timelineList" aria-live="polite"></div>

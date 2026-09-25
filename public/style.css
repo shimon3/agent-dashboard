@@ -2468,6 +2468,111 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
   .timeline-filter-field { flex: 1 1 auto; min-width: 0; }
 }
 
+/* HIST-V2D — masque (jamais desactive-en-place, voir renderTimelineFilterVisibility
+   dans public/app.js) en mode Jalons/Tous. */
+#timelineKindFilterField[hidden] { display: none; }
+
+/* ============================================================================
+   TIMELINE VIEW — HIST-V2D. Selecteur de mode (Tous/Jalons/Evenements) —
+   meme pattern visuel/accessible deja eprouve que .task-board-tabs (voir
+   plus haut), instance dediee pour ne jamais coupler les deux composants.
+   ============================================================================ */
+
+.timeline-mode-tabs {
+  display: inline-flex;
+  gap: 4px;
+  background: var(--surface-secondary);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  margin-bottom: var(--space-3);
+}
+.timeline-mode-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-head);
+  font-weight: 600;
+  font-size: 0.8rem;
+  padding: 6px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.timeline-mode-tab.active { background: var(--surface); color: var(--text-primary); box-shadow: var(--shadow-xs); }
+.timeline-mode-tab:hover:not(.active) { color: var(--text-primary); }
+.timeline-mode-tab:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-subtle); }
+
+/* Mode Tous : bandeau degradation honnete (source en echec nommee
+   explicitement) et bandeau pagination progressive (jamais pretendre que
+   "Tous" est l'historique runtime complet tant que hasMore=true) — meme
+   habillage visuel que .timeline-retention-warning (classe de base
+   partagee), voir index.html. */
+.timeline-source-warning[hidden],
+.timeline-all-progressive-notice[hidden] { display: none; }
+
+/* ============================================================================
+   MILESTONES — HIST-V2D (modes Jalons/Tous). Distinct de .timeline-item PAR
+   STRUCTURE (icone dediee, categorie + commit + description longue), jamais
+   uniquement par couleur (voir HIST-V2D DESIGN section 5/14) — meme
+   connecteur vertical que .timeline-item pour rester visuellement coherent
+   avec le reste de la page.
+   ============================================================================ */
+
+.milestone-item { display: flex; gap: var(--space-3); position: relative; }
+.milestone-item:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 14px;
+  top: 30px;
+  bottom: calc(-1 * var(--space-4));
+  width: 1px;
+  background: var(--border);
+}
+.milestone-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  position: relative;
+  z-index: 1;
+}
+.milestone-body { min-width: 0; padding-bottom: var(--space-4); flex: 1; }
+.milestone-item:last-child .milestone-body { padding-bottom: 0; }
+.milestone-top { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+.milestone-category {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-secondary);
+  color: var(--text-secondary);
+}
+.milestone-time { font-size: 0.7rem; color: var(--text-tertiary); font-family: var(--font-mono); white-space: nowrap; }
+.milestone-title { margin-top: 4px; font-size: 0.85rem; font-weight: 600; color: var(--text-primary); word-break: break-word; }
+.milestone-description { margin-top: 2px; font-size: 0.78rem; color: var(--text-secondary); line-height: 1.4; word-break: break-word; }
+.milestone-meta { display: flex; align-items: center; gap: var(--space-3); margin-top: 6px; flex-wrap: wrap; }
+.milestone-commit { font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-tertiary); }
+.milestone-status {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-tertiary);
+}
+
+@media (max-width: 767px) {
+  .timeline-mode-tabs { width: 100%; }
+  .timeline-mode-tab { flex: 1; text-align: center; }
+}
+
 /* ============================================================================
    PROVIDERS — etape 7
    ============================================================================ */
