@@ -119,3 +119,45 @@ test("findProject retrouve un enregistrement existant par projectId, renvoie nul
   assert.deepEqual(found, result.projects[0]);
   assert.equal(projectRegistry.findProject(result.projects, "inconnu"), null);
 });
+
+// --- HIST-V2C : isProjectKnown -- meme regle conceptuelle que
+// teamService.js:isKnownProject (state.projects[] OU state.runs[], JAMAIS
+// projectMilestones[]), reimplementee ici comme fonction PURE et exportee
+// pour reutilisation hors de TeamService (voir scripts/import-project-milestones.js
+// et HIST-V2C DESIGN FIX1 section 1). ---------------------------------------
+
+const PROJECT_A = "a".repeat(16);
+
+test("isProjectKnown : connu via state.projects[] -> true", () => {
+  const state = { projects: [{ projectId: PROJECT_A, path: "x", displayName: "x", firstOpenedAt: "t", lastOpenedAt: "t" }], runs: [] };
+  assert.equal(projectRegistry.isProjectKnown(state, PROJECT_A), true);
+});
+
+test("isProjectKnown : connu UNIQUEMENT via state.runs[] (jamais dans projects[]) -> true", () => {
+  const state = { projects: [], runs: [{ id: "r1", projectId: PROJECT_A, status: "done" }] };
+  assert.equal(projectRegistry.isProjectKnown(state, PROJECT_A), true);
+});
+
+test("isProjectKnown : inconnu partout -> false", () => {
+  const state = { projects: [], runs: [] };
+  assert.equal(projectRegistry.isProjectKnown(state, PROJECT_A), false);
+});
+
+test("isProjectKnown : n'accede JAMAIS a state.projectMilestones -- meme presente pour ce projectId, reste false", () => {
+  const state = {
+    projects: [],
+    runs: [],
+    projectMilestones: [{ id: "imp_x", projectId: PROJECT_A, sourceEntryId: "x" }],
+  };
+  assert.equal(
+    projectRegistry.isProjectKnown(state, PROJECT_A),
+    false,
+    "projectMilestones[] ne doit jamais pouvoir, a lui seul, rendre un projectId connu"
+  );
+});
+
+test("isProjectKnown : state.runs absent/mal forme ne fait jamais planter (repli sur projects[] uniquement)", () => {
+  assert.equal(projectRegistry.isProjectKnown({ projects: [] }, PROJECT_A), false);
+  assert.equal(projectRegistry.isProjectKnown({ projects: [], runs: null }, PROJECT_A), false);
+  assert.equal(projectRegistry.isProjectKnown({ projects: [], runs: "pas un tableau" }, PROJECT_A), false);
+});

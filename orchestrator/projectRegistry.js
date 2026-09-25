@@ -89,9 +89,35 @@ function isProjectReachable(project) {
   return captured.context.projectId === project.projectId;
 }
 
+// HIST-V2C : forme PURE et EXPORTABLE de la notion "projet connu" — prend
+// `state` en parametre explicite (jamais par fermeture), pour etre
+// reutilisable par un outil externe (voir scripts/import-project-milestones.js)
+// SANS instancier orchestrator/teamService.js (lourd : deps WS/auth/dispatcher
+// completes, hors de propos pour un script one-shot en lecture/ecriture
+// ponctuelle de l'etat). Logiquement EQUIVALENTE a la fonction privee
+// isKnownProject() de teamService.js (meme regle : connu via state.projects[]
+// OU state.runs[], jamais via projectMilestones[] — voir HIST-V2 FINAL DESIGN
+// FIX2 section 7 et la revue independante HIST-V2B section 3) — mais PAS
+// litteralement partagee avec elle : teamService.js reste hors du perimetre
+// de ce round (voir HIST-V2C DESIGN FIX1 section 1). Un futur round pourra
+// faire deleguer teamService.js vers cette meme fonction pour eliminer la
+// duplication pour de vrai ; en attendant, test/importProjectMilestones.test.js
+// verifie la non-divergence des deux implementations sur des fixtures
+// partagees.
+//
+// projectMilestones[] N'EST JAMAIS CONSULTE ICI, intentionnellement : cette
+// fonction ne doit jamais pouvoir rendre un projectId "connu" a partir de ses
+// seuls jalons historiques — c'est l'invariant central que ce round doit
+// preserver (un import ne peut jamais devenir sa propre autorite).
+function isProjectKnown(state, projectId) {
+  if (findProject(state.projects, projectId)) return true;
+  return Array.isArray(state.runs) && state.runs.some((r) => r && r.projectId === projectId);
+}
+
 module.exports = {
   projectDisplayNameFromPath,
   registerProjectOpen,
   findProject,
   isProjectReachable,
+  isProjectKnown,
 };

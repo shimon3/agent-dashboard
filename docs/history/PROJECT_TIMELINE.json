@@ -1,0 +1,472 @@
+[
+  {
+    "date": "2026-09-07",
+    "time": "10:15:44+03:00",
+    "category": "FOUNDATION",
+    "title": "Création d'Agent Dashboard",
+    "commit": "64b2fc6",
+    "description": "Première application locale Electron/web pilotant Claude Code et Codex CLI avec chat, orchestration maître/esclave et suivi des tokens.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-fondation"
+  },
+  {
+    "date": "2026-09-07",
+    "time": "10:45:46+03:00",
+    "category": "UI",
+    "title": "Onglets Chat et Orchestration",
+    "commit": "214d7a4",
+    "description": "Séparation des deux usages principaux dans l'interface.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-onglets-chat-orchestration"
+  },
+  {
+    "date": "2026-09-07",
+    "time": "11:55:25+03:00",
+    "category": "FEATURE",
+    "title": "Team M1–M3",
+    "commit": "1ecd627",
+    "description": "Introduction du moteur multi-agents, des tâches, dépendances, décisions et de la persistance.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-team-m1-m3"
+  },
+  {
+    "date": "2026-09-07",
+    "time": "12:22:10+03:00",
+    "category": "FEATURE",
+    "title": "Team M4",
+    "commit": "56af85e",
+    "description": "Ajout de l'interface Équipe et correction d'un faux succès découvert lors d'un test réel.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-team-m4"
+  },
+  {
+    "date": "2026-09-07",
+    "time": "13:13:33+03:00",
+    "category": "FIX",
+    "title": "Verdicts structurés",
+    "commit": "861af8f",
+    "description": "La validation des tâches utilise des verdicts structurés et accepte les vérifications sans écriture.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-verdicts-structures"
+  },
+  {
+    "date": "2026-09-07",
+    "time": "13:15:11+03:00",
+    "category": "RELEASE",
+    "title": "P0 stable",
+    "commit": "861af8f",
+    "description": "Publication du tag annoté v0.1.0-p0.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-p0-stable"
+  },
+  {
+    "date": "2026-09-07",
+    "time": "14:14:25+03:00",
+    "category": "FEATURE",
+    "title": "Remédiation QA",
+    "commit": "dce7438",
+    "description": "Ajout des cycles automatiques de correction et de revérification.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-remediation-qa"
+  },
+  {
+    "date": "2026-09-08",
+    "time": "11:59:29+03:00",
+    "category": "FEATURE",
+    "title": "Coordination owner/follower",
+    "commit": "4799a5b",
+    "description": "Coordination des tâches principales et de leurs tâches suiveuses.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-coordination-owner-follower"
+  },
+  {
+    "date": "2026-09-08",
+    "time": "12:04:25+03:00",
+    "category": "FEATURE",
+    "title": "Tokens Team",
+    "commit": "1e21736",
+    "description": "Suivi de la consommation de tokens par tâche et par run.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-tokens-team"
+  },
+  {
+    "date": "2026-09-08",
+    "time": "12:11:46+03:00",
+    "category": "FEATURE",
+    "title": "Human review et retry",
+    "commit": "8a852ba",
+    "description": "Ajout de la reprise humaine, de l'édition des agents proposés et du retry ciblé.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-human-review-retry"
+  },
+  {
+    "date": "2026-09-08",
+    "time": "13:27:50+03:00",
+    "category": "SECURITY",
+    "title": "Arrêt de processus borné",
+    "commit": "6c5012d",
+    "description": "Les prompts d'agent ne peuvent plus demander une terminaison large de processus.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-arret-processus-borne"
+  },
+  {
+    "date": "2026-09-08",
+    "time": "13:52:20+03:00",
+    "category": "HISTORY",
+    "title": "Run History P1.3",
+    "commit": "6eb2084",
+    "description": "Ajout de l'historique en lecture seule des runs terminés.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-run-history-p1-3"
+  },
+  {
+    "date": "2026-09-08",
+    "time": "23:40:48+03:00",
+    "category": "FEATURE",
+    "title": "Provider failover",
+    "commit": "06cea92",
+    "description": "Bascule automatique entre Claude et Codex sur incident structurel.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-provider-failover"
+  },
+  {
+    "date": "2026-09-09",
+    "time": "00:12:58+03:00",
+    "category": "TEST",
+    "title": "QA Guards",
+    "commit": "0660fa9",
+    "description": "Contrôle des verdicts QA et de la couverture des critères d'acceptation.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-qa-guards"
+  },
+  {
+    "date": "2026-09-14",
+    "time": "14:51:27+03:00",
+    "category": "UI",
+    "title": "Refonte premium",
+    "commit": "357a3b6",
+    "description": "Refonte de la navigation, du workspace de run et de la vue Team.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-refonte-premium"
+  },
+  {
+    "date": "2026-09-14",
+    "time": "15:30:14+03:00",
+    "category": "UI",
+    "title": "Task Board",
+    "commit": "61d4ffe",
+    "description": "Ajout des vues Board, List et Dependencies et du compositeur Team.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-task-board"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "09:56:39+03:00",
+    "category": "UI",
+    "title": "Internationalisation",
+    "commit": "7b94a79",
+    "description": "Ajout du français, de l'anglais, de l'hébreu et de la prise en charge RTL.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-internationalisation"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "10:40:47+03:00",
+    "category": "FEATURE",
+    "title": "Workspace Selector",
+    "commit": "4eff3ee",
+    "description": "Ajout de la sélection et de la validation du projet actif.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-workspace-selector"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "15:15:57+03:00",
+    "category": "FEATURE",
+    "title": "Templates Team V1",
+    "commit": "f48b830",
+    "description": "Ajout de workflows Team prédéfinis.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-templates-team-v1"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "16:20:49+03:00",
+    "category": "HISTORY",
+    "title": "Reports V1",
+    "commit": "351096e",
+    "description": "Ajout des rapports de runs et des détails d'activité.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-reports-v1"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "17:11:57+03:00",
+    "category": "FEATURE",
+    "title": "Isolation par worktrees",
+    "commit": "4619424",
+    "description": "Chaque tâche mutative peut travailler dans un worktree dédié.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-isolation-worktrees"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "22:17:03+03:00",
+    "category": "FEATURE",
+    "title": "Intégration Git contrôlée",
+    "commit": "64704f2",
+    "description": "Ajout du commit et de l'intégration validée des résultats de tâches.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-integration-git-controlee"
+  },
+  {
+    "date": "2026-09-15",
+    "time": "22:42:58+03:00",
+    "category": "DOCS",
+    "title": "Contexte projet persistant",
+    "commit": "7ee1cce",
+    "description": "Création de la documentation d'architecture, sécurité, roadmap et fonctionnalités.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-contexte-projet-persistant"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "06:05:32+03:00",
+    "category": "SECURITY",
+    "title": "Protection CWD",
+    "commit": "7eaa7eb",
+    "description": "Prévention du détournement d'exécutable depuis le dossier courant.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-protection-cwd"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "07:06:07+03:00",
+    "category": "SECURITY",
+    "title": "Plafonds de permissions",
+    "commit": "d124698",
+    "description": "Les permissions des agents sont limitées par des plafonds applicatifs.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-plafonds-permissions"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "09:29:33+03:00",
+    "category": "SECURITY",
+    "title": "Contexte projet immuable",
+    "commit": "670dad6",
+    "description": "Les opérations sensibles sont liées au contexte canonique capturé.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-contexte-projet-immuable"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "11:02:12+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P0.4",
+    "commit": "e361849",
+    "description": "Sécurisation des accès HTTP et WebSocket locaux.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p0-4"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "11:57:52+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P0.5A",
+    "commit": "f7c01ee",
+    "description": "Création d'une frontière sûre pour l'exécution Git.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p0-5a"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "13:14:44+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P0.5B1",
+    "commit": "88f62ce",
+    "description": "Neutralisation des configurations Git hostiles.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p0-5b1"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "14:58:07+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P0.5B2.1",
+    "commit": "6186f81",
+    "description": "Protection contre les attributs Git capables de déclencher une exécution.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p0-5b2-1"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "19:16:13+03:00",
+    "category": "FIX",
+    "title": "SEC-P1.5 Pairing Gate",
+    "commit": "be52685",
+    "description": "Correction des faux positifs de jumelage et du contournement CSS de l'attribut hidden.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p1-5-pairing-gate"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "19:16:29+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P1.6 Electron",
+    "commit": "4f514d0",
+    "description": "Durcissement du cycle de vie de l'exécutable autonome.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p1-6-electron"
+  },
+  {
+    "date": "2026-09-16",
+    "time": "23:25:41+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P0.6",
+    "commit": "7cd0858",
+    "description": "Validation de l'état persisté et de la confiance des worktrees.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p0-6"
+  },
+  {
+    "date": "2026-09-22",
+    "time": null,
+    "category": "SECURITY",
+    "title": "Revue SEC-P0.7A/B/C",
+    "commit": null,
+    "description": "Les documents relatent les cycles de revue et de correction réalisés avant leur commit.",
+    "status": "DOCUMENTÉ",
+    "id": "hist-revue-sec-p0-7abc"
+  },
+  {
+    "date": "2026-09-23",
+    "time": "09:39:02+03:00",
+    "category": "SECURITY",
+    "title": "Checkpoint SEC-P0.7A/B/C",
+    "commit": "e8e1b5c",
+    "description": "Premier checkpoint Git du modèle d'ownership et d'arrêt coordonné des processus.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-checkpoint-sec-p0-7abc"
+  },
+  {
+    "date": "2026-09-23",
+    "time": "13:09:53+03:00",
+    "category": "SECURITY",
+    "title": "SEC-P0.7 complété",
+    "commit": "89022bc",
+    "description": "Finalisation des blockers et correction critique de l'injection CMD/BAT.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-sec-p0-7-complete"
+  },
+  {
+    "date": "2026-09-23",
+    "time": "15:30:54+03:00",
+    "category": "TEST",
+    "title": "Clôture SEC-P0.7",
+    "commit": "e8d3979",
+    "description": "Validation réelle de l'exécutable packagé et de son arrêt sans résidu attribuable.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-cloture-sec-p0-7"
+  },
+  {
+    "date": "2026-09-23",
+    "time": "19:03:37+03:00",
+    "category": "RELEASE",
+    "title": "Beta Trust Pass",
+    "commit": "ea3218c",
+    "description": "Passage de confiance final pour les essais externes.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-beta-trust-pass"
+  },
+  {
+    "date": "2026-09-23",
+    "time": "23:30:15+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V1A",
+    "commit": "0587c34",
+    "description": "Ajout du registre persistant des projets.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1a"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "08:44:54+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V1B1",
+    "commit": "c356798",
+    "description": "Ajout de l'attribution déterministe des événements.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1b1"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "11:13:44+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V1B2A",
+    "commit": "cf59ccd",
+    "description": "Ajout de la fondation de rétention et de la migration V2 préparatoire.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1b2a"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "15:33:15+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V1B2B",
+    "commit": "79e2589",
+    "description": "Activation du schéma V2, de la migration et de la rétention continue par bucket.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1b2b"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "16:38:45+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V1C",
+    "commit": "8088c32",
+    "description": "Ajout de l'API de lecture Timeline paginée par projet.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1c"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "21:23:02+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V1D",
+    "commit": "685d0d6",
+    "description": "Ajout de l'interface Timeline (sélecteur de projet, filtre, pagination).",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1d"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "22:19:28+03:00",
+    "category": "FIX",
+    "title": "Correctif post-clôture HIST-V1D",
+    "commit": "4c397e6",
+    "description": "Rafraîchissement du sélecteur Timeline lors d'un changement de workspace actif.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v1d-post-close-fix"
+  },
+  {
+    "date": "2026-09-24",
+    "time": "23:31:01+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V2A",
+    "commit": "6dfc767",
+    "description": "Fondation persistante et pure pour les jalons historiques du projet (projectMilestones[]).",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v2a"
+  },
+  {
+    "date": "2026-09-25",
+    "time": "00:42:40+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V2B",
+    "commit": "92d4b1c",
+    "description": "Ajout de l'API de lecture des jalons historiques par projet (GET /api/projects/:projectId/milestones).",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v2b"
+  }
+]
