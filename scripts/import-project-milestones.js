@@ -40,7 +40,7 @@ const projectRegistry = require("../orchestrator/projectRegistry");
 const projectMilestones = require("../orchestrator/projectMilestones");
 const { renderProjectTimelineMarkdown } = require("./renderProjectTimelineMarkdown");
 
-const EXPECTED_ENTRY_COUNT = 47;
+const EXPECTED_ENTRY_COUNT = 49;
 const GIT_CONFIRMED_STATUS = "CONFIRMÉ PAR GIT";
 const COMMIT_FORMAT = /^[0-9a-f]{7,40}$/;
 

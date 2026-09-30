@@ -73,21 +73,21 @@ test.beforeEach(() => {
 });
 
 // =========================================================================
-// 1-3 : dataset reel = exactement 47 entrees, 47 sourceEntryId, unicite
+// 1-3 : dataset reel = exactement 49 entrees, 49 sourceEntryId, unicite
 // =========================================================================
 
-test("1. le dataset reel contient exactement 47 entrees", () => {
-  assert.equal(REAL_DATASET.length, 47);
+test("1. le dataset reel contient exactement 49 entrees", () => {
+  assert.equal(REAL_DATASET.length, 49);
 });
 
-test("2. les 47 entrees reelles portent chacune un sourceEntryId valide (regex/longueur)", () => {
+test("2. les 49 entrees reelles portent chacune un sourceEntryId valide (regex/longueur)", () => {
   for (const e of REAL_DATASET) {
     const check = projectMilestones.validateSourceEntryId(e.id);
     assert.equal(check.ok, true, `id "${e.id}" doit etre valide : ${check.message || ""}`);
   }
 });
 
-test("3. les 47 sourceEntryId reels sont strictement uniques", () => {
+test("3. les 49 sourceEntryId reels sont strictement uniques", () => {
   const ids = REAL_DATASET.map((e) => e.id);
   assert.equal(new Set(ids).size, ids.length);
 });
@@ -101,17 +101,17 @@ test("le dataset reel passe integralement validateCanonicalDataset (compte + con
 // 4-6 : import complet, reimport identique, correction d'une entree
 // =========================================================================
 
-test("4. import complet du dataset reel sur un etat vide -> 47 created, 0 updated, 0 unchanged", () => {
+test("4. import complet du dataset reel sur un etat vide -> 49 created, 0 updated, 0 unchanged", () => {
   const state = emptyState({ runs: [{ id: "r1", projectId: PROJECT_A, status: "done" }] });
   const plan = importTool.computeImportPlan({ rawEntries: REAL_DATASET, projectId: PROJECT_A, state, now: "2026-01-01T00:00:00.000Z" });
   assert.equal(plan.ok, true);
-  assert.equal(plan.created.length, 47);
+  assert.equal(plan.created.length, 49);
   assert.equal(plan.updated.length, 0);
   assert.equal(plan.unchanged.length, 0);
-  assert.equal(plan.milestones.length, 47);
+  assert.equal(plan.milestones.length, 49);
 });
 
-test("5. reimport identique une deuxieme fois -> 47 unchanged, aucun created/updated", () => {
+test("5. reimport identique une deuxieme fois -> 49 unchanged, aucun created/updated", () => {
   const state = emptyState({ runs: [{ id: "r1", projectId: PROJECT_A, status: "done" }] });
   const first = importTool.computeImportPlan({ rawEntries: REAL_DATASET, projectId: PROJECT_A, state, now: "2026-01-01T00:00:00.000Z" });
   const stateAfterFirst = { ...state, projectMilestones: first.milestones };
@@ -124,7 +124,7 @@ test("5. reimport identique une deuxieme fois -> 47 unchanged, aucun created/upd
   assert.equal(second.ok, true);
   assert.equal(second.created.length, 0);
   assert.equal(second.updated.length, 0);
-  assert.equal(second.unchanged.length, 47);
+  assert.equal(second.unchanged.length, 49);
   assert.deepEqual(second.milestones, first.milestones, "aucune reecriture inutile : le tableau resultant reste identique");
 });
 
@@ -141,7 +141,7 @@ test("6. correction d'une entree (titre) -> meme id, meme createdAt, exactement 
   assert.equal(second.ok, true);
   assert.equal(second.updated.length, 1);
   assert.equal(second.created.length, 0);
-  assert.equal(second.unchanged.length, 46);
+  assert.equal(second.unchanged.length, 48);
 
   const before = first.milestones.find((m) => m.sourceEntryId === "hist-v1d");
   const after = second.milestones.find((m) => m.sourceEntryId === "hist-v1d");
@@ -172,9 +172,9 @@ test("7bis. contrat commit/status viole (CONFIRMÉ PAR GIT sans commit valide) -
   assert.ok(plan.errors.some((err) => err.code === "DATASET_INVALID_COMMIT_FOR_STATUS"));
 });
 
-test("7ter. nombre d'entrees different de 47 -> rejet explicite", () => {
+test("7ter. nombre d'entrees different de 49 -> rejet explicite", () => {
   const state = emptyState({ runs: [{ id: "r1", projectId: PROJECT_A, status: "done" }] });
-  const truncated = REAL_DATASET.slice(0, 46);
+  const truncated = REAL_DATASET.slice(0, 48);
   const plan = importTool.computeImportPlan({ rawEntries: truncated, projectId: PROJECT_A, state, now: "2026-01-01T00:00:00.000Z" });
   assert.equal(plan.ok, false);
   assert.ok(plan.errors.some((err) => err.code === "DATASET_WRONG_COUNT"));
@@ -268,12 +268,12 @@ test("13. un milestone source:manual preexistant reste intact apres un import re
 // l'orchestration du SCRIPT lui-meme n'etait detecte par AUCUN test, puisque
 // l'ancienne version de ce test appelait projectMilestones.importMilestones()
 // directement, contournant entierement computeImportPlan(). Pour rester
-// compatible avec le garde-fou "exactement 47 entrees" (specifique a ce
-// dataset canonique, impose par validateCanonicalDataset), le second batch
-// retire une entree existante ET en ajoute une nouvelle synthetique -- un
-// dataset toujours valide a 47 entrees, qui exerce a la fois la disparition
-// et l'arrivee d'un sourceEntryId a travers le VRAI chemin de code du
-// script.
+// compatible avec le garde-fou "exactement N entrees" (N = EXPECTED_ENTRY_COUNT,
+// specifique a ce dataset canonique, impose par validateCanonicalDataset), le
+// second batch retire une entree existante ET en ajoute une nouvelle
+// synthetique -- un dataset toujours valide a N entrees, qui exerce a la fois
+// la disparition et l'arrivee d'un sourceEntryId a travers le VRAI chemin de
+// code du script. N = 49 depuis l'ajout de hist-v2c/hist-v2d (2026-09-30).
 test("14. computeImportPlan() reel : une entree disparue reste presente (upsert-only), une entree nouvelle est ajoutee, un milestone manuel reste intact", () => {
   const t1 = "2026-01-01T00:00:00.000Z";
   const t2 = "2026-01-02T00:00:00.000Z";
@@ -286,7 +286,7 @@ test("14. computeImportPlan() reel : une entree disparue reste presente (upsert-
   const state = emptyState({ runs: [{ id: "ra", projectId: PROJECT_A, status: "done" }], projectMilestones: [manual] });
   const first = importTool.computeImportPlan({ rawEntries: REAL_DATASET, projectId: PROJECT_A, state, now: t1 });
   assert.equal(first.ok, true);
-  assert.equal(first.milestones.length, 48, "les 47 importes + le milestone manuel preexistant");
+  assert.equal(first.milestones.length, 50, "les 49 importes + le milestone manuel preexistant");
 
   const disappearing = REAL_DATASET[0]; // "hist-fondation" -- retiree du batch suivant
   const arriving = {
@@ -299,8 +299,8 @@ test("14. computeImportPlan() reel : une entree disparue reste presente (upsert-
     status: "CONFIRMÉ PAR GIT",
     id: "hist-nouveau-jalon-synthetique-fix1",
   };
-  const secondRaw = [...REAL_DATASET.slice(1), arriving]; // 46 inchangees + 1 nouvelle = toujours 47
-  assert.equal(secondRaw.length, 47, "le second batch doit rester un dataset de 47 entrees valide, comme le VRAI dataset canonique le serait");
+  const secondRaw = [...REAL_DATASET.slice(1), arriving]; // 48 inchangees + 1 nouvelle = toujours 49
+  assert.equal(secondRaw.length, 49, "le second batch doit rester un dataset de 49 entrees valide, comme le VRAI dataset canonique le serait");
 
   const stateAfterFirst = { ...state, projectMilestones: first.milestones };
   const second = importTool.computeImportPlan({ rawEntries: secondRaw, projectId: PROJECT_A, state: stateAfterFirst, now: t2 });
@@ -308,11 +308,11 @@ test("14. computeImportPlan() reel : une entree disparue reste presente (upsert-
   assert.equal(second.ok, true);
   assert.equal(second.created.length, 1, "seule la nouvelle entree doit etre creee");
   assert.equal(second.updated.length, 0);
-  assert.equal(second.unchanged.length, 46, "les 46 entrees inchangees restent unchanged");
+  assert.equal(second.unchanged.length, 48, "les 48 entrees inchangees restent unchanged");
   assert.equal(
     second.milestones.length,
-    49,
-    "48 precedents (47 importes + 1 manuel) + 1 nouveau -- AUCUN prune de l'entree disparue"
+    51,
+    "50 precedents (49 importes + 1 manuel) + 1 nouveau -- AUCUN prune de l'entree disparue"
   );
 
   const orphan = second.milestones.find((m) => m.sourceEntryId === disappearing.id);
@@ -330,7 +330,7 @@ test("14. computeImportPlan() reel : une entree disparue reste presente (upsert-
 // 15 : restart/persistence (vraie I/O disque)
 // =========================================================================
 
-test("15. restart/persistence -- apres un vrai import via main(), une instance FRAICHE relit les 47 milestones depuis le disque", () => {
+test("15. restart/persistence -- apres un vrai import via main(), une instance FRAICHE relit les 49 milestones depuis le disque", () => {
   const stateFile = tempFilePath("state");
   const jsonPath = tempFilePath("json") + ".json";
   const mdPath = tempFilePath("md") + ".md";
@@ -349,7 +349,7 @@ test("15. restart/persistence -- apres un vrai import via main(), une instance F
 
   // Instance de lecture totalement FRAICHE, depuis le VRAI fichier sur disque.
   const { state: reloaded } = persistence.loadState(stateFile);
-  assert.equal(reloaded.projectMilestones.length, 47);
+  assert.equal(reloaded.projectMilestones.length, 49);
   assert.ok(fs.existsSync(mdPath));
 });
 
@@ -397,7 +397,7 @@ test("18. le Markdown calcule par computeImportPlan est deterministe pour le mem
   assert.equal(plan1.markdown, plan2.markdown);
 });
 
-test("19. les 47 entrees du dataset reel sont toutes representees dans le Markdown calcule", () => {
+test("19. les 49 entrees du dataset reel sont toutes representees dans le Markdown calcule", () => {
   const state = emptyState({ runs: [{ id: "ra", projectId: PROJECT_A, status: "done" }] });
   const plan = importTool.computeImportPlan({ rawEntries: REAL_DATASET, projectId: PROJECT_A, state, now: "2026-01-01T00:00:00.000Z" });
   for (const e of REAL_DATASET) assert.ok(plan.markdown.includes(e.title));
@@ -411,7 +411,7 @@ test("20. dataset invalide -> le Markdown REEL n'est jamais ecrit (ni l'etat)", 
   const projectId = projectContext.computeProjectId(dir);
 
   persistence.saveState(emptyState({ projects: [{ projectId, path: dir, displayName: "x", firstOpenedAt: "t", lastOpenedAt: "t" }] }), stateFile);
-  const corrupted = REAL_DATASET.slice(0, 46); // nombre invalide
+  const corrupted = REAL_DATASET.slice(0, 48); // nombre invalide
   fs.writeFileSync(jsonPath, JSON.stringify(corrupted), "utf8");
   const stateBefore = fs.readFileSync(stateFile, "utf8");
 

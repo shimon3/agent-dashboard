@@ -13,7 +13,7 @@ Les heures sont exprimees dans le fuseau enregistre par Git au moment de chaque 
 
 ## Chronologie complète
 
-Total : 47 jalon(s).
+Total : 49 jalon(s).
 
 | Date | Heure | Catégorie | Étape | Commit | Description | Statut |
 |---|---|---|---|---|---|---|
@@ -64,6 +64,8 @@ Total : 47 jalon(s).
 | 2026-09-24 | 22:19:28+03:00 | FIX | Correctif post-clôture HIST-V1D | `4c397e6` | Rafraîchissement du sélecteur Timeline lors d'un changement de workspace actif. | CONFIRMÉ PAR GIT |
 | 2026-09-24 | 23:31:01+03:00 | HISTORY | HIST-V2A | `6dfc767` | Fondation persistante et pure pour les jalons historiques du projet (projectMilestones[]). | CONFIRMÉ PAR GIT |
 | 2026-09-25 | 00:42:40+03:00 | HISTORY | HIST-V2B | `92d4b1c` | Ajout de l'API de lecture des jalons historiques par projet (GET /api/projects/:projectId/milestones). | CONFIRMÉ PAR GIT |
+| 2026-09-25 | 09:23:51+03:00 | HISTORY | HIST-V2C | `c2f7837` | Ajout de l'outil d'import canonique one-shot et de la projection Markdown pure, avec import initial du dataset canonique (47 jalons) dans docs/history/PROJECT_TIMELINE.json et .md. | CONFIRMÉ PAR GIT |
+| 2026-09-25 | 13:59:27+03:00 | HISTORY | HIST-V2D | `33bf9cb` | Ajout du sélecteur de mode Tous/Jalons/Événements dans l'interface Timeline (bandeaux de dégradation honnête, notice de chargement progressif). | CONFIRMÉ PAR GIT |
 
 ## Résumé par catégorie
 
@@ -73,7 +75,7 @@ Total : 47 jalon(s).
 | FEATURE | 11 |
 | FIX | 3 |
 | FOUNDATION | 1 |
-| HISTORY | 10 |
+| HISTORY | 12 |
 | RELEASE | 2 |
 | SECURITY | 13 |
 | TEST | 2 |

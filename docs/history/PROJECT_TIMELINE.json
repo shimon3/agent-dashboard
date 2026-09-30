@@ -468,5 +468,25 @@
     "description": "Ajout de l'API de lecture des jalons historiques par projet (GET /api/projects/:projectId/milestones).",
     "status": "CONFIRMÉ PAR GIT",
     "id": "hist-v2b"
+  },
+  {
+    "date": "2026-09-25",
+    "time": "09:23:51+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V2C",
+    "commit": "c2f7837",
+    "description": "Ajout de l'outil d'import canonique one-shot et de la projection Markdown pure, avec import initial du dataset canonique (47 jalons) dans docs/history/PROJECT_TIMELINE.json et .md.",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v2c"
+  },
+  {
+    "date": "2026-09-25",
+    "time": "13:59:27+03:00",
+    "category": "HISTORY",
+    "title": "HIST-V2D",
+    "commit": "33bf9cb",
+    "description": "Ajout du sélecteur de mode Tous/Jalons/Événements dans l'interface Timeline (bandeaux de dégradation honnête, notice de chargement progressif).",
+    "status": "CONFIRMÉ PAR GIT",
+    "id": "hist-v2d"
   }
 ]
