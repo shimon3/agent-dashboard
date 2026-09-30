@@ -536,8 +536,17 @@ for (const operation of ["clean", "process"]) {
           // (getCallCount), jamais suppose depuis le seul resultat final.
           assert.equal(statusCalls, 0,
             `attendu 0 status (bloque au controle #1 reel avant tout status), trouve ${statusCalls}`);
+          // ISSUE-011 : message enrichi avec le code de refus REEL observe --
+          // s'il vaut autre chose que UNSUPPORTED_EXECUTABLE_ATTRIBUTE (ex:
+          // GIT_WORKTREE_LIST_FAILED, WORKTREE_MISSING_ON_DISK), cela indique
+          // que commitWorktreeChanges a ete bloque par un echec de
+          // PREREQUIS reel (containment/registration/existsOnDisk, AVANT le
+          // premier appel au guard) plutot que par le controle d'attributs
+          // lui-meme -- diagnostic direct, jamais une supposition, si cette
+          // assertion echoue de nouveau.
           assert.equal(isolated.getCallCount(), 1,
-            `le controle #${forceSafeAtCall} force ne doit jamais etre atteint quand le #1 reel bloque deja`);
+            `le controle #${forceSafeAtCall} force ne doit jamais etre atteint quand le #1 reel bloque deja `
+            + `(code de refus observe: ${trace.result.code}, resultat complet: ${JSON.stringify(trace.result)})`);
           assert.equal(fs.existsSync(repo.marker), false,
             `aucune execution reelle du filtre hostile attendue (force #${forceSafeAtCall}, ${operation})`);
         }
