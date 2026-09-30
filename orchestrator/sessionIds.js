@@ -126,10 +126,95 @@ function discoverCodexSessionId(
   return best ? best.sessionId : null;
 }
 
+// Historique des conversations, Etape 2 : verifie qu'UN sessionId Claude
+// PRECIS existe encore reellement sur disque pour CE projet — jamais une
+// confiance aveugle en un id stocke un jour dans une conversation. Claude
+// nomme son fichier de session exactement `<sessionId>.jsonl` (verifie
+// directement sur une vraie installation : ~/.claude/projects/<dossier
+// derive du cwd>/<sessionId>.jsonl), donc une recherche par NOM DE FICHIER
+// est deja un filtre fort — mais le contenu est quand meme confirme (au
+// moins une ligne porte "cwd" egal au projectDir attendu), meme discipline
+// d'isolation que discoverCodexSessionId ci-dessus. Reutilise
+// defaultListSessionFiles (meme parcours recursif que pour Codex) : les
+// deux CLI ecrivent des .jsonl, seule l'ARBORESCENCE differe
+// (~/.claude/projects/** vs ~/.codex/sessions/**), jamais une deuxieme
+// implementation de parcours de dossier.
+function verifyClaudeSessionExists(
+  sessionId,
+  projectDir,
+  { sessionsDir, listSessionFiles, readFile } = {}
+) {
+  if (typeof sessionId !== "string" || !sessionId) return false;
+  const dir = sessionsDir || path.join(os.homedir(), ".claude", "projects");
+  const list = listSessionFiles || defaultListSessionFiles;
+  const read = readFile || ((f) => fs.readFileSync(f, "utf8"));
+  const root = path.resolve(projectDir);
+
+  const target = list(dir).find((file) => path.basename(file, ".jsonl") === sessionId);
+  if (!target) return false;
+
+  let content;
+  try {
+    content = read(target);
+  } catch {
+    return false;
+  }
+  return content.split("\n").some((line) => {
+    if (!line) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    return typeof parsed.cwd === "string" && path.resolve(parsed.cwd) === root;
+  });
+}
+
+// Historique des conversations, Etape 2 : meme parcours que
+// discoverCodexSessionId, mais verifie un id PRECIS deja connu plutot que
+// d'en decouvrir "le plus recent depuis X" — utilise au moment d'une reprise
+// explicite pour confirmer que la session stockee existe TOUJOURS et
+// appartient bien a ce projet (jamais une confiance aveugle en un id stocke
+// un jour). `since` n'a ici aucun sens (on cherche un id EXACT, pas "le plus
+// recent") : delibérement absent, contrairement a discoverCodexSessionId.
+function verifyCodexSessionExists(
+  sessionId,
+  projectDir,
+  { sessionsDir, listSessionFiles, readFile } = {}
+) {
+  if (typeof sessionId !== "string" || !sessionId) return false;
+  const dir = sessionsDir || path.join(os.homedir(), ".codex", "sessions");
+  const list = listSessionFiles || defaultListSessionFiles;
+  const read = readFile || ((f) => fs.readFileSync(f, "utf8"));
+  const root = path.resolve(projectDir);
+
+  for (const file of list(dir)) {
+    let firstLine;
+    try {
+      firstLine = read(file).split("\n", 1)[0];
+    } catch {
+      continue;
+    }
+    let meta;
+    try {
+      meta = JSON.parse(firstLine);
+    } catch {
+      continue;
+    }
+    const foundId = meta?.payload?.session_id;
+    const cwd = meta?.payload?.cwd;
+    if (foundId === sessionId && typeof cwd === "string" && path.resolve(cwd) === root) return true;
+  }
+  return false;
+}
+
 module.exports = {
   detectCapabilities,
   clearCapabilityCache,
   issueClaudeSessionId,
   discoverCodexSessionId,
   defaultListSessionFiles,
+  verifyClaudeSessionExists,
+  verifyCodexSessionExists,
 };

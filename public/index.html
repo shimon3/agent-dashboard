@@ -582,7 +582,18 @@
             <button type="button" class="pill pill-claude active" data-chat-agent="claude">Claude</button>
             <button type="button" class="pill pill-codex" data-chat-agent="codex">Codex</button>
           </div>
+          <div class="chat-conv-controls">
+            <select id="chatConversationList" class="chat-conv-select" data-i18n-aria-label="chat.conversations.label" aria-label="Discussions">
+              <option value="" data-i18n="chat.conversations.current">Discussion en cours</option>
+            </select>
+            <button type="button" id="chatNewConversation" class="btn-ghost btn-small" data-i18n="chat.conversations.new">Nouvelle discussion</button>
+          </div>
           <span class="chat-status" id="chatStatus"></span>
+        </div>
+        <div class="chat-readonly-banner" id="chatReadonlyBanner" hidden>
+          <span class="icon icon-sm" data-icon="alert-triangle"></span>
+          <span data-i18n="chat.conversations.readonly">Discussion archivée, lecture seule. Cliquez « Reprendre » pour continuer avec le contexte de l'agent (si la session est toujours vérifiable), ou « Nouvelle discussion » pour repartir à zéro.</span>
+          <button type="button" id="chatResumeBtn" class="btn-ghost btn-small" hidden data-i18n="chat.conversations.resume">Reprendre</button>
         </div>
         <div class="chat-messages" id="chatMessages">
           <div class="chat-empty" id="chatEmpty">
@@ -997,6 +1008,7 @@
 <script src="i18n.js"></script>
 <script src="icons.js"></script>
 <script src="timelineHelpers.js"></script>
+<script src="chatHelpers.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

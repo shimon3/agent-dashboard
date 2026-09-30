@@ -7,6 +7,8 @@ const {
   clearCapabilityCache,
   issueClaudeSessionId,
   discoverCodexSessionId,
+  verifyClaudeSessionExists,
+  verifyCodexSessionExists,
 } = require("../orchestrator/sessionIds");
 
 test.beforeEach(() => clearCapabilityCache());
@@ -150,4 +152,128 @@ test("discoverCodexSessionId tolere une premiere ligne illisible sans planter", 
     statFile: (f) => ({ mtimeMs: files[f].mtime }),
   });
   assert.equal(found, null);
+});
+
+// --- Historique des conversations, Etape 2 : verification d'un id PRECIS --
+// (jamais une decouverte "le plus recent depuis X") — utilisees uniquement
+// au moment d'une reprise explicite, voir orchestrator/teamService.js:
+// resumeConversation. Aucun test ici n'invoque reellement claude/codex : les
+// dependances IO restent toujours des mocks, meme discipline que ci-dessus.
+
+function claudeSessionLine(sessionId, cwd) {
+  return JSON.stringify({ type: "user", sessionId, cwd }) + "\n";
+}
+
+test("verifyClaudeSessionExists : fichier <sessionId>.jsonl trouve avec un cwd correspondant -> true", () => {
+  const files = {
+    "/claude/proj-a/10975d0d-60e7-4a08-b883-40072fd243f8.jsonl":
+      `{"type":"ai-title","aiTitle":"x"}\n${claudeSessionLine("10975d0d-60e7-4a08-b883-40072fd243f8", "C:\\\\projets\\\\mon-app")}`,
+  };
+  const found = verifyClaudeSessionExists("10975d0d-60e7-4a08-b883-40072fd243f8", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, true);
+});
+
+test("verifyClaudeSessionExists : le fichier existe mais SON cwd ne correspond jamais au projet demande -> false (isolation)", () => {
+  const files = {
+    "/claude/proj-a/10975d0d-60e7-4a08-b883-40072fd243f8.jsonl": claudeSessionLine(
+      "10975d0d-60e7-4a08-b883-40072fd243f8",
+      "C:\\projets\\un-AUTRE-projet"
+    ),
+  };
+  const found = verifyClaudeSessionExists("10975d0d-60e7-4a08-b883-40072fd243f8", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, false);
+});
+
+test("verifyClaudeSessionExists : aucun fichier nomme d'apres cet id -> false, jamais une exception", () => {
+  const files = {
+    "/claude/proj-a/un-autre-id.jsonl": claudeSessionLine("un-autre-id", "C:\\projets\\mon-app"),
+  };
+  const found = verifyClaudeSessionExists("id-jamais-vu", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, false);
+});
+
+test("verifyClaudeSessionExists : sessionId vide/invalide -> false sans jamais parcourir le disque", () => {
+  let listCalled = false;
+  const found = verifyClaudeSessionExists("", "C:\\projets\\mon-app", {
+    listSessionFiles: () => { listCalled = true; return []; },
+    readFile: () => "",
+  });
+  assert.equal(found, false);
+  assert.equal(listCalled, false, "aucune raison de parcourir le disque pour un id deja invalide");
+});
+
+test("verifyClaudeSessionExists : lecture qui echoue (fichier supprime entre listage et lecture) -> false, jamais une exception", () => {
+  const files = { "/claude/proj-a/mon-id.jsonl": "contenu" };
+  const found = verifyClaudeSessionExists("mon-id", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: () => { throw new Error("ENOENT"); },
+  });
+  assert.equal(found, false);
+});
+
+test("verifyClaudeSessionExists : tolere des lignes JSON illisibles melangees a la vraie ligne cwd", () => {
+  const files = {
+    "/claude/proj-a/mon-id.jsonl": `pas du json\n${claudeSessionLine("mon-id", "C:\\projets\\mon-app")}encore pas du json`,
+  };
+  const found = verifyClaudeSessionExists("mon-id", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, true);
+});
+
+test("verifyCodexSessionExists : id et cwd correspondent exactement -> true", () => {
+  const files = { "/sessions/a.jsonl": metaLine("id-a", "C:\\projets\\mon-app") };
+  const found = verifyCodexSessionExists("id-a", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, true);
+});
+
+test("verifyCodexSessionExists : id trouve mais appartenant a un AUTRE projet -> false (isolation)", () => {
+  const files = { "/sessions/a.jsonl": metaLine("id-a", "C:\\projets\\un-AUTRE-projet") };
+  const found = verifyCodexSessionExists("id-a", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, false);
+});
+
+test("verifyCodexSessionExists : id jamais vu -> false", () => {
+  const files = { "/sessions/a.jsonl": metaLine("id-different", "C:\\projets\\mon-app") };
+  const found = verifyCodexSessionExists("id-jamais-vu", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, false);
+});
+
+test("verifyCodexSessionExists : sessionId vide -> false", () => {
+  const found = verifyCodexSessionExists("", "C:\\projets\\mon-app", {
+    listSessionFiles: () => [],
+    readFile: () => "",
+  });
+  assert.equal(found, false);
+});
+
+test("verifyCodexSessionExists : premiere ligne illisible pour certains fichiers n'empeche pas de trouver le bon ailleurs", () => {
+  const files = {
+    "/sessions/bad.jsonl": "pas du json du tout",
+    "/sessions/good.jsonl": metaLine("id-a", "C:\\projets\\mon-app"),
+  };
+  const found = verifyCodexSessionExists("id-a", "C:\\projets\\mon-app", {
+    listSessionFiles: () => Object.keys(files),
+    readFile: (f) => files[f],
+  });
+  assert.equal(found, true);
 });

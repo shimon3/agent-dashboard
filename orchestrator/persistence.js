@@ -20,7 +20,14 @@ const DEFAULT_STATE_FILE = path.join(os.homedir(), ".agent-dashboard", "orchestr
 // l'a jamais eue obtient simplement [] au chargement, exactement comme
 // "reviews"/"decisions" l'ont toujours fait pour un fichier plus ancien qui
 // ne les portait pas encore. Voir test/persistence.test.js pour la preuve.
-const COLLECTIONS = ["projects", "agents", "tasks", "runs", "reviews", "decisions", "projectMilestones"];
+// Historique des conversations (Etape 1) : "conversations" ajoute ici selon
+// EXACTEMENT le meme precedent additif que "projectMilestones" ci-dessus —
+// un membre de COLLECTIONS est deja assaini/default a [] pour tout etat
+// existant qui ne le porte pas, SANS aucun bump de schemaVersion. Ne stocke
+// que les METADONNEES de chaque conversation (voir orchestrator/conversations.js)
+// — le transcript complet vit dans un fichier separe par conversation (voir
+// orchestrator/conversationStore.js), jamais ici.
+const COLLECTIONS = ["projects", "agents", "tasks", "runs", "reviews", "decisions", "projectMilestones", "conversations"];
 
 // SEC-P0.6A : marqueur explicite de version du format persiste. Un etat
 // FRAIS (fichier absent, voir loadState ENOENT plus bas) est le SEUL cas ou

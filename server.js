@@ -21,6 +21,7 @@ const os = require("os");
 const crypto = require("crypto");
 const usageTracker = require("./usage-tracker");
 const { createTeamService, ACTIVE_RUN_STATUSES } = require("./orchestrator/teamService");
+const sessionIds = require("./orchestrator/sessionIds");
 const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
@@ -345,12 +346,33 @@ startWatcher(projectDir);
 // de ce dossier plutot que d'en ouvrir une nouvelle : c'est le CLI lui-meme
 // qui recharge l'historique (avec mise en cache efficace des tokens), au
 // lieu qu'on le lui repasse nous-memes en texte a chaque fois.
+// Historique des conversations, Etape 2 — priorite explicite, jamais
+// ambigue : resumeSessionId (reprise EXPLICITE d'une conversation precise,
+// deja verifiee reellement sur disque par teamService.resumeConversation
+// avant d'arriver ici) > assignSessionId (Claude uniquement, PREMIER tour
+// d'une conversation neuve : assigne l'id CHOISI a la creation, voir
+// teamService.createConversation) > continueSession (comportement Etape 1
+// inchange, jamais lie a une conversation precise) > rien (session neuve
+// anonyme). Verifie reellement sur cette machine (claude --help / codex exec
+// resume --help, voir docs/context/CURRENT_STATE.md) :
+//  - Claude : `--session-id <uuid>` CHOISIT l'id a la creation ;
+//    `-r/--resume <uuid>` reprend EXACTEMENT cette session (pas seulement
+//    "la derniere") — les deux flags sont reels sur la version installee.
+//  - Codex : `codex exec resume [SESSION_ID] [PROMPT]` accepte un id EXACT
+//    en argument positionnel (pas seulement --last) — reel sur la version
+//    installee. Codex n'a PAS d'equivalent "--session-id" a la creation :
+//    codexSessionId n'est jamais assigne ici, seulement decouvert APRES coup
+//    (voir server.js:POST /api/chat, sessionIds.discoverCodexSessionId).
 const AGENT_COMMANDS = {
-  claude: (prompt, tools, continueSession) => [
+  claude: (prompt, tools, continueSession, resumeSessionId, assignSessionId) => [
     "claude",
-    continueSession
-      ? ["--continue", "-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"]
-      : ["-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"],
+    resumeSessionId
+      ? ["--resume", resumeSessionId, "-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"]
+      : assignSessionId
+        ? ["--session-id", assignSessionId, "-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"]
+        : continueSession
+          ? ["--continue", "-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"]
+          : ["-p", prompt, "--allowedTools", tools || "Read,Write,Edit,Bash"],
   ],
   // -c sandbox_mode="workspace-write" : sans ce reglage, `codex exec` tourne
   // en lecture seule par defaut et rejette silencieusement (code de sortie 0
@@ -377,11 +399,13 @@ const AGENT_COMMANDS = {
   // fonction est donc desormais delibérement IGNORE : ce tableau ne doit
   // plus jamais contenir de texte derive du prompt, quel que soit ce qui lui
   // est passe.
-  codex: (_prompt, capabilities, continueSession) => [
+  codex: (_prompt, capabilities, continueSession, resumeSessionId) => [
     "codex",
-    continueSession
-      ? ["exec", "resume", "--last", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"]
-      : ["exec", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"],
+    resumeSessionId
+      ? ["exec", "resume", resumeSessionId, "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"]
+      : continueSession
+        ? ["exec", "resume", "--last", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"]
+        : ["exec", "-c", `sandbox_mode=\"${capabilities.sandboxMode}\"`, "--skip-git-repo-check", "-"],
   ],
 };
 
@@ -878,7 +902,7 @@ app.get("/api/chat/:agent", (req, res) => {
 });
 
 app.post("/api/chat", async (req, res) => {
-  const { agent, message } = req.body || {};
+  const { agent, message, conversationId, resume } = req.body || {};
   if (!isValidAgent(agent)) return res.status(400).json({ ok: false, error: "Agent inconnu." });
   if (!message || !message.trim()) return res.status(400).json({ ok: false, error: "Message vide." });
   if (busy[agent]) {
@@ -888,10 +912,51 @@ app.post("/api/chat", async (req, res) => {
   if (agentControl[agent]?.paused) {
     return res.status(409).json({ ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} est en pause — remets-le en route avant de lui ecrire.` });
   }
+  // Historique des conversations (Etape 2) : une reprise EXPLICITE exige de
+  // savoir LAQUELLE reprendre — jamais devinee. Rejet AVANT tout le reste
+  // (busy/paused deja verifies ci-dessus restent la premiere ligne de
+  // defense commune aux deux chemins).
+  if (resume === true && (typeof conversationId !== "string" || !conversationId)) {
+    return res.status(400).json({ ok: false, code: "MISSING_CONVERSATION_ID", error: "Une reprise explicite exige un conversationId." });
+  }
   const chatContext = projectContext.captureProjectContext(projectDir);
   if (!chatContext.ok) return res.status(409).json({ ok: false, error: chatContext.code });
 
   const userTurn = { role: "user", text: message.trim(), time: Date.now() };
+
+  // Historique des conversations (Etape 1) : conversationId optionnel, pour
+  // compatibilite avec un appelant qui ne connait pas encore la
+  // fonctionnalite (aucun changement de comportement dans ce cas — voir
+  // test/chatRoute.test.js, inchange). Fourni : la persistance DOIT reussir
+  // AVANT tout appel a runOnce, jamais un agent lance pour un tour qu'on
+  // n'a pas pu sauvegarder. Le resultat (turnCount APRES ce tour) sert plus
+  // bas a detecter le tout premier tour d'une conversation neuve (Etape 2 :
+  // c'est le seul moment ou Claude recoit --session-id, voir plus bas).
+  let userAppendResult = null;
+  if (typeof conversationId === "string" && conversationId) {
+    try {
+      userAppendResult = teamService.appendConversationTurn({ projectId: chatContext.context.projectId, conversationId, agent, turn: userTurn });
+    } catch (err) {
+      return sendTeamError(res, err, null);
+    }
+  }
+
+  // Historique des conversations (Etape 2) : reprise EXPLICITE — RE-verifiee
+  // ici independamment de tout appel prealable a POST .../resume (jamais une
+  // confiance dans une verification passee, voir teamService.resumeConversation :
+  // un fichier de session peut disparaitre entre les deux). Echec -> refus
+  // clair AVANT tout appel a runOnce, jamais --continue/resume --last comme
+  // repli silencieux.
+  let resumeSessionId = null;
+  if (resume === true) {
+    try {
+      const resumed = teamService.resumeConversation({ projectId: chatContext.context.projectId, conversationId });
+      resumeSessionId = resumed.sessionId;
+    } catch (err) {
+      return sendTeamError(res, err, null);
+    }
+  }
+
   chatHistory[agent].push(userTurn);
   broadcast({ type: "chat", agent, turn: userTurn });
   res.json({ ok: true }); // la reponse de l'agent arrive ensuite par websocket
@@ -901,19 +966,130 @@ app.post("/api/chat", async (req, res) => {
   // cet agent dans ce dossier, --continue / resume lui fait retrouver tout
   // l'historique lui-meme (avec mise en cache des tokens), au lieu qu'on le
   // lui repasse nous-memes en texte a chaque fois — c'est ce qui faisait
-  // grimper la consommation de tokens au fil d'une conversation.
-  const result = await module.exports.runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent], { cwd: chatContext.context.root });
+  // grimper la consommation de tokens au fil d'une conversation. Ce
+  // comportement (continueSession, flag global par agent) reste EXACTEMENT
+  // celui d'Etape 1 pour toute conversation LIVE non reprise explicitement.
+  //
+  // Etape 2 : `assignSessionId` seulement pour le tout PREMIER tour d'une
+  // conversation Claude neuve (turnCount vient de passer a 1 ci-dessus) —
+  // assigne l'id CHOISI a la creation (voir teamService.createConversation)
+  // via --session-id, jamais --continue pour ce tour precis (sinon Claude
+  // choisirait lui-meme un id, jamais celui qu'on a deja stocke). Codex n'a
+  // pas d'equivalent : codexSessionId est decouvert apres coup, plus bas.
+  // Ignore silencieusement si `resume` est deja actif (priorite geree dans
+  // AGENT_COMMANDS de toute facon, mais inutile de le calculer ici).
+  const isFirstTurn = !!userAppendResult && userAppendResult.turnCount === 1;
+  const assignSessionId = !resumeSessionId && isFirstTurn && agent === "claude" && userAppendResult
+    ? userAppendResult.claudeSessionId
+    : null;
+  const turnStartedAt = Date.now();
+  const result = await module.exports.runOnce(agent, userTurn.text, "Read,Write,Edit,Bash", agentSessionStarted[agent], {
+    cwd: chatContext.context.root,
+    resumeSessionId,
+    assignSessionId,
+  });
 
   const authError = detectAuthError(agent, result.output);
   if (authError) logDebug("error", `Chat ${agent === "claude" ? "Claude" : "Codex"} : ${authError}`);
+  // `id` (Etape 1, correctif revue) : identifiant STABLE de ce tour, genere
+  // UNE SEULE fois ici, jamais regenere par un re-essai — c'est cet id qui
+  // permet a POST .../turns (ci-dessous) de re-sauvegarder ce MEME tour sans
+  // jamais creer de doublon (voir teamService.appendConversationTurn).
   const agentTurn = {
+    id: crypto.randomUUID(),
     role: "agent",
     text: result.stoppedByUser ? "(arrete par l'utilisateur)" : authError || (result.output || "").trim() || "(pas de reponse)",
     time: Date.now(),
   };
+  // Le tour est toujours montre a l'utilisateur immediatement (broadcast
+  // "chat"), QUE sa sauvegarde reussisse ou non ci-dessous — c'est
+  // precisement pour ca qu'un echec de sauvegarde doit rester VISIBLE
+  // explicitement (broadcast "chat-turn-save-failed" plus bas) plutot que
+  // silencieux : l'utilisateur voit deja la reponse, il doit aussi savoir
+  // si elle a ete conservee.
   chatHistory[agent].push(agentTurn);
   broadcast({ type: "chat", agent, turn: agentTurn });
+
+  if (typeof conversationId === "string" && conversationId) {
+    // Historique des conversations (Etape 2) : Codex n'assigne son
+    // session_id qu'APRES coup (verifie reellement : `codex exec --help`
+    // n'a aucun equivalent de --session-id) — decouvert ici, UNE SEULE fois,
+    // au tout premier tour d'une conversation Codex neuve (meme condition
+    // que assignSessionId pour Claude plus haut : jamais lors d'une reprise,
+    // le sessionId est deja connu et verifie dans ce cas). `since:
+    // turnStartedAt` (capture juste avant l'appel runOnce ci-dessus) ecarte
+    // tout fichier de session anterieur a CET appel — jamais une session
+    // d'un tour precedent reprise par erreur. Absence de resultat -> reste
+    // null, jamais invente : une reprise future refusera proprement (voir
+    // teamService.resumeConversation) plutot que de pretendre une session
+    // qui n'a en realite jamais ete retrouvee.
+    const discoveredSessionId = !resumeSessionId && isFirstTurn && agent === "codex"
+      ? sessionIds.discoverCodexSessionId(chatContext.context.root, { since: turnStartedAt })
+      : null;
+    // La reponse HTTP est deja partie (voir res.json ci-dessus) : un echec de
+    // persistance ici ne peut plus changer le code de statut renvoye au
+    // client. Corrige (revue Etape 1, defaut #2) : ne reste plus seulement
+    // journalise cote serveur — diffuse explicitement au client, avec de
+    // quoi re-tenter la sauvegarde via POST .../turns sans jamais dupliquer
+    // (meme turn.id, voir appendConversationTurn).
+    try {
+      teamService.appendConversationTurn({
+        projectId: chatContext.context.projectId,
+        conversationId,
+        agent,
+        turn: agentTurn,
+        sessionId: discoveredSessionId,
+      });
+    } catch (err) {
+      logDebug("error", `Chat : echec de sauvegarde du tour agent (${err.message}).`);
+      broadcast({ type: "chat-turn-save-failed", agent, projectId: chatContext.context.projectId, conversationId, turn: agentTurn });
+    }
+  }
   broadcast({ type: "chat-status", agent, status: "idle" });
+});
+
+// Re-essai de sauvegarde d'UN tour precis (Etape 1, correctif revue defaut
+// #2) — jamais une route d'ajout generique : le client ne l'appelle QUE pour
+// re-tenter un tour deja construit par /api/chat et deja diffuse, identifie
+// par son `id` stable. Idempotente par construction (voir
+// teamService.appendConversationTurn : un turn.id deja present dans le
+// transcript est un no-op explicite, jamais une deuxieme entree) — appelable
+// sans risque plusieurs fois, y compris apres un succes.
+app.post("/api/projects/:projectId/conversations/:conversationId/turns", (req, res) => {
+  const { agent, turn } = req.body || {};
+  if (!isValidAgent(agent)) return res.status(400).json({ ok: false, code: "INVALID_AGENT", error: "Agent inconnu." });
+  try {
+    const conversation = teamService.appendConversationTurn({
+      projectId: req.params.projectId,
+      conversationId: req.params.conversationId,
+      agent,
+      turn,
+    });
+    res.json({ ok: true, conversation });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Historique des conversations (Etape 2) — verification EXPLICITE avant
+// reprise, jamais une reouverture implicite (voir GET .../conversations/:id
+// plus haut, toujours une simple lecture). N'appelle JAMAIS runOnce : cette
+// route confirme seulement qu'une reprise SERAIT possible (id enregistre +
+// verifie reellement sur disque, voir teamService.resumeConversation) — le
+// client s'en sert pour decider d'afficher/activer le bouton "Reprendre" et
+// de sortir du mode lecture seule ; l'envoi reel passe ensuite par
+// POST /api/chat avec { resume: true }, qui RE-verifie independamment (voir
+// plus bas) plutot que de faire confiance a cet appel prealable.
+app.post("/api/projects/:projectId/conversations/:conversationId/resume", (req, res) => {
+  try {
+    const result = teamService.resumeConversation({
+      projectId: req.params.projectId,
+      conversationId: req.params.conversationId,
+    });
+    res.json({ ok: true, conversation: result.conversation });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
 });
 
 // --- Orchestration maitre / esclave -----------------------------------------
@@ -1016,7 +1192,13 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     const [cmd, args] = AGENT_COMMANDS[cliAgent](
       effectivePrompt,
       cliAgent === "codex" ? capabilities : toolsWithRead,
-      !!continueSession
+      !!continueSession,
+      // Historique des conversations, Etape 2 : voir AGENT_COMMANDS
+      // ci-dessus pour l'ordre de priorite. Absents pour tout appel qui ne
+      // passe pas explicitement par ce chemin (Team mode, orchestration
+      // classique) — comportement strictement inchange pour eux.
+      typeof options.resumeSessionId === "string" && options.resumeSessionId ? options.resumeSessionId : null,
+      typeof options.assignSessionId === "string" && options.assignSessionId ? options.assignSessionId : null
     );
     // SEC-P0.1 : executionDir (cwd ci-dessous) peut etre un worktree isole
     // (voir P1.5) DANS le dossier de projet de l'utilisateur — jamais de
@@ -1558,6 +1740,16 @@ const TEAM_ERROR_STATUS = {
   // getProjectTimeline).
   CURSOR_EXPIRED: 400,
   INVALID_DATE_RANGE: 400,
+  // Historique des conversations (Etape 1) : POST/GET /api/projects/:projectId/conversations*.
+  INVALID_AGENT: 400,
+  INVALID_CONVERSATION_ID: 400,
+  CONVERSATION_NOT_FOUND: 404,
+  CONVERSATION_AGENT_MISMATCH: 400,
+  INVALID_TURN: 400,
+  // Historique des conversations (Etape 2) : POST .../conversations/:id/resume.
+  PROJECT_PATH_UNKNOWN: 409,
+  SESSION_ID_MISSING: 409,
+  SESSION_NOT_VERIFIABLE: 409,
 };
 
 function sendTeamError(res, err, requestId) {
@@ -1748,6 +1940,44 @@ app.get("/api/projects/:projectId/timeline", (req, res) => {
 app.get("/api/projects/:projectId/milestones", (req, res) => {
   try {
     const result = teamService.getProjectMilestones(req.params.projectId);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Historique des conversations (Etape 1) — voir orchestrator/teamService.js
+// pour la logique, ce bloc reste un adaptateur HTTP mince, meme patron que
+// /milestones ci-dessus. Cree une conversation VIDE, ne demarre AUCUN agent.
+app.post("/api/projects/:projectId/conversations", (req, res) => {
+  const { agent } = req.body || {};
+  try {
+    const conversation = teamService.createConversation({ projectId: req.params.projectId, agent });
+    res.json({ ok: true, conversation });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Liste des conversations d'un projet — metadonnees seules (jamais le
+// transcript), voir teamService.getProjectConversations.
+app.get("/api/projects/:projectId/conversations", (req, res) => {
+  try {
+    const result = teamService.getProjectConversations(req.params.projectId);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendTeamError(res, err, null);
+  }
+});
+
+// Reouverture d'une conversation : metadonnees + transcript complet.
+// N'APPELLE JAMAIS runOnce ni aucune primitive d'execution — une lecture
+// pure. Etape 1 n'utilise ni --continue ni resume --last pour une conversation
+// rouverte : le contexte CLI n'est ni restaure ni pretendu restaure ici
+// (prevu, avec verification explicite, par l'Etape 2 du plan).
+app.get("/api/projects/:projectId/conversations/:conversationId", (req, res) => {
+  try {
+    const result = teamService.getConversation(req.params.projectId, req.params.conversationId);
     res.json({ ok: true, ...result });
   } catch (err) {
     sendTeamError(res, err, null);
@@ -2047,4 +2277,4 @@ if (require.main === module) {
 // jamais spawner un vrai CLI/processus ni toucher au reseau. En usage reel
 // c'est TOUJOURS la meme fonction de production (module.exports.fn === fn
 // par defaut) : comportement strictement inchange hors tests.
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy };
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService };

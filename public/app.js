@@ -666,6 +666,9 @@ function connect() {
       case "chat":
         addChatTurn(msg.agent, msg.turn);
         break;
+      case "chat-turn-save-failed":
+        markChatTurnSaveFailed(msg.agent, msg.projectId, msg.conversationId, msg.turn);
+        break;
       case "chat-status":
         chatThinking[msg.agent] = msg.status === "thinking";
         if (msg.agent === chatAgent) {
@@ -977,10 +980,242 @@ const chatStatus = document.getElementById("chatStatus");
 const chatInput = document.getElementById("chatInput");
 const chatSend = document.getElementById("chatSend");
 const chatPanel = document.querySelector(".chat-panel");
+const chatConversationList = document.getElementById("chatConversationList");
+const chatNewConversationBtn = document.getElementById("chatNewConversation");
+const chatReadonlyBanner = document.getElementById("chatReadonlyBanner");
+const chatResumeBtn = document.getElementById("chatResumeBtn");
 
 let chatAgent = "claude";
 const chatThreads = { claude: [], codex: [] };
 const chatThinking = { claude: false, codex: false };
+
+// --- Historique des conversations (Etape 1) ---------------------------------
+// Corrige le melange entre projets releve par l'audit de conception : avant
+// ceci, chatThreads etait rempli une seule fois au chargement de la page via
+// GET /api/chat/:agent (voir plus bas — route conservee pour compatibilite,
+// mais plus jamais appelee par ce fichier), un historique GLOBAL au process
+// serveur, jamais reinitialise au changement de projet. Desormais, la
+// conversation LIVE affichee est TOUJOURS resolue depuis
+// /api/projects/:projectId/conversations pour le projet ACTUELLEMENT actif
+// (voir syncChatForCurrentProject, appelee depuis refreshTeamState).
+//
+// liveChatTurns = la conversation live reelle (celle que sendChatMessage
+// continue). chatThreads = ce qui est RENDU (peut temporairement afficher une
+// conversation ARCHIVEE en lecture seule, voir chatConversationList
+// ci-dessous — jamais confondu avec liveChatTurns, qui ne bouge alors pas).
+const liveChatTurns = { claude: [], codex: [] };
+const activeConversationId = { claude: null, codex: null };
+const viewingArchived = { claude: false, codex: false };
+// Etape 2 : vrai UNIQUEMENT apres un clic explicite sur "Reprendre" reussi
+// (jamais pose automatiquement) — indique a sendChatMessage d'envoyer
+// resume:true pour activeConversationId[agent]. Reinitialise a chaque
+// "Nouvelle discussion"/retour a "Discussion en cours"/changement de projet :
+// jamais reporte sur une AUTRE conversation par erreur.
+const resumeMode = { claude: false, codex: false };
+// Rempli uniquement pendant l'affichage d'une conversation archivee (voir le
+// handler "change" plus bas) : indique si CETTE conversation a un id de
+// session pour l'agent courant, donc si "Reprendre" a un sens a proposer.
+// Jamais suppose : vient toujours de la reponse reelle de GET .../conversations/:id.
+let viewedArchivedHasSession = false;
+let chatProjectId = null; // projet pour lequel activeConversationId/liveChatTurns sont valides
+
+function currentTeamProjectId() {
+  return (latestTeamState && latestTeamState.projectId) || null;
+}
+
+// Reouvrir une conversation archivee n'envoie JAMAIS de message tant qu'elle
+// reste affichee — zone de saisie desactivee, jamais un --continue/resume
+// --last implicite. Etape 2 : le bouton "Reprendre" (visible seulement si
+// viewedArchivedHasSession) est le SEUL moyen de sortir de cet etat vers un
+// envoi reel, et seulement apres verification serveur reussie (voir
+// chatResumeBtn ci-dessous) — jamais automatique a la simple reouverture.
+function updateChatReadonlyUi() {
+  const archived = viewingArchived[chatAgent];
+  chatReadonlyBanner.hidden = !archived;
+  chatInput.disabled = archived;
+  chatSend.disabled = archived;
+  chatResumeBtn.hidden = !(archived && viewedArchivedHasSession);
+}
+
+// Peuple le selecteur de conversations pour UN agent, dans le projet actif.
+// Metadonnees seules (id/titre/updatedAt) — jamais le transcript, voir
+// teamService.getProjectConversations. Echec reseau -> reste silencieusement
+// sur "Discussion en cours" seule, jamais bloquant pour le reste du chat.
+async function loadConversationOptions(agent) {
+  chatConversationList.innerHTML = "";
+  const currentOpt = document.createElement("option");
+  currentOpt.value = "";
+  currentOpt.textContent = t("chat.conversations.current");
+  chatConversationList.appendChild(currentOpt);
+
+  const projectId = currentTeamProjectId();
+  if (!projectId) return;
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations`);
+    const data = await res.json();
+    if (!data.ok) return;
+    data.conversations
+      .filter((c) => c.agent === agent)
+      .forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = c.title || new Date(c.updatedAt).toLocaleString(currentLocale());
+        chatConversationList.appendChild(opt);
+      });
+  } catch {
+    // Reseau indisponible : liste incomplete, jamais une erreur bloquante.
+  }
+  chatConversationList.value = "";
+}
+
+// Resout la conversation LIVE d'un agent pour CE projet — la plus recemment
+// mise a jour (voir orchestrator/conversations.js:sortByUpdatedAtDesc),
+// jamais une supposition cote client. Aucune conversation existante -> pas
+// d'id actif pour l'instant, cree automatiquement au premier message (voir
+// sendChatMessage) — c'est ca, la "sauvegarde automatique".
+async function resolveLiveConversation(agent, projectId) {
+  try {
+    const listRes = await fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations`);
+    const listData = await listRes.json();
+    if (!listData.ok) return { id: null, turns: [] };
+    const mostRecent = listData.conversations.find((c) => c.agent === agent);
+    if (!mostRecent) return { id: null, turns: [] };
+    const detailRes = await fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(mostRecent.id)}`);
+    const detailData = await detailRes.json();
+    if (!detailData.ok) return { id: null, turns: [] };
+    return { id: mostRecent.id, turns: detailData.turns };
+  } catch {
+    return { id: null, turns: [] };
+  }
+}
+
+// Appelee depuis refreshTeamState() (voir plus bas) a chaque fois que
+// latestTeamState.projectId est connu — no-op des que le projet n'a pas
+// change depuis le dernier appel (garde chatProjectId), pour ne jamais
+// re-interroger les conversations a chaque poll d'etat Equipe alors que rien
+// n'a change. C'est ce garde, pas une reinitialisation manuelle oubliable,
+// qui garantit qu'un changement de projet ne laisse plus jamais les
+// discussions d'un AUTRE projet affichees (le bug releve par l'audit).
+async function syncChatForCurrentProject() {
+  const projectId = currentTeamProjectId();
+  if (!projectId || projectId === chatProjectId) return;
+  chatProjectId = projectId;
+  for (const agent of ["claude", "codex"]) {
+    viewingArchived[agent] = false;
+    // Etape 2 : un changement de projet invalide toujours un mode "reprise"
+    // en cours -- jamais reporte sur la conversation live nouvellement
+    // resolue pour CE projet, qui n'a rien a voir avec la precedente.
+    resumeMode[agent] = false;
+    const resolved = await resolveLiveConversation(agent, projectId);
+    activeConversationId[agent] = resolved.id;
+    liveChatTurns[agent] = resolved.turns;
+    chatThreads[agent] = liveChatTurns[agent];
+  }
+  updateChatReadonlyUi();
+  renderChatThread();
+  loadConversationOptions(chatAgent);
+}
+
+chatConversationList.addEventListener("change", () => {
+  const id = chatConversationList.value;
+  // Correctif revue Etape 1 (defaut #1, voir public/chatHelpers.js) :
+  // selectionner la discussion DEJA active (celle que sendChatMessage
+  // continue reellement, voir activeConversationId) revient au MEME etat
+  // que "Discussion en cours" — jamais un passage en lecture seule pour sa
+  // propre discussion live.
+  if (isSelectingLiveConversation(id, activeConversationId[chatAgent])) {
+    viewingArchived[chatAgent] = false;
+    chatThreads[chatAgent] = liveChatTurns[chatAgent];
+    chatConversationList.value = "";
+    updateChatReadonlyUi();
+    renderChatThread();
+    return;
+  }
+  const projectId = currentTeamProjectId();
+  if (!projectId) return;
+  // Reouverture : lecture seule, AUCUN appel a /api/chat ici — voir
+  // teamService.getConversation, qui ne demarre jamais d'agent.
+  fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(id)}`)
+    .then((r) => r.json())
+    .then((data) => {
+      if (!data.ok) {
+        showError(data.message || t("errors.serverConnection"));
+        chatConversationList.value = "";
+        return;
+      }
+      viewingArchived[chatAgent] = true;
+      chatThreads[chatAgent] = data.turns;
+      // Etape 2 : jamais suppose -- vient de la reponse reelle du serveur
+      // (claudeSessionId/codexSessionId, voir teamService.shapeConversation).
+      viewedArchivedHasSession = Boolean(
+        chatAgent === "claude" ? data.conversation.claudeSessionId : data.conversation.codexSessionId
+      );
+      updateChatReadonlyUi();
+      renderChatThread();
+    })
+    .catch(() => {
+      showError(t("errors.serverConnection"));
+      chatConversationList.value = "";
+    });
+});
+
+// Etape 2 : reprise EXPLICITE. Verifie cote serveur (POST .../resume, voir
+// teamService.resumeConversation) AVANT de sortir du mode lecture seule —
+// jamais une confiance dans viewedArchivedHasSession seul, qui ne reflete que
+// la presence d'un id, pas sa validite reelle sur disque au moment du clic.
+chatResumeBtn.addEventListener("click", async () => {
+  const id = chatConversationList.value;
+  const projectId = currentTeamProjectId();
+  if (!id || !projectId) return;
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || t("errors.serverConnection"));
+      return;
+    }
+    activeConversationId[chatAgent] = id;
+    resumeMode[chatAgent] = true;
+    viewingArchived[chatAgent] = false;
+    // Le transcript deja affiche (lecture seule) devient la base live : on
+    // vient de PROUVER que cette conversation est bien celle qu'on continue.
+    liveChatTurns[chatAgent] = chatThreads[chatAgent];
+    chatConversationList.value = "";
+    updateChatReadonlyUi();
+    renderChatThread();
+  } catch {
+    showError(t("errors.serverConnection"));
+  }
+});
+
+chatNewConversationBtn.addEventListener("click", async () => {
+  const projectId = currentTeamProjectId();
+  if (!projectId) return;
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent: chatAgent }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || t("errors.serverConnection"));
+      return;
+    }
+    activeConversationId[chatAgent] = data.conversation.id;
+    resumeMode[chatAgent] = false;
+    liveChatTurns[chatAgent] = [];
+    viewingArchived[chatAgent] = false;
+    chatThreads[chatAgent] = liveChatTurns[chatAgent];
+    updateChatReadonlyUi();
+    renderChatThread();
+    loadConversationOptions(chatAgent);
+  } catch {
+    showError(t("errors.serverConnection"));
+  }
+});
 
 document.querySelectorAll(".pill[data-chat-agent]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -988,6 +1223,8 @@ document.querySelectorAll(".pill[data-chat-agent]").forEach((btn) => {
     btn.classList.add("active");
     chatAgent = btn.dataset.chatAgent;
     renderChatThread();
+    updateChatReadonlyUi();
+    loadConversationOptions(chatAgent);
   });
 });
 
@@ -1026,28 +1263,135 @@ function buildBubble(turn) {
       div.appendChild(document.createTextNode(part));
     }
   });
+  // Correctif revue Etape 1 (defaut #2) : un tour marque saveFailed (voir
+  // markChatTurnSaveFailed) reste visible normalement ci-dessus (l'agent a
+  // reellement repondu), mais porte en plus un avertissement explicite +
+  // un bouton de re-essai, jamais un echec silencieux visible seulement dans
+  // les logs serveur.
+  if (turn.saveFailed) {
+    const warn = document.createElement("div");
+    warn.className = "msg-save-failed";
+    const icon = document.createElement("span");
+    icon.className = "icon icon-sm";
+    icon.dataset.icon = "alert-triangle";
+    const label = document.createElement("span");
+    label.textContent = t("chat.turnSaveFailed");
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn-ghost btn-small";
+    retryBtn.textContent = t("chat.turnSaveRetry");
+    retryBtn.addEventListener("click", () => retryTurnSave(turn));
+    warn.appendChild(icon);
+    warn.appendChild(label);
+    warn.appendChild(retryBtn);
+    div.appendChild(warn);
+  }
   return div;
 }
 
-function addChatTurn(agent, turn) {
-  chatThreads[agent].push(turn);
-  if (agent === chatAgent) renderChatThread();
+// Marque un tour deja affiche comme non sauvegarde (websocket
+// "chat-turn-save-failed", voir server.js) — retrouve par `turn.id` (jamais
+// par position, le tour est deja dans liveChatTurns au moment ou ce message
+// arrive : voir server.js, le broadcast "chat" part AVANT la tentative de
+// sauvegarde). Introuvable (ex. tableau vide entre-temps) -> rien a faire,
+// jamais une exception.
+function markChatTurnSaveFailed(agent, projectId, conversationId, turn) {
+  liveChatTurns[agent] = markTurnSaveFailed(liveChatTurns[agent], turn.id, { agent, projectId, conversationId });
+  if (!viewingArchived[agent]) {
+    chatThreads[agent] = liveChatTurns[agent];
+    if (agent === chatAgent) renderChatThread();
+  }
 }
 
-function sendChatMessage() {
+// Re-essaie la sauvegarde d'UN tour precis, jamais lie a l'agent/projet
+// COURANT (utilise le contexte capture au moment de l'echec, voir
+// markChatTurnSaveFailed) : fonctionne meme si l'utilisateur a change de
+// projet ou d'onglet entre l'echec et le clic sur "Reessayer". Idempotent
+// cote serveur (meme turn.id, voir teamService.appendConversationTurn) :
+// appelable plusieurs fois sans jamais dupliquer le tour.
+async function retryTurnSave(turn) {
+  const ctx = turn.saveFailedContext;
+  if (!ctx) return;
+  try {
+    const res = await fetch(
+      `/api/projects/${encodeURIComponent(ctx.projectId)}/conversations/${encodeURIComponent(ctx.conversationId)}/turns`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent: ctx.agent, turn: { id: turn.id, role: turn.role, text: turn.text, time: turn.time } }),
+      }
+    );
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.message || t("errors.serverConnection"));
+      return;
+    }
+    liveChatTurns[ctx.agent] = clearTurnSaveFailed(liveChatTurns[ctx.agent], turn.id);
+    if (!viewingArchived[ctx.agent]) {
+      chatThreads[ctx.agent] = liveChatTurns[ctx.agent];
+      if (ctx.agent === chatAgent) renderChatThread();
+    }
+  } catch {
+    showError(t("errors.serverConnection"));
+  }
+}
+
+// Pousse toujours dans la conversation LIVE (jamais dans une vue archivee en
+// cours d'affichage, voir viewingArchived/chatThreads plus haut) — un tour
+// recu par websocket pendant qu'une conversation archivee est affichee reste
+// donc invisible tant que l'utilisateur n'est pas revenu sur "Discussion en
+// cours" (chatConversationList), sans jamais corrompre la vue archivee elle-meme.
+function addChatTurn(agent, turn) {
+  liveChatTurns[agent].push(turn);
+  if (!viewingArchived[agent]) {
+    chatThreads[agent] = liveChatTurns[agent];
+    if (agent === chatAgent) renderChatThread();
+  }
+}
+
+async function sendChatMessage() {
   const text = chatInput.value.trim();
-  if (!text) return;
+  if (!text || viewingArchived[chatAgent]) return;
   chatInput.value = "";
   chatSend.disabled = true;
+
+  // Sauvegarde automatique (Etape 1) : aucune conversation active pour cet
+  // agent dans ce projet -> creee silencieusement ici, jamais besoin de
+  // cliquer "Nouvelle discussion" juste pour que le premier message soit
+  // persiste. Echec de creation -> le message part quand meme (comportement
+  // identique a avant l'Etape 1), seule la sauvegarde de CE tour est perdue.
+  const projectId = currentTeamProjectId();
+  if (projectId && !activeConversationId[chatAgent]) {
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/conversations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent: chatAgent }),
+      });
+      const data = await res.json();
+      if (data.ok) activeConversationId[chatAgent] = data.conversation.id;
+    } catch {
+      // Voir commentaire ci-dessus : non bloquant.
+    }
+  }
 
   fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ agent: chatAgent, message: text }),
+    body: JSON.stringify({
+      agent: chatAgent,
+      message: text,
+      conversationId: activeConversationId[chatAgent] || undefined,
+      // Etape 2 : le serveur RE-verifie independamment avant tout envoi (voir
+      // server.js:POST /api/chat) -- jamais une confiance dans ce seul
+      // booleen client.
+      resume: resumeMode[chatAgent] || undefined,
+    }),
   })
     .then((r) => r.json())
     .then((data) => {
-      if (!data.ok) showError(data.error || t("errors.chatSendFailed"));
+      if (!data.ok) showError(data.error || data.message || t("errors.chatSendFailed"));
+      else loadConversationOptions(chatAgent); // rafraichit titre/position dans la liste
     })
     .catch(() => showError(t("errors.serverConnection")))
     .finally(() => { chatSend.disabled = false; });
@@ -1062,19 +1406,13 @@ chatInput.addEventListener("keydown", (e) => {
 });
 
 renderChatThread();
+updateChatReadonlyUi();
 
-// Recharge l'historique existant (utile apres un rechargement de la page)
-["claude", "codex"].forEach((agent) => {
-  fetch(`/api/chat/${agent}`)
-    .then((r) => r.json())
-    .then((data) => {
-      if (data.ok && data.history.length) {
-        chatThreads[agent] = data.history;
-        if (agent === chatAgent) renderChatThread();
-      }
-    })
-    .catch(() => {});
-});
+// Le rechargement de l'historique existant apres un rechargement de page ne
+// passe plus par GET /api/chat/:agent (historique GLOBAL non scope par
+// projet, voir l'entete de la section "Historique des conversations"
+// ci-dessus) — desormais fait par syncChatForCurrentProject(), appelee depuis
+// refreshTeamState() des que latestTeamState.projectId est connu.
 
 // --- Consommation de tokens en direct ---------------------------------------
 function fmt(n) {
@@ -1935,6 +2273,11 @@ async function refreshTeamState() {
     if (data.ok) {
       latestTeamState = data;
       renderTeamState(data);
+      // Historique des conversations (Etape 1) : seul point unique ou
+      // latestTeamState.projectId peut avoir change — voir
+      // syncChatForCurrentProject, qui ne fait rien si le projet est le meme
+      // qu'au dernier appel (jamais une re-synchro a chaque poll).
+      syncChatForCurrentProject();
     }
   } catch (err) {
     // Un rafraichissement manque une fois n'est pas grave : le prochain

@@ -1974,8 +1974,36 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
   flex-direction: column;
   overflow: hidden;
 }
-.chat-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border-legacy); }
+.chat-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--border-legacy); }
 .chat-status { font-size: 0.75rem; color: var(--muted); font-family: var(--font-mono); }
+
+/* Historique des conversations (Etape 1). */
+.chat-conv-controls { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; justify-content: flex-end; }
+.chat-conv-select {
+  max-width: 200px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-legacy);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.76rem;
+}
+.chat-readonly-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 16px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.76rem;
+  line-height: 1.4;
+  background: var(--warning-subtle);
+  color: var(--warning);
+}
+.chat-readonly-banner .icon { flex-shrink: 0; margin-top: 1px; }
+.chat-readonly-banner[hidden] { display: none; }
+.chat-readonly-banner #chatResumeBtn { margin-inline-start: auto; flex-shrink: 0; }
+
 .chat-messages { display: flex; flex-direction: column; gap: 10px; padding: 16px; max-height: 420px; min-height: 160px; overflow-y: auto; }
 .chat-empty { color: var(--muted); font-size: 0.85rem; margin: auto; }
 
@@ -1984,6 +2012,20 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .msg-agent { align-self: flex-start; border-end-start-radius: 3px; color: var(--text); }
 .chat-claude .msg-agent { background: var(--claude-dim); border: 1px solid var(--claude); }
 .chat-codex .msg-agent { background: var(--codex-dim); border: 1px solid var(--codex); }
+
+/* Correctif revue Etape 1 (defaut #2) : tour non sauvegarde. */
+.msg-save-failed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--warning);
+  font-size: 0.72rem;
+  color: var(--warning);
+}
+.msg-save-failed .icon { flex-shrink: 0; }
+.msg-save-failed .btn-small { margin-inline-start: auto; }
 
 .chat-input-row { display: flex; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--border-legacy); }
 .chat-input-row textarea {

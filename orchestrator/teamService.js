@@ -27,6 +27,9 @@ const eventAttribution = require("./eventAttribution");
 const decisionsRetention = require("./decisionsRetention");
 const timelineCursor = require("./timelineCursor");
 const projectMilestonesModule = require("./projectMilestones");
+const conversationsModule = require("./conversations");
+const conversationStore = require("./conversationStore");
+const sessionIdsModule = require("./sessionIds");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -247,6 +250,19 @@ function createTeamService(deps) {
     // profil utilisateur de la machine qui execute la suite.
     worktreesRoot,
     stateFile,
+    // Historique des conversations (Etape 1) : optionnelle, propagee telle
+    // quelle a conversationStore (defaut DEFAULT_CONVERSATIONS_DIR si absente
+    // — meme convention que worktreesRoot ci-dessus). Les tests l'isolent
+    // dans un dossier temporaire dedie.
+    conversationsDir,
+    // Historique des conversations (Etape 2) : optionnelles, propagees telle
+    // quelles a sessionIds.verifyClaudeSessionExists/verifyCodexSessionExists
+    // (defaut ~/.claude/projects et ~/.codex/sessions si absentes — meme
+    // convention que worktreesRoot/conversationsDir ci-dessus). Les tests les
+    // isolent dans des dossiers temporaires dedies : jamais le vrai
+    // ~/.claude ou ~/.codex de la machine qui execute la suite.
+    claudeSessionsDir,
+    codexSessionsDir,
     maxAgents = DEFAULT_MAX_AGENTS,
     maxAgentDepth = DEFAULT_MAX_AGENT_DEPTH,
     maxRemediationCycles = DEFAULT_MAX_REMEDIATION_CYCLES,
@@ -3154,6 +3170,224 @@ function createTeamService(deps) {
     return { projectId, milestones: ordered.map(shapeMilestone) };
   }
 
+  // --- Historique des conversations (Etape 1) --------------------------------
+  // Metadonnees dans state.conversations[] (voir orchestrator/conversations.js),
+  // transcript complet dans un fichier separe par conversation (voir
+  // orchestrator/conversationStore.js — raison detaillee dans ce module).
+  // Reutilise EXACTEMENT isKnownProject ci-dessus, meme garde que
+  // getProjectMilestones/getProjectTimeline : un projectId qui n'existe QUE
+  // dans state.conversations[] reste PROJECT_NOT_FOUND, jamais une deuxieme
+  // definition de "projet connu".
+
+  function conversationsBaseDir() {
+    return conversationsDir || conversationStore.DEFAULT_CONVERSATIONS_DIR;
+  }
+
+  function transcriptPathFor(projectId, conversationId) {
+    return conversationStore.conversationFilePath(conversationsBaseDir(), projectId, conversationId);
+  }
+
+  // Whitelist EXPLICITE, jamais un spread brut — meme discipline que
+  // shapeMilestone ci-dessus. Ne porte jamais le transcript (turns[]) : la
+  // liste et la creation restent volontairement legeres, seule une lecture
+  // explicite d'UNE conversation (getConversation) le charge.
+  function shapeConversation(c) {
+    const { id, projectId, agent, title, createdAt, updatedAt, turnCount, claudeSessionId, codexSessionId } = c;
+    return { id, projectId, agent, title, createdAt, updatedAt, turnCount, claudeSessionId, codexSessionId };
+  }
+
+  // Isolation stricte : cherche par (projectId, id) ensemble, jamais par id
+  // seul — un conversationId qui existe mais appartient a un AUTRE projet ne
+  // doit jamais etre trouvable via ce projectId (meme garantie que
+  // resolveEventProjectId pour V1C, worktreeTrust pour les worktrees).
+  function findConversationRecord(projectId, conversationId) {
+    return state.conversations.find((c) => c && c.projectId === projectId && c.id === conversationId) || null;
+  }
+
+  function assertKnownProjectId(projectId) {
+    if (typeof projectId !== "string" || !PROJECT_ID_FORMAT.test(projectId)) {
+      throw apiError("INVALID_PROJECT_ID", "projectId invalide : doit etre exactement 16 caracteres hexadecimaux.");
+    }
+    if (!isKnownProject(projectId)) {
+      throw apiError("PROJECT_NOT_FOUND", "Ce projet est inconnu (jamais ouvert, aucun run associe).");
+    }
+  }
+
+  // Cree une conversation VIDE pour ce projet — ne demarre AUCUN agent, ne
+  // touche jamais au transcript sur disque (le fichier n'est cree qu'au
+  // premier appel a appendConversationTurn, voir plus bas : pas de fichier
+  // vide pour une conversation qui ne recevra peut-etre jamais de message).
+  function createConversation({ projectId, agent }) {
+    assertKnownProjectId(projectId);
+    if (!conversationsModule.AGENTS.has(agent)) {
+      throw apiError("INVALID_AGENT", `agent invalide (${[...conversationsModule.AGENTS].join("/")} attendu).`);
+    }
+    let conversation = conversationsModule.createConversation({ projectId, agent }, new Date().toISOString());
+    // Etape 2 : Claude permet de CHOISIR l'id de session des la creation
+    // (`--session-id <uuid>`, verifie reellement via `claude --help` sur
+    // cette machine — voir orchestrator/sessionIds.js et docs/context/
+    // CURRENT_STATE.md pour le detail de cette verification). Codex, lui,
+    // n'assigne son session_id qu'APRES coup (voir sessionIds.js:
+    // discoverCodexSessionId) : codexSessionId reste null ici, rempli plus
+    // tard par appendConversationTurn (voir server.js, apres le premier tour
+    // agent). Cet id est assigne immediatement mais JAMAIS suppose valide
+    // avant d'avoir ete reellement utilise puis verifie sur disque au moment
+    // d'une reprise explicite (voir resumeConversation plus bas) — si le
+    // premier envoi echoue avant meme d'atteindre le CLI, cet id restera
+    // simplement non verifiable, refuse proprement, jamais une fausse
+    // confiance.
+    if (agent === "claude") {
+      conversation = conversationsModule.attachSessionId(conversation, "claude", sessionIdsModule.issueClaudeSessionId());
+    }
+    state.conversations = [...state.conversations, conversation];
+    persistNow();
+    return shapeConversation(conversation);
+  }
+
+  // Liste des conversations d'UN projet, metadonnees seules (jamais le
+  // transcript) — ensemble potentiellement plus grand qu'un jalon Timeline
+  // mais reste petit (une entree par conversation, pas par message) :
+  // pas de pagination en Etape 1, meme choix que getProjectMilestones.
+  function getProjectConversations(projectId) {
+    assertKnownProjectId(projectId);
+    const isolated = conversationsModule.filterByProjectId(state.conversations, projectId);
+    const valid = isolated.filter((c) => conversationsModule.validateConversation(c).ok);
+    const ordered = conversationsModule.sortByUpdatedAtDesc(valid);
+    return { projectId, conversations: ordered.map(shapeConversation) };
+  }
+
+  // Reouverture d'UNE conversation : metadonnees + transcript complet, lus
+  // depuis le disque. N'appelle JAMAIS runOnce ni aucune primitive
+  // d'execution — une lecture pure, jamais un demarrage d'agent (voir
+  // l'exigence explicite de conception : rouvrir une discussion ne doit
+  // jamais en relancer le contexte CLI, ce que Etape 1 ne pretend pas faire).
+  function getConversation(projectId, conversationId) {
+    assertKnownProjectId(projectId);
+    if (typeof conversationId !== "string" || !conversationId) {
+      throw apiError("INVALID_CONVERSATION_ID", "conversationId invalide : doit etre une chaine non vide.");
+    }
+    const record = findConversationRecord(projectId, conversationId);
+    if (!record || !conversationsModule.validateConversation(record).ok) {
+      throw apiError("CONVERSATION_NOT_FOUND", "Cette conversation est inconnue pour ce projet.");
+    }
+    const { turns } = conversationStore.loadTranscript(transcriptPathFor(projectId, conversationId));
+    return { conversation: shapeConversation(record), turns };
+  }
+
+  // Ajoute UN tour au transcript d'une conversation existante, et met a jour
+  // ses metadonnees (updatedAt/turnCount/title) — appele deux fois par
+  // message de chat reel (tour utilisateur, puis tour agent une fois
+  // runOnce resolu, voir server.js:POST /api/chat), jamais depuis cette
+  // fonction elle-meme : appendConversationTurn ne lance jamais d'agent, elle
+  // ne fait que persister un tour DEJA produit ailleurs.
+  //
+  // `agent` est revalide contre celui de la conversation trouvee (jamais une
+  // confiance aveugle au body de la requete) : un conversationId valide pour
+  // un AUTRE agent que celui demande est refuse explicitement, plutot que
+  // d'ecrire silencieusement un tour Codex dans le transcript d'une
+  // conversation Claude (ou inversement).
+  // `sessionId` (Etape 2, optionnel) : identifiant de session CLI decouvert
+  // pour CE tour (Codex uniquement en pratique — voir server.js, decouverte
+  // apres le premier tour agent via sessionIds.discoverCodexSessionId ;
+  // Claude porte deja le sien depuis createConversation, le repasser ici
+  // reste un no-op idempotent, jamais une deuxieme source de verite). Une
+  // fois attache, PERSISTE avec le reste de la conversation — mais jamais
+  // pris comme preuve de validite en lecture (voir resumeConversation, seul
+  // endroit qui verifie reellement sur disque avant une reprise).
+  function appendConversationTurn({ projectId, conversationId, agent, turn, sessionId }) {
+    assertKnownProjectId(projectId);
+    const record = findConversationRecord(projectId, conversationId);
+    if (!record || !conversationsModule.validateConversation(record).ok) {
+      throw apiError("CONVERSATION_NOT_FOUND", "Cette conversation est inconnue pour ce projet.");
+    }
+    if (record.agent !== agent) {
+      throw apiError("CONVERSATION_AGENT_MISMATCH", "Cette conversation n'appartient pas a l'agent demande.");
+    }
+    const turnCheck = conversationsModule.validateTurn(turn);
+    if (!turnCheck.ok) {
+      throw apiError("INVALID_TURN", turnCheck.message);
+    }
+
+    const file = transcriptPathFor(projectId, conversationId);
+    const { turns: existingTurns } = conversationStore.loadTranscript(file);
+
+    // Idempotence pour un re-essai de sauvegarde (correctif revue Etape 1,
+    // defaut #2) : le tour agent est diffuse au client puis sauvegarde en
+    // best-effort APRES que la reponse HTTP de /api/chat soit deja partie
+    // (voir server.js) — un `turn.id` deja present dans le transcript
+    // signifie que cette sauvegarde a en realite deja reussi (ou a deja ete
+    // rejouee avec succes) : jamais une deuxieme entree pour le meme tour,
+    // jamais une erreur non plus (le but EST que le re-essai soit sans
+    // risque, appelable plusieurs fois). Un turn sans `id` (le tour
+    // utilisateur, jamais re-essaye puisque sa sauvegarde est synchrone et
+    // bloquante AVANT toute reponse, voir server.js) ignore simplement cette
+    // verification et est toujours ajoute.
+    if (typeof turn.id === "string" && turn.id && existingTurns.some((t) => t && t.id === turn.id)) {
+      return shapeConversation(record);
+    }
+
+    conversationStore.saveTranscript([...existingTurns, turn], file);
+
+    const now = new Date().toISOString();
+    let updated = conversationsModule.appendTurnMeta(record, turn, now);
+    if (typeof sessionId === "string" && sessionId) {
+      updated = conversationsModule.attachSessionId(updated, agent, sessionId);
+    }
+    state.conversations = state.conversations.map((c) => (c.id === conversationId ? updated : c));
+    persistNow();
+    return shapeConversation(updated);
+  }
+
+  // Historique des conversations, Etape 2 : reprise EXPLICITE d'une
+  // conversation — jamais implicite, jamais declenchee par une simple
+  // reouverture (voir getConversation ci-dessus, inchangee). Verifie
+  // TOUJOURS sur disque au moment de l'appel (jamais une confiance dans le
+  // champ stocke seul, meme s'il a deja ete verifie par le passe — un
+  // fichier de session peut disparaitre entre deux appels) :
+  //  1. le projet est connu ET son chemin REEL est resolvable (state.projects[],
+  //     jamais devine depuis projectId) ;
+  //  2. la conversation existe, isolee par (projectId, conversationId) ;
+  //  3. un sessionId est enregistre pour l'agent de CETTE conversation ;
+  //  4. ce sessionId existe TOUJOURS reellement sur disque pour ce projet
+  //     (orchestrator/sessionIds.js:verifyClaudeSessionExists/
+  //     verifyCodexSessionExists — jamais --continue/resume --last comme
+  //     repli silencieux si la verification echoue : un refus explicite,
+  //     voir server.js pour ce que ca produit cote appelant).
+  // Ne lance JAMAIS d'agent elle-meme (comme getConversation) — retourne
+  // simplement de quoi construire l'appel runOnce reel (voir server.js).
+  function resumeConversation({ projectId, conversationId }) {
+    assertKnownProjectId(projectId);
+    if (typeof conversationId !== "string" || !conversationId) {
+      throw apiError("INVALID_CONVERSATION_ID", "conversationId invalide : doit etre une chaine non vide.");
+    }
+    const record = findConversationRecord(projectId, conversationId);
+    if (!record || !conversationsModule.validateConversation(record).ok) {
+      throw apiError("CONVERSATION_NOT_FOUND", "Cette conversation est inconnue pour ce projet.");
+    }
+
+    const projectEntry = projectRegistry.findProject(state.projects, projectId);
+    if (!projectEntry || typeof projectEntry.path !== "string" || !projectEntry.path) {
+      throw apiError("PROJECT_PATH_UNKNOWN", "Le chemin reel de ce projet est introuvable : reprise impossible.");
+    }
+
+    const sessionId = record.agent === "claude" ? record.claudeSessionId : record.codexSessionId;
+    if (!sessionId) {
+      throw apiError("SESSION_ID_MISSING", "Aucun identifiant de session CLI n'est enregistre pour cette discussion.");
+    }
+
+    const verified = record.agent === "claude"
+      ? sessionIdsModule.verifyClaudeSessionExists(sessionId, projectEntry.path, { sessionsDir: claudeSessionsDir })
+      : sessionIdsModule.verifyCodexSessionExists(sessionId, projectEntry.path, { sessionsDir: codexSessionsDir });
+    if (!verified) {
+      throw apiError(
+        "SESSION_NOT_VERIFIABLE",
+        "La session CLI associee a cette discussion est introuvable ou n'appartient plus a ce projet : reprise refusee."
+      );
+    }
+
+    return { conversation: shapeConversation(record), agent: record.agent, sessionId };
+  }
+
   // --- Arret du run Equipe courant (pas le chat, pas l'orchestration classique)
   function stopRun({ requestId }) {
     const dir = getProjectDir();
@@ -3579,6 +3813,17 @@ function createTeamService(deps) {
     // HIST-V2B : Milestones par projet EXPLICITE, jamais paginee — voir sa
     // definition plus haut.
     getProjectMilestones,
+    // Historique des conversations (Etape 1) : creation/liste/reouverture par
+    // projet EXPLICITE, jamais currentProjectId() — voir leurs definitions
+    // plus haut. getConversation/appendConversationTurn ne demarrent jamais
+    // d'agent, ne font jamais d'I/O CLI.
+    createConversation,
+    getProjectConversations,
+    getConversation,
+    appendConversationTurn,
+    // Etape 2 : reprise explicite verifiee, jamais implicite — voir sa
+    // definition plus haut.
+    resumeConversation,
     // Expose pour l'inspection dans les tests uniquement.
     _dispatcher: dispatcher,
     _attemptIntegrations: attemptIntegrations,
