@@ -60,6 +60,44 @@ async function traceGit(repo, action) {
   }
 }
 
+// Charge une instance ISOLEE de worktreeService dont l'export
+// gitAttributeGuard.inspectGitExecutionAttributes est patche pour renvoyer un
+// verdict FORCE {ok:true, safe:true} au N-ieme appel reel (1-indexe), tous
+// les autres appels delegant a la VRAIE fonction (capturee AVANT le patch,
+// donc jamais elle-meme faussee). Isolee via require.cache (delete + require
+// frais des DEUX modules, dans cet ordre) car worktreeService.js fait
+// `const { inspectGitExecutionAttributes } = require("./gitAttributeGuard")`
+// -- une destructuration COPIE la reference au moment du require, patcher
+// l'export APRES coup sur l'instance deja chargee au sommet de ce fichier
+// n'aurait aucun effet sur elle. Ne touche jamais au cache de secureGit : les
+// appels REELS (non forces) continuent de spawner du vrai Git.
+function loadIsolatedWorktreeService(forceSafeAtCall) {
+  const guardPath = require.resolve("../orchestrator/gitAttributeGuard");
+  const worktreeModulePath = require.resolve("../orchestrator/worktreeService");
+  const previousGuardEntry = require.cache[guardPath];
+  const previousWorktreeEntry = require.cache[worktreeModulePath];
+  delete require.cache[guardPath];
+  delete require.cache[worktreeModulePath];
+  const guardModule = require(guardPath);
+  const realInspect = guardModule.inspectGitExecutionAttributes;
+  let callCount = 0;
+  guardModule.inspectGitExecutionAttributes = async (...args) => {
+    callCount += 1;
+    if (callCount === forceSafeAtCall) return { ok: true, safe: true };
+    return realInspect(...args);
+  };
+  const isolatedWorktreeService = require(worktreeModulePath);
+  return {
+    worktreeService: isolatedWorktreeService,
+    getCallCount: () => callCount,
+    restore() {
+      if (previousGuardEntry) require.cache[guardPath] = previousGuardEntry; else delete require.cache[guardPath];
+      if (previousWorktreeEntry) require.cache[worktreeModulePath] = previousWorktreeEntry;
+      else delete require.cache[worktreeModulePath];
+    },
+  };
+}
+
 async function waitForTeam(predicate, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -367,15 +405,145 @@ for (const operation of ["clean", "process"]) test(`status and add remain blocke
     worktreesRoot: path.join(repo.root, "worktrees") }));
   assert.equal(statusTrace.result.code, "UNSUPPORTED_EXECUTABLE_ATTRIBUTE");
   assert.equal(statusTrace.commands.some((argv) => argv.includes("status")), false);
+  // Corrige (trace reelle a l'appui, voir orchestrator/worktreeService.js:
+  // inspectRepository/inspectTaskWorktreeGitState) : un SEUL controle
+  // d'attributs (check-attr) doit etre execute pour cette inspection, jamais
+  // un deuxieme controle independant/redondant qui rouvrirait une deuxieme
+  // fenetre ou un `status`/`add` pourrait fuiter avant le verdict final.
+  assert.equal(statusTrace.commands.filter((argv) => argv.includes("check-attr")).length, 1);
   const addTrace = await traceGit(repo, () => worktrees.commitWorktreeChanges({ projectDir: repo.root,
     worktreePath: created.worktreePath, branchName: created.branchName, baseCommit: created.baseCommit,
     taskId: crypto.randomUUID(), worktreesRoot: path.join(repo.root, "worktrees") }));
   assert.equal(addTrace.result.code, "UNSUPPORTED_EXECUTABLE_ATTRIBUTE");
   assert.equal(addTrace.commands.some((argv) => argv.includes("status") || argv.includes("add")), false);
+  // commitWorktreeChanges refuse ici des le premier controle (via
+  // validateWorktreeTrust) : un SEUL check-attr, jamais deux, pour la MEME
+  // raison que ci-dessus.
+  assert.equal(addTrace.commands.filter((argv) => argv.includes("check-attr")).length, 1);
   assert.equal(git(created.worktreePath, "ls-files", "--stage", "payload.txt"), beforeIndex);
   assert.equal(git(created.worktreePath, "rev-parse", "HEAD"), beforeHead);
   assert.equal(fs.existsSync(repo.marker), false);
 });
+
+// Correctif dedie (trouve par trace reelle, jamais suppose) : le chemin SAIN
+// (aucun filtre hostile) faisait AUPARAVANT tourner DEUX controles
+// d'attributs independants par inspectTaskWorktreeGitState (un dans
+// inspectRepository, un deuxieme redondant juste apres) au lieu d'un seul —
+// deux fenetres au lieu d'une pour la MEME information, chacune une
+// occasion independante pour un `git status` de fuiter avant le verdict
+// final si l'UNE des deux etait fooled. commitWorktreeChanges appelle
+// inspectTaskWorktreeGitState DEUX fois (une fois via validateWorktreeTrust,
+// une fois directement) + son propre addGuard avant `git add` : le compte
+// attendu, corrige, est de 3 controles au total (1 par inspection + 1 pour
+// l'ajout), jamais 5 comme avant ce correctif. N'est PAS parametre par
+// clean/process : aucun filtre hostile n'est en jeu ici, seulement le
+// nombre de controles sur le chemin normal.
+test("commitWorktreeChanges (chemin sain, sans filtre hostile) n'execute jamais un controle d'attributs redondant", async (t) => {
+  const repo = fixture(t);
+  const created = await worktrees.createWorktree({ projectDir: repo.root, projectId: "e".repeat(16),
+    runId: crypto.randomUUID(), taskId: crypto.randomUUID(), worktreesRoot: path.join(repo.root, "worktrees") });
+  assert.equal(created.ok, true, created.code);
+  fs.writeFileSync(path.join(created.worktreePath, "payload.txt"), "changed safely\n");
+
+  const commitTrace = await traceGit(repo, () => worktrees.commitWorktreeChanges({ projectDir: repo.root,
+    worktreePath: created.worktreePath, branchName: created.branchName, baseCommit: created.baseCommit,
+    taskId: crypto.randomUUID(), worktreesRoot: path.join(repo.root, "worktrees") }));
+  assert.equal(commitTrace.result.ok, true, JSON.stringify(commitTrace.result));
+
+  const checkAttrCalls = commitTrace.commands.filter((argv) => argv.includes("check-attr")).length;
+  assert.equal(checkAttrCalls, 3, `attendu exactement 3 controles d'attributs (1 par inspection x2 + 1 pour l'ajout), trouve ${checkAttrCalls}`);
+  // ISSUE-010 (correctif) : validateWorktreeTrust n'a structurellement jamais
+  // besoin du resultat d'un `git status` (voir son commentaire dans
+  // worktreeService.js) -- son appel a inspectTaskWorktreeGitState passe
+  // desormais skipStatus:true, qui retire `git status` de CETTE passe.
+  // Seule la deuxieme inspection (l'appel direct de commitWorktreeChanges)
+  // en execute encore un : 1 au total, plus jamais 2.
+  const statusCalls = commitTrace.commands.filter((argv) => argv.includes("status")).length;
+  assert.equal(statusCalls, 1, `attendu exactement 1 appel a status (seule la deuxieme inspection en a besoin), trouve ${statusCalls}`);
+});
+
+// ISSUE-010 (KNOWN_ISSUES.md) : que se passe-t-il si UN SEUL des appels
+// reels sequentiels a inspectGitExecutionAttributes -- validateWorktreeTrust,
+// le rappel direct, addGuard -- ment (verdict "sur" force) alors que le
+// depot est REELLEMENT hostile ? Force chaque position tour a tour (1, 2 ou
+// 3) et observe la trace GIT REELLE (GIT_TRACE2, jamais une supposition) --
+// en particulier si `status`/`add` atteignent Git malgre un rejet final, et
+// si le marqueur (preuve d'execution reelle du filtre hostile) apparait sur
+// le disque.
+// CORRECTIF (voir worktreeService.js, skipStatus) : la position 1
+// (validateWorktreeTrust) n'a structurellement jamais besoin du resultat
+// d'un `git status` -- ce `status` a ete retire de cette passe plutot que
+// protege par un controle supplementaire (une deuxieme verification n'aurait
+// rien garanti contre un detecteur qui se trompe de facon deterministe sur
+// le MEME depot). Les 3 scenarios ci-dessous DOIVENT donc tous observer
+// 0 status/add/commit et aucun marqueur, y compris quand la position 1 ment.
+for (const operation of ["clean", "process"]) {
+  for (const forceSafeAtCall of [1, 2, 3]) {
+    test(`commitWorktreeChanges: verdict "sur" force au controle #${forceSafeAtCall}/3 sur filtre ${operation} reellement hostile`,
+      async (t) => {
+        const repo = fixture(t);
+        const created = await worktrees.createWorktree({ projectDir: repo.root, projectId: "f".repeat(16),
+          runId: crypto.randomUUID(), taskId: crypto.randomUUID(), worktreesRoot: path.join(repo.root, "worktrees") });
+        assert.equal(created.ok, true, created.code);
+        fs.writeFileSync(path.join(created.worktreePath, ".gitattributes"), "payload.txt filter=evil\n");
+        fs.writeFileSync(path.join(created.worktreePath, "payload.txt"), "changed\n");
+        git(repo.root, "config", `filter.evil.${operation}`, repo.command);
+
+        const isolated = loadIsolatedWorktreeService(forceSafeAtCall);
+        t.after(() => isolated.restore());
+
+        const trace = await traceGit(repo, () => isolated.worktreeService.commitWorktreeChanges({
+          projectDir: repo.root, worktreePath: created.worktreePath, branchName: created.branchName,
+          baseCommit: created.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: path.join(repo.root, "worktrees"),
+        }));
+
+        // Verite absolue, quel que soit le point force : jamais de succes
+        // ecrit (ok:true) sur un depot reellement hostile.
+        assert.notEqual(trace.result.ok, true, JSON.stringify(trace.result));
+
+        const statusCalls = trace.commands.filter((argv) => argv.includes("status")).length;
+        const addCalls = trace.commands.filter((argv) => argv.includes("add")).length;
+        const commitCalls = trace.commands.filter((argv) => argv.includes("commit")).length;
+
+        // `git add`/`git commit` : jamais atteints, quel que soit le point
+        // force -- verifie explicitement dans les DEUX branches ci-dessous,
+        // pas seulement suppose par le resultat final.
+        assert.equal(addCalls, 0, `add ne doit jamais tourner (force #${forceSafeAtCall}, ${operation})`);
+        assert.equal(commitCalls, 0, `commit ne doit jamais tourner (force #${forceSafeAtCall}, ${operation})`);
+
+        if (forceSafeAtCall === 1) {
+          // Le controle #1 (dans validateWorktreeTrust) ment -- mais cette
+          // passe utilise desormais skipStatus:true (ISSUE-010) : AUCUN
+          // `git status` n'y est plus jamais tente, quel que soit son
+          // verdict. Le controle #2 (REEL, rappel direct de
+          // commitWorktreeChanges) bloque ensuite AVANT tout `git status`
+          // (le sien), puisque le controle d'attributs echoue avant meme le
+          // Promise.all d'inspectRepository. Zero status reel, donc zero
+          // occasion pour le filtre hostile de s'executer -- verifie
+          // directement sur le disque (marqueur), jamais suppose depuis le
+          // seul resultat final.
+          assert.equal(statusCalls, 0,
+            `attendu 0 status reel (retire de la passe #1 par le correctif ISSUE-010), trouve ${statusCalls}`);
+          assert.equal(isolated.getCallCount(), 2,
+            "le controle #2 (reel) doit avoir bloque juste apres le #1 fooled, avant tout #3");
+          assert.equal(fs.existsSync(repo.marker), false,
+            `le filtre hostile ne doit jamais s'executer, meme quand le controle #1 ment (${operation})`);
+        } else {
+          // Le controle #1 est REEL ici et le depot est hostile des le
+          // depart : il bloque TOUJOURS en premier, avant tout `git status`.
+          // Les controles #2/#3 -- et donc le forcage applique a leur
+          // emplacement -- ne sont JAMAIS atteints. Verifie explicitement
+          // (getCallCount), jamais suppose depuis le seul resultat final.
+          assert.equal(statusCalls, 0,
+            `attendu 0 status (bloque au controle #1 reel avant tout status), trouve ${statusCalls}`);
+          assert.equal(isolated.getCallCount(), 1,
+            `le controle #${forceSafeAtCall} force ne doit jamais etre atteint quand le #1 reel bloque deja`);
+          assert.equal(fs.existsSync(repo.marker), false,
+            `aucune execution reelle du filtre hostile attendue (force #${forceSafeAtCall}, ${operation})`);
+        }
+      });
+  }
+}
 
 test("info/attributes precedence is included and worktree removal refuses hostile state", async (t) => {
   const repo = fixture(t);

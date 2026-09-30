@@ -90,7 +90,21 @@ function runGit(args, { cwd } = {}) {
 // Renvoie un etat FACTUEL, jamais une decision — c'est a l'appelant (ici
 // createWorktree) de decider quoi bloquer. Aucune commande destructive n'est
 // jamais executee ici.
-async function inspectRepository(projectDir) {
+// ISSUE-010 (voir KNOWN_ISSUES.md) : un verdict "sur" errone rendu par
+// inspectGitExecutionAttributes AUTORISAIT jusqu'ici `git status` a partir
+// juste apres, dans CETTE fonction — meme quand l'appelant (validateWorktreeTrust)
+// n'a structurellement AUCUN besoin du resultat de ce `status` (il ne
+// consulte jamais dirty/hasUntracked/statusLines, seulement ok/code/
+// worktreePath/branch, voir plus bas). Empiler un DEUXIEME controle
+// d'attributs juste avant ce `status` n'aurait rien garanti contre un
+// detecteur qui se trompe de facon deterministe sur le MEME depot (les deux
+// appels verraient alors le meme etat et rendraient le meme verdict errone) —
+// voir l'analyse dans KNOWN_ISSUES.md, ISSUE-010, "Direction proposee". La
+// seule garantie reelle : ne jamais lancer une commande capable de
+// declencher un filtre quand l'appelant n'en a pas besoin. skipStatus retire
+// entierement `git status` de cet appel plutot que d'ajouter un controle
+// dessus — jamais un troisieme cas special, un seul parametre explicite.
+async function inspectRepository(projectDir, { skipStatus = false } = {}) {
   if (typeof projectDir !== "string" || !path.isAbsolute(projectDir) || !fs.existsSync(projectDir)) {
     return { isGitRepo: false, reason: "PROJECT_DIR_INVALID" };
   }
@@ -103,23 +117,31 @@ async function inspectRepository(projectDir) {
   const attributes = await inspectGitExecutionAttributes({ projectDir });
   if (!attributes.safe) return { isGitRepo: true, attributeGuard: guardFailure(attributes) };
 
-  const [toplevelRes, gitDirRes, branchRes, headRes, statusRes] = await Promise.all([
+  const [toplevelRes, gitDirRes, branchRes, headRes] = await Promise.all([
     runGit(["rev-parse", "--show-toplevel"], { cwd: projectDir }),
     runGit(["rev-parse", "--git-dir"], { cwd: projectDir }),
     runGit(["symbolic-ref", "-q", "--short", "HEAD"], { cwd: projectDir }),
     runGit(["rev-parse", "HEAD"], { cwd: projectDir }),
-    runGit(["status", "--porcelain=v1"], { cwd: projectDir }),
   ]);
-  if (statusRes.code !== 0) return { isGitRepo: true, attributeGuard: { ok: false, code: "GIT_STATUS_FAILED" } };
+
+  let statusRes = null;
+  if (!skipStatus) {
+    statusRes = await runGit(["status", "--porcelain=v1"], { cwd: projectDir });
+    if (statusRes.code !== 0) return { isGitRepo: true, attributeGuard: { ok: false, code: "GIT_STATUS_FAILED" } };
+  }
 
   const gitDir = gitDirRes.code === 0 ? path.resolve(projectDir, gitDirRes.stdout) : null;
   const detached = branchRes.code !== 0; // pas de ref symbolique -> HEAD detache
   const branch = detached ? null : branchRes.stdout;
   const head = headRes.code === 0 && headRes.stdout ? headRes.stdout : null;
 
-  const statusLines = statusRes.code === 0 ? statusRes.stdout.split("\n").filter(Boolean) : [];
-  const dirty = statusLines.some((l) => !l.startsWith("??"));
-  const hasUntracked = statusLines.some((l) => l.startsWith("??"));
+  // null (jamais [] / jamais false) quand skipStatus : distingue explicitement
+  // "non lu du tout" de "lu, et vide/propre" — un appelant qui lirait ce champ
+  // par erreur sans passer par le contrat skipStatus se heurte a null plutot
+  // qu'a une valeur par defaut silencieusement trompeuse.
+  const statusLines = statusRes ? statusRes.stdout.split("\n").filter(Boolean) : null;
+  const dirty = statusLines ? statusLines.some((l) => !l.startsWith("??")) : null;
+  const hasUntracked = statusLines ? statusLines.some((l) => l.startsWith("??")) : null;
 
   // Marqueurs de fichiers standards de Git (pas une commande a part) :
   // presents des qu'un merge/rebase/cherry-pick est en cours, quel que soit
@@ -152,6 +174,22 @@ async function inspectRepository(projectDir) {
     mergeInProgress,
     rebaseInProgress,
     cherryPickInProgress,
+    // Expose les lignes brutes du statut DEJA lu ci-dessus (guarde par LE
+    // MEME controle d'attributs que tout le reste de cette fonction, ligne
+    // 103) — voir inspectTaskWorktreeGitState : reutilise ceci au lieu de
+    // relire un DEUXIEME `git status` derriere un DEUXIEME controle
+    // independant. Correctif du defaut trouve par trace reelle
+    // (instrumentation directe de runSecureGit) : inspectTaskWorktreeGitState
+    // refaisait un controle + un `git status` totalement separes de ceux-ci,
+    // ce qui ouvrait une DEUXIEME fenetre independante ou un verdict "safe"
+    // isole pouvait laisser partir un `git status` reel avant que le verdict
+    // FINAL (du deuxieme controle) ne bloque l'operation dans son ensemble —
+    // exactement le symptome observe (code final bloque, mais une commande
+    // "status" deja presente dans la trace). Un seul controle, une seule
+    // lecture de statut, jamais deux fenetres pour la meme information.
+    // null quand skipStatus (voir plus haut) : aucune lecture n'a eu lieu du
+    // tout pour CET appel, distinct de [] (lu, et propre).
+    statusLines,
   };
 }
 
@@ -489,7 +527,14 @@ function isValidCommitSha(sha) {
 // changee, historique reecrit dans le worktree...) est un etat DIFFERENT
 // (HEAD_DIVERGED_FROM_BASE), jamais confondu avec "l'agent a commite
 // normalement au-dessus de la base".
-async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot }) {
+// skipStatus : voir ISSUE-010 (KNOWN_ISSUES.md) et le commentaire d'inspectRepository
+// ci-dessus. Utilise UNIQUEMENT par validateWorktreeTrust, dont le seul besoin
+// reel est ok/code/worktreePath/branch — jamais dirty/clean/additions/
+// deletions/statusLines, qui necessiteraient `git status`. Ne calcule ALORS
+// jamais ces champs (retourne statusSkipped:true a la place d'une valeur
+// devinee) plutot que d'empiler un controle supplementaire avant une commande
+// qui n'a de toute facon aucune raison de partir pour cet appelant.
+async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot, skipStatus = false }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
   const containment = isPathContained(realRoot, worktreePath);
@@ -501,7 +546,7 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
   if (!registration.registered) return { ok: false, code: "NOT_A_REGISTERED_WORKTREE" };
   if (!registration.existsOnDisk) return { ok: false, code: "WORKTREE_MISSING_ON_DISK" };
 
-  const info = await inspectRepository(resolvedWorktreePath);
+  const info = await inspectRepository(resolvedWorktreePath, { skipStatus });
   if (info.attributeGuard) return info.attributeGuard;
   if (!info.isGitRepo) return { ok: false, code: "WORKTREE_NOT_GIT" };
 
@@ -531,11 +576,31 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
     agentCreatedCommits = commitsSinceBase > 0;
   }
 
-  const statusGuard = await inspectGitExecutionAttributes({ projectDir: resolvedWorktreePath });
-  if (!statusGuard.safe) return guardFailure(statusGuard);
-  const statusRes = await runGit(["status", "--porcelain=v1"], { cwd: resolvedWorktreePath });
-  if (statusRes.code !== 0) return { ok: false, code: "GIT_STATUS_FAILED" };
-  const lines = statusRes.code === 0 ? statusRes.stdout.split("\n").filter(Boolean) : [];
+  if (skipStatus) {
+    return {
+      ok: true,
+      worktreePath: resolvedWorktreePath,
+      branch: actualBranch,
+      head: info.head,
+      baseCommit: baseCommit || null,
+      commitsSinceBase,
+      gitState: agentCreatedCommits ? "AGENT_CREATED_COMMITS" : "BASE",
+      statusSkipped: true,
+    };
+  }
+
+  // Defaut corrige (trace reelle a l'appui, voir inspectRepository ci-dessus) :
+  // ceci re-executait AUPARAVANT un DEUXIEME controle d'attributs
+  // (inspectGitExecutionAttributes) puis un DEUXIEME `git status`,
+  // totalement independants de ceux DEJA effectues par inspectRepository
+  // juste au-dessus (ligne 504) — deux fenetres au lieu d'une pour lire
+  // EXACTEMENT la meme information (le statut du working tree de CE
+  // worktree). `info.statusLines` vient du SEUL `git status` reellement
+  // execute, deja protege par le controle d'attributs qui a laisse passer
+  // `info` jusqu'ici (si ce controle avait echoue, `info.attributeGuard`
+  // aurait deja fait sortir cette fonction a la ligne 505 — jamais atteint
+  // ce point avec un controle non passe).
+  const lines = info.statusLines;
   let additions = 0;
   let deletions = 0;
   let trackedModifications = 0;
@@ -564,6 +629,7 @@ async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchNam
     additions,
     deletions,
     untracked,
+    statusSkipped: false,
   };
 }
 
@@ -627,12 +693,21 @@ async function validateWorktreeTrust({ projectDir, worktreePath, branchName, wor
     return { ok: false, code: "WORKTREE_EQUALS_PROJECT_ROOT" };
   }
 
+  // ISSUE-010 : cette inspection ne sert ICI qu'a etablir la confiance (ok/
+  // code/worktreePath/branch, lignes suivantes) — jamais dirty/clean/
+  // additions/deletions. skipStatus:true retire `git status` de CETTE
+  // passe : un verdict "sur" errone du controle d'attributs qui la precede
+  // ne peut alors plus laisser partir aucune commande capable de declencher
+  // un filtre hostile depuis ce point d'entree (voir inspectRepository et le
+  // second appel, non skip, plus bas dans commitWorktreeChanges, qui reste
+  // le SEUL endroit ou `git status` peut reellement s'executer).
   const inspection = await inspectTaskWorktreeGitState({
     projectDir,
     worktreePath,
     branchName,
     baseCommit: null,
     worktreesRoot,
+    skipStatus: true,
   });
   if (!inspection.ok) return inspection;
 
