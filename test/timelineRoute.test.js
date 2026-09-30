@@ -45,8 +45,24 @@ const { spawn } = require("child_process");
 
 const SERVER_PATH = require.resolve("../server");
 
-function port() {
-  return 46000 + (process.pid % 1000);
+// Windows reserve dynamiquement des plages de ports TCP entieres (Hyper-V/
+// WSL/Docker NAT — voir `netsh interface ipv4 show excludedportrange
+// protocol=tcp`) : un port qui tombe dans une de ces plages echoue au
+// listen() avec EACCES, INDEPENDAMMENT de tout autre process/fichier de
+// test. Verifie empiriquement (PID/port instrumentes, plusieurs lancements) :
+// un echec de ce fichier survient sur SON PROPRE port tombe dans une plage
+// exclue pendant que test/classicOrchestration.test.js tourne sur un port
+// totalement distinct et reussit sans probleme — jamais une collision entre
+// les deux fichiers, qui ne partagent d'ailleurs aucun port en pratique
+// (chacun dans son propre process enfant, PID different). `attempt` decale
+// de 1000 a chaque nouvel essai, largement au-dela de la largeur observee
+// de ces plages (~100 ports), sans jamais toucher au code applicatif.
+function port(attempt = 0) {
+  return 46000 + (process.pid % 1000) + attempt * 1000;
+}
+
+function isPortBindFailure(stderrText) {
+  return /listen (EACCES|EADDRINUSE)/.test(stderrText || "");
 }
 
 function request(p, { method = "GET", path: reqPath = "/api/config", headers = {} } = {}, body) {
@@ -76,9 +92,8 @@ function tempProjectDir(prefix = "hist-v1c-proj-") {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-function startServer(setupScript = "") {
+function startServerOnce(p, setupScript) {
   return new Promise((resolve, reject) => {
-    const p = port();
     const home = tempHomeDir();
     const script = `
       (async () => {
@@ -103,7 +118,9 @@ function startServer(setupScript = "") {
     let err = "";
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`server did not start\nstdout:${out}\nstderr:${err}`));
+      const failure = new Error(`server did not start\nstdout:${out}\nstderr:${err}`);
+      failure.stderrText = err;
+      reject(failure);
     }, 10000);
     child.stdout.on("data", (d) => {
       out += d.toString();
@@ -118,6 +135,23 @@ function startServer(setupScript = "") {
     });
     child.on("error", reject);
   });
+}
+
+// Re-essaie avec un port DECALE (voir port() ci-dessus) uniquement si
+// l'echec est bien un echec de liaison de port (EACCES/EADDRINUSE) — jamais
+// un retry aveugle qui masquerait une vraie regression applicative. Borne a
+// 4 tentatives (4000 ports de plage balayee, largement suffisant face a des
+// plages exclues observees a ~100 ports de large).
+async function startServer(setupScript = "", attempt = 0) {
+  const MAX_ATTEMPTS = 4;
+  try {
+    return await startServerOnce(port(attempt), setupScript);
+  } catch (err) {
+    if (attempt + 1 < MAX_ATTEMPTS && isPortBindFailure(err.stderrText)) {
+      return startServer(setupScript, attempt + 1);
+    }
+    throw err;
+  }
 }
 
 function stopServer(srv) {
