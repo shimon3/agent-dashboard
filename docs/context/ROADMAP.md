@@ -20,11 +20,16 @@ Sépare strictement ce qui est **fait** (vérifié dans le code, testé) de ce q
 - Task Board (vues Board/List/Dependencies), History (runs terminés), Reports V1 (DTO en lecture seule, jamais de valeur inventée pour une donnée absente).
 - Templates Équipe V1 (catalogue statique, préparation guidée, jamais de lancement direct sans passer par le pipeline analyze→start).
 - i18n FR/EN/HE avec RTL pour l'hébreu.
-- 430 tests automatisés, dont deux fichiers dédiés à de vrais dépôts Git temporaires (pas de mocks pour l'isolation/intégration Git).
+- **Beta Trust Pass** (`ea3218c`, 2026-09-23) : passage de confiance final pour les essais externes — durcissement `main.js`/`server.js`, tests `chatRoute`/`classicOrchestration`/`webShutdownSignals` étendus.
+- **HIST-V1 — Timeline projet** (`0587c34`→`4c397e6`, 2026-09-23/24) : registre de projets persistant, attribution déterministe des événements, rétention scopée par projet (schéma V2 + migration), API de lecture Timeline paginée par projet, UI Timeline (sélecteur de projet, filtre, pagination), fix de rafraîchissement du sélecteur au switch de workspace.
+- **HIST-V2 — Jalons historiques du projet, jusqu'à V2D inclus** (`6dfc767`→`33bf9cb`, 2026-09-24/25) : fondation pure `projectMilestones[]`, API `GET /api/projects/:projectId/milestones`, import canonique + génération de `docs/history/PROJECT_TIMELINE.md/json` (47 jalons, outil one-shot `scripts/import-project-milestones.js`), puis intégration dans l'UI Timeline (sélecteur de mode Tous/Jalons/Événements). Voir [`CURRENT_STATE.md`](./CURRENT_STATE.md) pour le détail commit-par-commit et les limites de validation.
+- 430+ tests automatisés — `npm run test:ordinary` : 862 tests, 861 pass, 1 skip (2026-09-30, après un premier run flaky sur `localAuth.integration.test.js`, voir [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md) ISSUE-008) ; `npm run test:real-process` : 202 tests, 201 pass, 1 skip (non identifié), exit 0, aucun résidu process attribuable (2026-09-30, même `HEAD`) — voir [`CURRENT_STATE.md`](./CURRENT_STATE.md) pour le détail des deux runs, distincts l'un de l'autre. Plusieurs fichiers de ce dernier groupe utilisent de vrais dépôts Git temporaires (pas de mocks pour l'isolation/intégration Git).
+
+**Précision (pour éviter toute confusion avec HIST-V1/V2 ci-dessus) :** la ligne "Chat direct... historique par agent" en tête de cette liste désigne (a) le fil de discussion `chatHistory` de `server.js`, **en mémoire uniquement, jamais persisté sur disque** — perdu à tout redémarrage du serveur/de l'app —, et (b) le simple indicateur booléen de continuité de session CLI (`session-state.json`, `--continue`/`resume --last`) qui permet d'enchaîner les appels CLI sans tout réexpliquer, mais qui ne restaure pas l'historique des messages affichés. Ni l'un ni l'autre n'est la Timeline HIST-V1/V2 (registre de projets + événements + jalons, celle-là bien persistée sur disque). Il n'existe aujourd'hui aucune sauvegarde/reprise du contenu des conversations de chat à travers un redémarrage — vérifié par lecture directe de `server.js` (aucun `writeFileSync`/lecture pour `chatHistory`), pas seulement supposé.
 
 ## IN PROGRESS
 
-Rien n'est actuellement en cours d'implémentation dans le code — le working tree est propre au dernier checkpoint (voir [`CURRENT_STATE.md`](./CURRENT_STATE.md)). Le seul travail actif au moment de la rédaction de cette roadmap est la documentation de contexte elle-même (`docs/context/`).
+Rien n'est actuellement en cours d'implémentation dans le code — le working tree est propre au dernier checkpoint (`33bf9cb`, voir [`CURRENT_STATE.md`](./CURRENT_STATE.md)). Le seul travail actif au 2026-09-30 est la mise à jour de cette documentation de contexte elle-même (`docs/context/`), pour rattraper le retard pris pendant HIST-V1/V2 (voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), qui n'avait pas été mis à jour depuis SEC-P0.7).
 
 ## NEXT
 
@@ -35,6 +40,8 @@ Pas encore commencé, mais directement suggéré par les limitations notées à 
 - **Nettoyage automatique des worktrees** intégrés (aujourd'hui aucun n'est jamais supprimé automatiquement).
 
 Aucun de ces points n'est un plan agréé — ce sont des pistes déduites des limitations documentées, à valider explicitement avant tout début d'implémentation.
+
+**HIST-V2E :** recherché explicitement (code source et documentation) au 2026-09-30 — **aucune trace**. HIST-V2 s'arrête à V2D (`33bf9cb`, mode Tous/Jalons/Événements dans l'UI Timeline). Aucune étape suivante n'est définie ; rien n'est inventé ici tant qu'une décision explicite n'est pas prise.
 
 ## LATER
 

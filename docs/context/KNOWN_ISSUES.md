@@ -165,6 +165,46 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 ---
 
+## ISSUE-008 — `test/localAuth.integration.test.js` : 4 échecs sur un run, absents du run suivant immédiat
+
+**Status:** OPEN — observé une fois, non reproduit à la relance immédiate, cause non confirmée
+**Severity:** Low (test uniquement, aucune régression produit constatée — voir "Consequence")
+
+**Description :** Le 2026-09-30, `npm run test:ordinary` (HEAD `33bf9cb`, aucun changement de code) a échoué sur 4 tests de `test/localAuth.integration.test.js` :
+- 3 échecs avec `Error: connect ECONNREFUSED 127.0.0.1:<port>` (`authenticated sensitive GET may omit Origin, unauthenticated GET cannot`, `session status exposes only local authentication state`, `bootstrap exchange is canonical, one-time, and never returns the code`) ;
+- 1 échec par assertion (`WebSocket accepts only authenticated canonical Origin/Host clients`, `false !== true`).
+
+Relancé immédiatement après, sans aucune modification : **862 tests, 861 pass, 0 fail, 1 skip**, propre — `test/localAuth.integration.test.js` intégralement vert.
+
+**Reproduction :** Non reproduite à la demande — un seul run sur deux a échoué, dans les mêmes conditions (même machine, même code, même commande). Pas de pattern de réussite/échec établi sur plus de deux essais.
+
+**Hypothèse (non confirmée) :** le test démarre un vrai serveur HTTP local et s'y connecte immédiatement (`ECONNREFUSED` = tentative de connexion avant que `server.listen()` n'ait fini de binder le port, ou port encore momentanément occupé par un test précédent du même run). Cohérent dans sa nature avec le pattern déjà documenté en [ISSUE-002](#issue-002--suite-de-tests-occasionnellement-lenteflaky-sous-forte-charge) (flakiness occasionnelle sous charge, non reproductible en isolation), mais **cette instance précise sur `localAuth.integration.test.js` n'avait jamais été documentée avant ce jour**, et ISSUE-002 ne visait explicitement que les tests Git lourds. **Aucune preuve précise (log de timing, trace réseau, mesure de délai de bind) n'a été recueillie** — cette section reste une hypothèse, pas une cause racine établie. Ne pas la citer comme confirmée dans une session future sans nouvelle preuve.
+
+**Consequence :** Aucune régression produit constatée — le second run, identique en tout point (même `HEAD`, aucun fichier modifié entre les deux), est passé intégralement. Faux échec occasionnel du harnais de test uniquement, à ce stade de l'investigation.
+
+**Related files :** `test/localAuth.integration.test.js`, `orchestrator/localAuth.js`.
+
+**Direction proposée :** si l'échec se reproduit, capturer l'heure exacte de `server.listen()` (callback) vs l'heure de la première requête de test, pour confirmer ou infirmer l'hypothèse de course au démarrage. Ne rien changer au code produit sur la seule base de cette observation isolée.
+
+---
+
+## ISSUE-009 — `docs/history/PROJECT_TIMELINE.json` porte maintenant 49 entrées ; `EXPECTED_ENTRY_COUNT` (47) et les tests associés n'ont pas été mis à jour en conséquence
+
+**Status:** CLOSED (2026-09-30, même jour) — `EXPECTED_ENTRY_COUNT` porté à 49 dans `scripts/import-project-milestones.js`, et les littéraux `47`/`46`/`48` mis à jour dans `test/importProjectMilestones.test.js` (tests 1, 2, 3, 4, 5, 6, 7ter, 14, 15, 19, 20 — voir "Direction proposée" ci-dessous pour la liste d'origine). `node --test test/importProjectMilestones.test.js` : **24/24 pass**. Comportement fail-closed explicitement revérifié préservé : le test 7ter (batch de 48 entrées) et le test 20 (batch de 48 entrées via `main()`) déclenchent tous deux `DATASET_WRONG_COUNT` comme avant, seul le seuil a changé (47→49). `test/renderProjectTimelineMarkdown.test.js` (17/17, non affecté) revalidé en même temps.
+**Severity:** Low (aucun impact produit — `test:ordinary`/`test:real-process` ne sont pas affectés, seul `test/importProjectMilestones.test.js` l'est)
+
+**Description :** Le 2026-09-30, deux entrées ont été ajoutées au dataset canonique (`hist-v2c` pour `c2f7837`, `hist-v2d` pour `33bf9cb`, tous deux déjà commités sur `master` avant cet ajout) pour combler le décalage documenté précédemment. `docs/history/PROJECT_TIMELINE.json` passe donc de 47 à 49 entrées, régénérées fidèlement dans `docs/history/PROJECT_TIMELINE.md` (Total, table, et Résumé par catégorie — HISTORY 10→12 — cohérents avec le JSON, vérifié directement). **`scripts/import-project-milestones.js:EXPECTED_ENTRY_COUNT` reste à 47** (constante non modifiée, cette tâche étant strictement limitée à la documentation) — cette constante existe précisément pour empêcher une dérive silencieuse du dataset canonique, donc son refus ici est le comportement voulu, pas un bug.
+
+**Reproduction :** `node --test test/importProjectMilestones.test.js` → 24 tests, **9 pass, 15 fail**. Cause racine unique et confirmée : `validateCanonicalDataset` rejette `REAL_DATASET` avec `DATASET_WRONG_COUNT` (49 ≠ 47), ce qui fait échouer en cascade le test 1 (`assert.equal(REAL_DATASET.length, 47)`), tous les tests qui appellent `computeImportPlan({ rawEntries: REAL_DATASET, ... })` en attendant `plan.ok === true`, et le test 19 (accède à `plan.milestones` sur un plan `ok:false`, `TypeError`). Aucun de ces échecs ne révèle un défaut de logique — ils sont tous la même cause, répétée. `test/renderProjectTimelineMarkdown.test.js` (17/17 pass) et `npm run test:ordinary`/`test:real-process` (non affectés, aucune dépendance à `EXPECTED_ENTRY_COUNT` ni à `REAL_DATASET.length`) ne sont pas concernés.
+
+**Consequence :** Le dataset canonique (JSON+MD) est correct et auto-cohérent. Seule la vérification automatisée dédiée à l'outil d'import (`test/importProjectMilestones.test.js`) est rouge tant que ce correctif n'est pas appliqué — l'outil `scripts/import-project-milestones.js` refuserait aujourd'hui d'importer ce dataset dans un état d'application réel (fail-closed, comme conçu).
+
+**Related files :** `docs/history/PROJECT_TIMELINE.json`, `docs/history/PROJECT_TIMELINE.md`, `scripts/import-project-milestones.js` (`EXPECTED_ENTRY_COUNT`), `test/importProjectMilestones.test.js` (tests 1, 4, 5, 6, 9-17, 19, tous les littéraux `47`/`48`).
+
+**Direction proposée :** dans une tâche autorisée à toucher le code/les tests (hors périmètre de celle-ci) : mettre à jour `EXPECTED_ENTRY_COUNT` à 49 dans `scripts/import-project-milestones.js`, puis les littéraux `47`/`48` correspondants dans `test/importProjectMilestones.test.js` (le test 7ter, qui tronque volontairement `REAL_DATASET.slice(0, 46)` pour un nombre invalide, reste valide sans changement). Revalider `test/importProjectMilestones.test.js` (24/24 attendu) après ce correctif, avant toute invocation réelle de `scripts/import-project-milestones.js` contre un état d'application existant.
+
+---
+
 ## Éléments non-bloquants identifiés pendant les revues SEC-P0.7 (2026-09-23)
 
 Chacun explicitement analysé et classé pendant les revues finales/post-correctif — aucun ne constitue un blocker SEC-P0.7 ni un défaut de sécurité/correction actuellement atteignable.
