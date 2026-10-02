@@ -229,28 +229,72 @@ Relancé immédiatement après, sans aucune modification : **862 tests, 861 pass
 
 ---
 
-## ISSUE-011 — `test/gitAttributeGuard.test.js` (suite complète) : un des 6 nouveaux tests à verdict forcé a échoué une fois avec 0 appel au guard au lieu de 1, non reproduit à la relance immédiate
+## ISSUE-011 — Échecs Git réels intermittents dans `test/gitAttributeGuard.test.js` (plus large que `listWorktrees` — divergence localisée, mécanisme ultime non confirmé)
 
-**Status:** OPEN — observé une fois, non reproduit à la relance immédiate, cause non confirmée
-**Severity:** Low (test uniquement, aucune régression produit constatée — voir "Consequence")
+**Status:** OPEN — investigation avancée (deux passes, 2026-10-01 et 2026-10-02), divergence exacte observée pour au moins une occurrence, mécanisme système ultime non confirmé.
+**Severity:** Low (test uniquement à ce stade — aucune régression produit constatée, voir "Consequence")
 
-**Description :** Le 2026-09-30, `npm run test:ordinary` a échoué sur 1 test : **985 tests, 983 pass, 1 fail, 1 skip, code de sortie 1**. L'échec se situe dans `test/gitAttributeGuard.test.js:533`, sur le scénario `commitWorktreeChanges: verdict "sûr" force au controle #3/3 sur filtre clean reellement hostile` (l'un des 6 tests ajoutés le même jour pour ISSUE-010) : l'assertion attendait `isolated.getCallCount() === 1` et a observé `0`.
+**Historique (symptôme d'origine, 2026-09-30) :** `npm run test:ordinary` avait échoué sur 1 test : **985 tests, 983 pass, 1 fail, 1 skip, code de sortie 1**, dans `test/gitAttributeGuard.test.js:533` (`commitWorktreeChanges: verdict "sûr" force au controle #3/3 sur filtre clean reellement hostile`) — `isolated.getCallCount()` attendu à `1`, observé `0`. Non reproduit à la relance immédiate ni sur 4 exécutions complètes propres qui ont suivi. L'analyse structurelle de l'époque avait localisé le seul point capable de produire `getCallCount()===0` à `listWorktrees` (`git worktree list --porcelain`, dans `inspectWorktree`), sans preuve directe.
 
-**Reproduction :** Relancé immédiatement après, sans aucune modification (même code, même `HEAD`) : **985 tests, 984 pass, 0 fail, 1 skip, code de sortie 0**, entièrement propre. Le fichier `test/gitAttributeGuard.test.js` seul, exécuté en isolation à deux reprises séparément, est passé les deux fois à **35/35**. Aucun pattern de reproduction établi sur ces trois exécutions.
+**Mise à jour (2026-10-01/02) — le symptôme n'est plus considéré comme spécifique à `listWorktrees`.** Deux passes d'investigation supplémentaires, strictement en lecture/diagnostic (aucun correctif appliqué), ont reproduit la même classe d'échec sous plusieurs codes différents :
+- `NOT_A_REGISTERED_WORKTREE` (le worktree créé par `git worktree add` n'apparaît pas dans la liste renvoyée par `listWorktrees` juste après) ;
+- `NO_HEAD_COMMIT` (un `rev-parse HEAD` qui avait réussi quelques appels plus tôt échoue sur le même worktree) ;
+- un contrôle d'attributs réel (non forcé) qui ne bloque pas un dépôt pourtant réellement hostile.
 
-**Cause :** Non établie. Le compteur `getCallCount()` à 0 indique que la fonction patchée `inspectGitExecutionAttributes` n'a jamais été appelée une seule fois avant le retour de `commitWorktreeChanges`, ce qui situe un retour anticipé en amont du premier appel au guard — mais aucune preuve (trace, log de timing) n'a été recueillie pour confirmer à quelle étape précise ni pourquoi. **Ne pas attribuer cet échec à [ISSUE-002](#issue-002--suite-de-tests-occasionnellement-lenteflaky-sous-forte-charge)** ni à une hypothèse de timing/visibilité différée du système de fichiers : aucune preuve ne relie cet échec à cette issue ni à cette cause. Il n'a été observé que sous la suite complète, jamais en isolation, mais ce seul fait ne constitue pas une preuve de cause.
+Des contrôles Git réels échouent donc de façon intermittente à travers plusieurs points de la chaîne (`worktree list`, `rev-parse HEAD`, `ls-files`/`check-attr`), pas seulement `listWorktrees` — un contrôle Git voit parfois ne pas voir une information qui vient pourtant d'être créée/vérifiée avec succès un instant plus tôt.
 
-**Analyse structurelle (2026-10-01), sans reproduction :** lecture complète du chemin appelé par `commitWorktreeChanges` avant le premier appel réel à `inspectGitExecutionAttributes` (dans `orchestrator/worktreeService.js`) : `commitWorktreeChanges` → `validateWorktreeTrust` (vérifications synchrones `worktreePath`/`projectDir`/`branchName`/`samePath`, toutes triviales et déterministes sur les valeurs réelles utilisées par ce test) → `inspectTaskWorktreeGitState` → `isPathContained` (comparaison de chaînes + `realpath`, tolère déjà un échec de `realpath`) → `inspectWorktree` → `listWorktrees`, qui exécute un **vrai sous-processus `git worktree list --porcelain`** — le seul appel Git réel de toute cette chaîne avant `inspectRepository`. C'est structurellement le SEUL point de cette chaîne capable de produire un retour anticipé avec `getCallCount() === 0` : si ce sous-processus renvoie un code non nul pour une raison quelconque (le code ne le distingue pas), `listWorktrees` renvoie `GIT_WORKTREE_LIST_FAILED`, propagé tel quel jusqu'à `commitWorktreeChanges`, avant tout appel au guard. Ceci **localise** où l'échec doit nécessairement s'être produit ; ceci **ne prouve pas pourquoi** ce sous-processus aurait échoué ce jour-là — aucune preuve de timing, de contention ou de toute autre cause n'a été recueillie, faute de reproduction (voir ci-dessous). Cette localisation ne doit pas être lue comme une cause confirmée.
+**Reproduction actuelle :** `node --test test/gitAttributeGuard.test.js`, relancé en boucle. Environ **3 échecs sur 15 exécutions complètes** ont été observés lors de la première passe (2026-10-01) — **cet échantillon ne doit pas être lu comme un taux stable ou garanti**, seulement comme ce qui a été observé pendant cette investigation. Deux scénarios isolés construits pour tenter d'isoler le défaut (`createWorktree` → `listWorktrees` répété ~150 fois dans un process unique ; scénario teamService complet répété ~30 fois) **n'ont reproduit aucune anomalie**. Les anomalies observées se situent surtout dans, ou juste après, le bloc de tests qui enchaîne le plus d'appels Git réels consécutifs et utilise des filtres hostiles réels (spawn `node marker-helper.js`).
 
-**Tentatives de reproduction (2026-10-01) :** deux exécutions complètes de `npm run test:ordinary` lancées **simultanément** (charge concurrente délibérément accrue par rapport aux conditions d'origine) : les deux propres, **985 tests, 984 pass, 0 fail, 1 skip, exit 0** chacune. S'ajoute à la relance immédiate déjà propre du 2026-09-30 et aux deux exécutions isolées du même fichier (35/35 chacune) : **au total 4 exécutions complètes propres pour 1 seule observée en échec**, y compris sous une charge concurrente supérieure à celle du run initial. Aucun pattern de reproduction établi ; la charge accrue n'a pas suffi à reproduire l'échec, ce qui ne l'écarte pas comme facteur mais ne le confirme pas non plus.
+**Preuve la plus directe (2026-10-02)**, capturée par une instrumentation temporaire de `secureGit.js:runSecureGit` (voir "Instrumentation" ci-dessous) sur une exécution ayant échoué avec `NO_HEAD_COMMIT` :
 
-**Pourquoi aucun correctif n'est appliqué :** aucune cause reproductible n'a été établie. Ajouter une nouvelle tentative/délai autour de `listWorktrees` sans preuve serait exactement le type de correctif arbitraire à éviter (masquerait un éventuel vrai défaut sans jamais le confirmer) ; affaiblir l'assertion `getCallCount() === 1` reviendrait à cesser de vérifier que le contrôle d'attributs s'exécute réellement, ce qui n'a pas été demandé et viderait ce test de sa fonction. Une instrumentation de diagnostic a été ajoutée (message d'échec enrichi du code de refus réel `trace.result.code`, voir "Related files") pour capturer directement la cause exacte si l'échec se reproduit, sans changer le comportement du code produit ni le verdict d'aucune assertion existante.
+```text
+seq 230  rev-parse HEAD                    code=0 stdoutLen=40
+seq 231  worktree list --porcelain         code=0 stdoutLen=346
+seq 232  rev-parse --is-inside-work-tree   code=0 stdoutLen=4
+seq 233  ls-files ...                       code=0 stdoutLen=12
+seq 234  config --null --list              code=0 stdoutLen=446
+seq 235  check-attr ...                     code=0 stdoutLen=0
+seq 236  rev-parse --show-toplevel         code=0 stdoutLen=101
+seq 237  rev-parse --git-dir               code=0 stdoutLen=80
+seq 238  symbolic-ref HEAD                 code=0 stdoutLen=33
+seq 239  rev-parse HEAD                    code=0 stdoutLen=0
+seq 240  status --porcelain=v1             code=0 stdoutLen=13
+```
 
-**Consequence :** Aucune régression produit constatée — la relance immédiate, identique en tout point, est passée intégralement. Faux échec occasionnel du harnais de test uniquement, à ce stade de l'investigation.
+Même dépôt, même worktree : le même `rev-parse HEAD` avait renvoyé un SHA valide de 40 caractères 9 appels plus tôt (seq 230). En seq 239, l'appel s'est terminé avec `code=0` (succès) mais la sortie capturée par le wrapper Node était **vide**. Conséquence observée : `commitWorktreeChanges` a renvoyé `NO_HEAD_COMMIT` alors qu'un HEAD valide existait réellement sur ce worktree.
 
-**Related files :** `test/gitAttributeGuard.test.js` (helper `loadIsolatedWorktreeService`, test `commitWorktreeChanges: verdict "sûr" force au controle #3/3 sur filtre clean reellement hostile`, ligne ~533 ; message d'assertion enrichi du 2026-10-01 pour capturer `trace.result.code` en cas de nouvel échec), `orchestrator/worktreeService.js` (`inspectWorktree`, `listWorktrees` — chemin identifié comme seul point structurel possible).
+**Conclusion actuelle :**
 
-**Direction proposée :** si l'échec se reproduit, instrumenter précisément le chemin emprunté par `commitWorktreeChanges`/`validateWorktreeTrust`/`inspectTaskWorktreeGitState` avant le premier appel au guard (containment, `inspectWorktree`, `registration.existsOnDisk`) pour déterminer à quelle étape le retour anticipé se produit, avant de formuler une hypothèse de cause.
+**CONFIRMÉ :**
+- au moins une occurrence d'ISSUE-011 provient d'une sortie stdout vide/tronquée observée côté capture Node, alors que le processus Git correspondant s'est terminé avec succès (`exit code 0`) ;
+- le problème n'est donc pas limité à `listWorktrees`, à son parseur, à `samePath()` ou à `realpathOrSelf()` — ceux-ci reçoivent une entrée déjà incomplète, ils ne la perdent pas eux-mêmes ;
+- le même appel (`rev-parse HEAD`) avait fonctionné normalement quelques appels auparavant, dans le même scénario, sur le même worktree ;
+- aucun changement d'état Git correspondant (pas de suppression, pas de corruption observée du dépôt) ne justifie une sortie vide à cet instant précis.
+
+**NON CONFIRMÉ :**
+- la cause système exacte de cette perte de sortie ;
+- une race précise entre l'événement `close` du child process et la consommation complète du flux `stdout` sous Windows/libuv — **fortement suspectée**, pas établie comme cause racine confirmée ;
+- le rôle éventuel de la pression CPU, d'un antivirus, ou du buffering des pipes Windows.
+
+**Hypothèses éliminées ou affaiblies pour l'occurrence capturée :**
+- dépôt/worktree Git corrompu : non soutenu (le même worktree fonctionne normalement avant et après) ;
+- `samePath()` / `realpathOrSelf()` comme cause directe : éliminé pour cette occurrence (la divergence est en amont de toute comparaison de chemin) ;
+- `listWorktrees` comme point unique de défaillance : éliminé (le même symptôme générique touche aussi `rev-parse HEAD`, `ls-files`/`check-attr`) ;
+- cache négatif permanent de `resolveTrustedExecutable("git")` (résolution de l'exécutable) : non soutenu (aurait dû faire cascader l'échec sur tous les appels Git réels suivants du même process, jamais observé) ;
+- concurrence inter-process externe comme condition nécessaire : non soutenue (reproduit aussi en exécution séquentielle isolée, machine par ailleurs inactive) ;
+- simple volume total de spawns Git comme explication suffisante : non soutenu, puisque des boucles isolées exécutant davantage d'appels Git réels n'ont reproduit aucune anomalie.
+
+**Instrumentation (traçabilité) :** instrumentation temporaire chargée via `node --require <preload hors dépôt>`, patchant en mémoire l'export `runSecureGit` de `secureGit.js` avant que `worktreeService.js`/`gitAttributeGuard.js` ne le `require()` (même mécanisme que `loadIsolatedWorktreeService` dans le fichier de test). **Aucun fichier du dépôt modifié.** Deux défauts de l'instrumentation elle-même ont été détectés et corrigés avant de retenir la moindre observation : une comparaison `.includes()` initiale a été remplacée par une réplique exacte de `samePath()` (sinon faux positifs sur les différences cosmétiques de séparateurs Windows) ; un flush en écrasement a été remplacé par un flush en ajout, après avoir constaté que `node --test <fichier>` lance un second process enfant distinct pour exécuter le fichier (deux PID confirmés), et que ce second process pouvait écraser les données réelles du premier selon l'ordre de sortie.
+
+**Contexte de reproduction :** les anomalies semblent corrélées au bloc de tests qui effectue beaucoup d'appels Git consécutifs et utilise des filtres hostiles réels — **cette corrélation n'est pas encore une causalité démontrée** (des boucles isolées à plus fort volume n'ont rien reproduit, voir "Hypothèses éliminées" ci-dessus).
+
+**Pourquoi aucun correctif n'est appliqué :** la divergence exacte (branche Node/capture stdout, pas Git, pas le parseur) est désormais localisée pour une occurrence, mais le mécanisme système ultime ne l'est pas. Ajouter un retry/délai/changement de listener sans confirmer ce mécanisme serait exactement le type de correctif arbitraire à éviter (masquerait un éventuel vrai défaut sans jamais le confirmer, ou corrigerait le mauvais symptôme).
+
+**Consequence :** Aucune régression produit constatée à ce jour — observé uniquement sous le harnais de test (`node --test`), jamais tracé jusqu'à un comportement erroné de l'application packagée. Faux échec occasionnel du harnais de test, à ce stade de l'investigation.
+
+**Related files :** `orchestrator/secureGit.js` (`runSecureGit` — capture `stdout`/`stderr` via l'événement `close`, point désormais suspecté) ; `orchestrator/worktreeService.js` (`listWorktrees`, `inspectWorktree`, `inspectRepository`, `inspectTaskWorktreeGitState` — consommateurs affectés, pas la cause) ; `orchestrator/gitAttributeGuard.js` (`inspectGitExecutionAttributes` — également affecté, voir le cas "contrôle réel qui ne bloque pas") ; `test/gitAttributeGuard.test.js` (bloc de tests à forte cadence Git réelle/filtres hostiles, où les anomalies se concentrent).
+
+**Next investigation (aucun correctif proposé) :** capturer à nouveau un FAIL avec une instrumentation suffisamment précise pour confirmer ou réfuter directement le mécanisme `close`/`stdout` — en observant explicitement l'ordre relatif des événements `stdout` `data`, `stdout` `end`, child `exit` et child `close` au moment exact d'une sortie vide/tronquée. Tant que cet ordre n'a pas été observé directement, le mécanisme reste une hypothèse forte, pas une cause confirmée.
 
 ---
 
