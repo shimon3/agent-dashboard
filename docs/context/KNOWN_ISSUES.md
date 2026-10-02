@@ -229,9 +229,9 @@ Relancé immédiatement après, sans aucune modification : **862 tests, 861 pass
 
 ---
 
-## ISSUE-011 — Échecs Git réels intermittents dans `test/gitAttributeGuard.test.js` (plus large que `listWorktrees` — divergence localisée, mécanisme ultime non confirmé)
+## ISSUE-011 — Échecs Git réels intermittents dans `test/gitAttributeGuard.test.js` (zéro `stdout:data` malgré `exit code 0` — ordre des événements normal, cause ultime non confirmée)
 
-**Status:** OPEN — investigation avancée (deux passes, 2026-10-01 et 2026-10-02), divergence exacte observée pour au moins une occurrence, mécanisme système ultime non confirmé.
+**Status:** OPEN — investigation avancée (trois passes, 2026-10-01 et 2026-10-02), mécanisme exact confirmé sur plusieurs occurrences (perte totale de `stdout:data`, pas une race d'ordonnancement), cause système ultime non confirmée.
 **Severity:** Low (test uniquement à ce stade — aucune régression produit constatée, voir "Consequence")
 
 **Historique (symptôme d'origine, 2026-09-30) :** `npm run test:ordinary` avait échoué sur 1 test : **985 tests, 983 pass, 1 fail, 1 skip, code de sortie 1**, dans `test/gitAttributeGuard.test.js:533` (`commitWorktreeChanges: verdict "sûr" force au controle #3/3 sur filtre clean reellement hostile`) — `isolated.getCallCount()` attendu à `1`, observé `0`. Non reproduit à la relance immédiate ni sur 4 exécutions complètes propres qui ont suivi. L'analyse structurelle de l'époque avait localisé le seul point capable de produire `getCallCount()===0` à `listWorktrees` (`git worktree list --porcelain`, dans `inspectWorktree`), sans preuve directe.
@@ -263,38 +263,61 @@ seq 240  status --porcelain=v1             code=0 stdoutLen=13
 
 Même dépôt, même worktree : le même `rev-parse HEAD` avait renvoyé un SHA valide de 40 caractères 9 appels plus tôt (seq 230). En seq 239, l'appel s'est terminé avec `code=0` (succès) mais la sortie capturée par le wrapper Node était **vide**. Conséquence observée : `commitWorktreeChanges` a renvoyé `NO_HEAD_COMMIT` alors qu'un HEAD valide existait réellement sur ce worktree.
 
+**Mise à jour (2026-10-02, passe 3) — ordre exact des événements mesuré, race `close`/`data` RÉFUTÉE pour les occurrences capturées.** La passe précédente suspectait une race entre l'événement `close` du child process et la consommation complète du flux `stdout`. Une instrumentation plus précise (listeners attachés directement sur l'objet `child.stdout`/`child.stderr`/`child` réel, horodatage `process.hrtime.bigint()`, correlée avec le moment exact où la Promise de `runSecureGit` se résout) a capturé l'ordre réel des événements sur 3 FAIL distincts (3 échecs sur 4 exécutions consécutives de `node --test test/gitAttributeGuard.test.js`, après validation de l'instrumentation sur un run PASS propre).
+
+Exemple capturé (`git worktree list --porcelain`, juste après un `git worktree add` réussi sur le même dépôt) :
+
+```text
++0.000 ms   spawn
++56.218 ms  stderr:end       cumLen=0
++56.545 ms  stdout:end       cumLen=0
++56.783 ms  stdout:close     cumLen=0
++56.932 ms  stderr:close     cumLen=0
++57.097 ms  child:exit       exitCode=0
++57.218 ms  child:close      exitCode=0
++57.340 ms  wrapper:resolve  resultCode=0 resultStdoutLen=0
+```
+
+**Aucun événement `stdout:data` n'a été reçu** — pas un seul chunk, même partiel. L'ordre des autres événements est au contraire parfaitement normal : `stdout:end` → `child:exit` → `child:close` → `wrapper:resolve`, identique à un run PASS de référence vérifié au préalable. Le même mécanisme a été capturé sur une commande différente (`git ls-files --cached --others --exclude-standard --full-name -z`, deux occurrences supplémentaires), avec la même signature exacte (zéro `stdout:data`, ordre des autres événements normal) — ce qui explique à la fois `NOT_A_REGISTERED_WORKTREE`, le cas où le contrôle d'attributs réel lit `checkedPaths=[]` et ne bloque pas, et le cas où un `status` réel s'exécute alors qu'il ne devrait pas : un seul et même mécanisme (perte totale de `stdout:data` sur un appel Git quelconque réussi), pas plusieurs défauts séparés.
+
 **Conclusion actuelle :**
 
 **CONFIRMÉ :**
-- au moins une occurrence d'ISSUE-011 provient d'une sortie stdout vide/tronquée observée côté capture Node, alors que le processus Git correspondant s'est terminé avec succès (`exit code 0`) ;
-- le problème n'est donc pas limité à `listWorktrees`, à son parseur, à `samePath()` ou à `realpathOrSelf()` — ceux-ci reçoivent une entrée déjà incomplète, ils ne la perdent pas eux-mêmes ;
-- le même appel (`rev-parse HEAD`) avait fonctionné normalement quelques appels auparavant, dans le même scénario, sur le même worktree ;
-- aucun changement d'état Git correspondant (pas de suppression, pas de corruption observée du dépôt) ne justifie une sortie vide à cet instant précis.
+- sur plusieurs occurrences (`git worktree list --porcelain`, `git ls-files ...`, `git rev-parse HEAD`), une commande Git lancée via `runSecureGit` se termine avec `exit code 0` et émet `stdout:end` → `child:exit` → `child:close` → puis seulement la résolution du wrapper — **mais aucun événement `stdout:data` n'a jamais été reçu** ;
+- l'ordre relatif des événements est normal et identique à un run PASS — **ce n'est pas un problème d'ordonnancement entre nos propres listeners** ;
+- les listeners de diagnostic sont attachés directement sur l'objet `child.stdout` réel (indépendamment de toute logique d'accumulation de `secureGit.js`), donc ce n'est pas non plus un buffer JS partagé/shadowed/mal scopé côté notre code : c'est le flux Node lui-même qui ne reçoit rien ;
+- le problème n'est pas limité à `listWorktrees`/`rev-parse HEAD` : la même signature exacte a été capturée sur `ls-files`, donc pas spécifique à une commande Git précise, à son parseur, à `samePath()` ou à `realpathOrSelf()`.
+
+**RÉFUTÉ pour les occurrences capturées :** l'hypothèse qu'une race entre l'événement `close` du child process et la consommation du flux `stdout` ferait résoudre `runSecureGit` *avant* que les données n'arrivent. Les traces montrent l'inverse : `stdout:end` arrive **avant** `child:exit`/`child:close`/`wrapper:resolve`, dans l'ordre attendu — il n'y a pas de données "en retard" qu'on aurait manquées en résolvant trop tôt. **Cette hypothèse ne doit plus être présentée comme la piste principale actuelle.**
 
 **NON CONFIRMÉ :**
-- la cause système exacte de cette perte de sortie ;
-- une race précise entre l'événement `close` du child process et la consommation complète du flux `stdout` sous Windows/libuv — **fortement suspectée**, pas établie comme cause racine confirmée ;
-- le rôle éventuel de la pression CPU, d'un antivirus, ou du buffering des pipes Windows.
+- la cause système ultime de cette perte totale de `stdout:data` ;
+- laquelle des deux possibilités suivantes est la bonne, sans décider entre les deux sans nouvelle preuve :
+  1. le processus Git lui-même n'écrit réellement aucun octet sur `stdout` malgré `exit code 0` ;
+  2. Git écrit bien la sortie, mais elle est perdue entre le processus Git et le flux `child.stdout` de Node — probablement au niveau pipe/handle Windows ou d'une couche inférieure à notre accumulation JavaScript ;
+- le rôle éventuel de la pression CPU, d'un antivirus, ou du buffering des pipes Windows dans cette perte.
 
-**Hypothèses éliminées ou affaiblies pour l'occurrence capturée :**
+**Hypothèses éliminées ou affaiblies pour les occurrences capturées :**
+- race d'ordonnancement `close`/`data` dans le wrapper `runSecureGit` : **RÉFUTÉE** pour ces occurrences — l'ordre mesuré est normal (voir ci-dessus) ;
+- buffer JS partagé/shadowé/mal scopé dans `secureGit.js` : éliminé — des listeners indépendants attachés directement sur le flux réel observent la même absence totale de données ;
 - dépôt/worktree Git corrompu : non soutenu (le même worktree fonctionne normalement avant et après) ;
-- `samePath()` / `realpathOrSelf()` comme cause directe : éliminé pour cette occurrence (la divergence est en amont de toute comparaison de chemin) ;
-- `listWorktrees` comme point unique de défaillance : éliminé (le même symptôme générique touche aussi `rev-parse HEAD`, `ls-files`/`check-attr`) ;
+- `samePath()` / `realpathOrSelf()` comme cause directe : éliminé pour ces occurrences (la divergence est en amont de toute comparaison de chemin) ;
+- `listWorktrees` comme point unique de défaillance : éliminé (la même signature touche aussi `rev-parse HEAD`, `ls-files`) ;
 - cache négatif permanent de `resolveTrustedExecutable("git")` (résolution de l'exécutable) : non soutenu (aurait dû faire cascader l'échec sur tous les appels Git réels suivants du même process, jamais observé) ;
 - concurrence inter-process externe comme condition nécessaire : non soutenue (reproduit aussi en exécution séquentielle isolée, machine par ailleurs inactive) ;
 - simple volume total de spawns Git comme explication suffisante : non soutenu, puisque des boucles isolées exécutant davantage d'appels Git réels n'ont reproduit aucune anomalie.
 
-**Instrumentation (traçabilité) :** instrumentation temporaire chargée via `node --require <preload hors dépôt>`, patchant en mémoire l'export `runSecureGit` de `secureGit.js` avant que `worktreeService.js`/`gitAttributeGuard.js` ne le `require()` (même mécanisme que `loadIsolatedWorktreeService` dans le fichier de test). **Aucun fichier du dépôt modifié.** Deux défauts de l'instrumentation elle-même ont été détectés et corrigés avant de retenir la moindre observation : une comparaison `.includes()` initiale a été remplacée par une réplique exacte de `samePath()` (sinon faux positifs sur les différences cosmétiques de séparateurs Windows) ; un flush en écrasement a été remplacé par un flush en ajout, après avoir constaté que `node --test <fichier>` lance un second process enfant distinct pour exécuter le fichier (deux PID confirmés), et que ce second process pouvait écraser les données réelles du premier selon l'ordre de sortie.
+**Instrumentation (traçabilité) :** instrumentation temporaire chargée via `node --require <preload hors dépôt>`. Passe 2 : patch en mémoire de l'export `runSecureGit` de `secureGit.js`. Passe 3 : patch supplémentaire de l'export de `cross-spawn` dans `require.cache` (résolu de la même façon que `secureGit.js` le résout, AVANT que ce dernier ne soit lui-même chargé), pour attacher des listeners `data`/`end`/`close` sur l'objet `child`/`child.stdout`/`child.stderr` réel dès sa création, horodatés via `process.hrtime.bigint()`, corrélés avec la résolution du wrapper via le PID du process enfant. **Aucun fichier du dépôt modifié dans aucune des trois passes.** Défauts d'instrumentation détectés et corrigés avant de retenir une observation (passe 2) : comparaison `.includes()` remplacée par une réplique exacte de `samePath()` ; flush en écrasement remplacé par un flush en ajout après avoir constaté que `node --test <fichier>` lance un second process enfant distinct (deux PID confirmés) qui pouvait écraser les données réelles selon l'ordre de sortie.
 
-**Contexte de reproduction :** les anomalies semblent corrélées au bloc de tests qui effectue beaucoup d'appels Git consécutifs et utilise des filtres hostiles réels — **cette corrélation n'est pas encore une causalité démontrée** (des boucles isolées à plus fort volume n'ont rien reproduit, voir "Hypothèses éliminées" ci-dessus).
+**Contexte de reproduction :** les anomalies continuent de se concentrer dans, ou juste après, le bloc de tests qui enchaîne le plus d'appels Git réels consécutifs et utilise des filtres hostiles réels — **cette corrélation n'est pas encore une causalité démontrée** (des boucles isolées à plus fort volume n'ont rien reproduit, voir "Hypothèses éliminées" ci-dessus).
 
-**Pourquoi aucun correctif n'est appliqué :** la divergence exacte (branche Node/capture stdout, pas Git, pas le parseur) est désormais localisée pour une occurrence, mais le mécanisme système ultime ne l'est pas. Ajouter un retry/délai/changement de listener sans confirmer ce mécanisme serait exactement le type de correctif arbitraire à éviter (masquerait un éventuel vrai défaut sans jamais le confirmer, ou corrigerait le mauvais symptôme).
+**Pourquoi aucun correctif n'est appliqué :** le mécanisme exact (perte totale de `stdout:data`, pas une race d'ordonnancement) est désormais confirmé sur plusieurs occurrences, mais sa cause système ultime ne l'est pas. Ajouter un retry/délai/changement de listener/d'API `child_process` sans confirmer cette cause serait exactement le type de correctif arbitraire à éviter (masquerait un éventuel vrai défaut sans jamais le confirmer, ou corrigerait le mauvais symptôme).
 
 **Consequence :** Aucune régression produit constatée à ce jour — observé uniquement sous le harnais de test (`node --test`), jamais tracé jusqu'à un comportement erroné de l'application packagée. Faux échec occasionnel du harnais de test, à ce stade de l'investigation.
 
-**Related files :** `orchestrator/secureGit.js` (`runSecureGit` — capture `stdout`/`stderr` via l'événement `close`, point désormais suspecté) ; `orchestrator/worktreeService.js` (`listWorktrees`, `inspectWorktree`, `inspectRepository`, `inspectTaskWorktreeGitState` — consommateurs affectés, pas la cause) ; `orchestrator/gitAttributeGuard.js` (`inspectGitExecutionAttributes` — également affecté, voir le cas "contrôle réel qui ne bloque pas") ; `test/gitAttributeGuard.test.js` (bloc de tests à forte cadence Git réelle/filtres hostiles, où les anomalies se concentrent).
+**Related files :** `orchestrator/secureGit.js` (`runSecureGit` — résolution basée sur l'événement `close`, l'ordre lui-même est confirmé normal, mais `stdout` peut arriver vide) ; `node_modules/cross-spawn` (point de création du child process, désormais instrumenté en lecture seule) ; `orchestrator/worktreeService.js` (`listWorktrees`, `inspectWorktree`, `inspectRepository`, `inspectTaskWorktreeGitState` — consommateurs affectés, pas la cause) ; `orchestrator/gitAttributeGuard.js` (`inspectGitExecutionAttributes` — également affecté) ; `test/gitAttributeGuard.test.js` (bloc de tests à forte cadence Git réelle/filtres hostiles, où les anomalies se concentrent).
 
-**Next investigation (aucun correctif proposé) :** capturer à nouveau un FAIL avec une instrumentation suffisamment précise pour confirmer ou réfuter directement le mécanisme `close`/`stdout` — en observant explicitement l'ordre relatif des événements `stdout` `data`, `stdout` `end`, child `exit` et child `close` au moment exact d'une sortie vide/tronquée. Tant que cet ordre n'a pas été observé directement, le mécanisme reste une hypothèse forte, pas une cause confirmée.
+**Next investigation (aucun correctif proposé) :** déterminer si Git écrit réellement les octets lors d'un FAIL, **indépendamment du pipe `stdout` de Node** — par exemple en comparant, dans le même type de scénario : (a) la capture actuelle via le pipe Node ; (b) une capture de la sortie Git vers un fichier/handle indépendant de `child.stdout`, ou toute autre observation au niveau OS suffisamment fiable ; (c) le code de sortie et le contenu attendu. L'objectif est de trancher entre A (Git n'écrit réellement rien) et B (Git écrit, mais Node/Windows perd la sortie avant qu'elle n'atteigne `stdout:data`) — sans décider entre les deux sans cette preuve.
 
 ---
 
