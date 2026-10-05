@@ -150,6 +150,14 @@ function createTask({
     worktreePath: null,
     branchName: null,
     baseCommit: null,
+    // P1.5D (sous-etape 2) : branche REELLE du depot principal observee au
+    // moment de la creation du worktree (voir worktreeService.createWorktree)
+    // -- jamais rededuite plus tard depuis l'etat courant. null si le depot
+    // principal etait en HEAD detachee a cet instant (aucune contrainte de
+    // branche alors applicable), ou si la tache n'a jamais eu de worktree
+    // propre. Transmise telle quelle a inspectMainIntegrationState/
+    // cherryPickIntoMain au moment de l'integration (voir integrateOneTask).
+    expectedBranch: null,
     worktreeStatus: "none", // none | creating | ready | interrupted | error
     // P1.5C2 : integration Git controlee (voir INTEGRATION_STATUSES
     // ci-dessus et teamService.attemptIntegrations) — jamais pose ici pour

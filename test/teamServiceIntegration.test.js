@@ -1219,6 +1219,161 @@ test("P1.5D sous-etape 1 : une tache integrationStatus 'interrupted' n'est jamai
   assert.ok(fs.existsSync(path.join(projectDir, "out2.txt")), "le contenu de Dev2 doit, lui, avoir ete integre normalement");
 });
 
+// --- 12ter : P1.5D sous-etape 2 -- expectedBranch -----------------------------
+// Capture de la branche REELLE du depot principal au moment de la creation du
+// worktree (teamService.prepareTaskWorktree <- worktreeService.createWorktree
+// <- inspectRepository), persistee sur la tache (task.expectedBranch), puis
+// transmise a inspectMainIntegrationState/cherryPickIntoMain au moment de
+// l'integration (teamService.integrateOneTask). Les primitives elles-memes
+// (deja testees dans test/worktreeService.test.js) ne sont pas re-testees
+// ici -- seulement que teamService les appelle reellement avec cette valeur.
+
+test("P1.5D sous-etape 2 (positif) : expectedBranch capturee a la creation, persistee sur la tache, integration normale quand la branche principale n'a pas change", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev").worktreeStatus === "ready");
+  const afterCreate = findTaskByTitle(service.getState(), "Dev");
+  assert.equal(afterCreate.expectedBranch, "master", "la branche reelle du depot principal doit etre capturee a la creation du worktree");
+
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev").integrationStatus === "integrated");
+  const final = findTaskByTitle(service.getState(), "Dev");
+  assert.equal(final.expectedBranch, "master", "expectedBranch n'est jamais rededuite/modifiee apres coup");
+  assert.equal(final.integrationStatus, "integrated");
+  assert.ok(final.integratedCommit);
+  assert.ok(fs.existsSync(path.join(projectDir, "out.txt")), "le changement doit reellement atteindre le depot principal");
+});
+
+test("P1.5D sous-etape 2 (persistance) : expectedBranch survit a un redemarrage, avant toute tentative d'integration", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  // L'agent ne termine jamais dans cette premiere instance -- seule la
+  // creation du worktree (donc la capture d'expectedBranch) doit avoir eu
+  // lieu avant le "redemarrage" simule ci-dessous.
+  const agentHang = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: proposal }), () => agentHang.promise]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev").worktreeStatus === "ready");
+  const beforeRestart = findTaskByTitle(service.getState(), "Dev");
+  assert.equal(beforeRestart.expectedBranch, "master");
+
+  const onDiskBeforeRestart = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  assert.equal(onDiskBeforeRestart.tasks.find((t) => t.title === "Dev").expectedBranch, "master", "expectedBranch doit deja etre sur le disque, pas seulement en memoire");
+
+  // "Redemarrage" : nouvelle instance sur le MEME stateFile.
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  service2.init();
+  const afterRestart = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(afterRestart.expectedBranch, "master", "expectedBranch doit survivre intacte au redemarrage (round-trip JSON fidele)");
+});
+
+test("P1.5D sous-etape 2 (negatif) : branche principale changee entre le commit worktree et le cherry-pick -> UNEXPECTED_BRANCH, aucun cherry-pick, aucune fuite sur la mauvaise branche", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+
+  const realCommitWorktreeChanges = worktreeService.commitWorktreeChanges;
+  const commitHang = deferred();
+  let dev1RealCommitDone = false;
+  // Le commit worktree REEL a lieu normalement (expectedBranch a deja ete
+  // capturee avant meme ce point, a la creation du worktree) -- seule la
+  // suite d'integrateOneTask (inspectMainIntegrationState puis
+  // cherryPickIntoMain) est retardee, le temps de changer reellement de
+  // branche sur le depot principal. Jamais de "crash"/redemarrage simule ici
+  // -- un changement de branche concurrent n'a pas besoin d'un crash pour se
+  // produire.
+  const hangingWorktreeService = {
+    ...worktreeService,
+    commitWorktreeChanges: async (args) => {
+      const result = await realCommitWorktreeChanges(args);
+      dev1RealCommitDone = true;
+      await commitHang.promise;
+      return result;
+    },
+  };
+  const cherryPickCalls = [];
+  const trackedHangingWorktreeService = {
+    ...hangingWorktreeService,
+    cherryPickIntoMain: async (args) => {
+      cherryPickCalls.push(args);
+      return worktreeService.cherryPickIntoMain(args);
+    },
+  };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreeService: trackedHangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev").worktreeStatus === "ready");
+  assert.equal(findTaskByTitle(service.getState(), "Dev").expectedBranch, "master");
+  await waitUntil(() => dev1RealCommitDone);
+
+  const taskCommitSha = findTaskByTitle(service.getState(), "Dev");
+  const devWorktreePath = taskCommitSha.worktreePath;
+  const devCommitSha = git(["rev-parse", "HEAD"], devWorktreePath).stdout;
+
+  // Changement REEL de branche sur le depot principal, pendant que
+  // l'integration de "Dev" est en vol (commit worktree deja fait, cherry-pick
+  // pas encore tente).
+  git(["checkout", "-qb", "autre-branche"], projectDir);
+  assert.equal(git(["symbolic-ref", "--short", "HEAD"], projectDir).stdout, "autre-branche");
+
+  commitHang.resolve();
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev").integrationStatus === "failed");
+
+  const final = findTaskByTitle(service.getState(), "Dev");
+  assert.equal(final.integrationStatus, "failed");
+  assert.equal(final.integrationError && final.integrationError.code, "UNEXPECTED_BRANCH");
+  assert.equal(final.integratedCommit, null, "jamais marquee integree");
+  assert.equal(cherryPickCalls.length, 0, "cherryPickIntoMain ne doit jamais etre appelee : le refus a lieu avant, dans inspectMainIntegrationState");
+
+  // Preuve independante du depot principal lui-meme : le changement de la
+  // tache n'a atteint NI la branche attendue (jamais rebasculee dessus) NI
+  // "autre-branche" (aucun cherry-pick n'a jamais ete tente).
+  assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")), "le contenu de la tache ne doit jamais atteindre le depot principal, sur aucune branche");
+  assert.equal(git(["log", "--oneline", "autre-branche"], projectDir).stdout.split("\n").length, 1, "autre-branche ne contient que son commit initial, rien de plus");
+  assert.equal(git(["status", "--porcelain"], projectDir).stdout, "", "le depot principal reste propre, aucune operation Git destructive/partielle");
+
+  // Le commit de la tache, lui, reste intact dans son propre worktree --
+  // jamais perdu, pret a etre integre plus tard une fois le depot principal
+  // remis sur la bonne branche par un humain.
+  assert.equal(git(["rev-parse", "HEAD"], devWorktreePath).stdout, devCommitSha);
+});
+
 // --- 13 : failed/stopped -> jamais integree -----------------------------------
 
 test("tache failed : jamais integree, aucun changement dans le depot principal", async () => {

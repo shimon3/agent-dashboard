@@ -378,7 +378,12 @@ async function createWorktree({ projectDir, projectId, runId, taskId, worktreesR
     return { ok: false, code: "GIT_WORKTREE_ADD_FAILED", message: addRes.stderr || addRes.stdout, worktreePath };
   }
 
-  return { ok: true, worktreePath, branchName, baseCommit: info.head };
+  // P1.5D (sous-etape 2) : branche REELLE du depot principal observee par
+  // l'inspection ci-dessus (info.branch, deja calculee -- jamais rededuite
+  // ici), au moment precis de cette creation -- null si HEAD etait detachee.
+  // Renvoyee telle quelle a l'appelant, qui la persiste sur la tache pour
+  // l'utiliser plus tard a l'integration (voir teamService.integrateOneTask).
+  return { ok: true, worktreePath, branchName, baseCommit: info.head, expectedBranch: info.branch };
 }
 
 // --- Inspection d'un worktree existant ---------------------------------------

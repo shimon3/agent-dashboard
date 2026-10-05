@@ -1159,12 +1159,17 @@ function createTeamService(deps) {
     task.worktreePath = created.worktreePath;
     task.branchName = created.branchName;
     task.baseCommit = created.baseCommit;
+    // P1.5D (sous-etape 2) : capturee UNE SEULE FOIS, ici, au moment reel de
+    // la creation -- jamais rededuite plus tard depuis l'etat courant du
+    // depot principal (voir integrateOneTask, seul consommateur).
+    task.expectedBranch = created.expectedBranch;
     task.worktreeStatus = "ready";
     decisions.logEvent(run.id, "worktree_created", {
       taskId: task.id,
       worktreePath: created.worktreePath,
       branchName: created.branchName,
       baseCommit: created.baseCommit,
+      expectedBranch: created.expectedBranch,
     });
     persistNow();
     return { ok: true };
@@ -1716,7 +1721,13 @@ function createTeamService(deps) {
     // motif de refus ici (une autre tache a pu etre integree entre-temps —
     // cas normal, voir inspectMainIntegrationState), seuls dirty/mauvaise
     // branche/detache/merge-rebase-cherry-pick en cours le sont.
-    const mainState = await worktreeService.inspectMainIntegrationState({ projectDir });
+    // P1.5D (sous-etape 2) : task.expectedBranch (capturee une seule fois a
+    // la creation du worktree, voir prepareTaskWorktree) est transmise telle
+    // quelle -- la primitive gere deja UNEXPECTED_BRANCH, jamais une
+    // deuxieme logique ici. undefined/null (tache persistee avant ce champ,
+    // ou HEAD detachee a la creation) desactive simplement ce controle,
+    // comportement deja existant de la primitive, inchange.
+    const mainState = await worktreeService.inspectMainIntegrationState({ projectDir, expectedBranch: task.expectedBranch });
     if (!mainState.ok) {
       // Section 6 : jamais de stash/reset/clean/checkout/commit automatique
       // des modifications utilisateur — juste un refus explicite. Le
@@ -1726,7 +1737,7 @@ function createTeamService(deps) {
       return failIntegration(run, task, mainState, { humanReview: false });
     }
 
-    const cpResult = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitResult.commitSha });
+    const cpResult = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitResult.commitSha, expectedBranch: task.expectedBranch });
     if (!cpResult.ok) {
       return handleCherryPickFailure(run, task, cpResult, mainState.head, projectDir);
     }
