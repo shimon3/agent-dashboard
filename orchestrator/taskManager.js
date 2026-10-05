@@ -170,6 +170,18 @@ function createTask({
     integrationStartedAt: null,
     integratedAt: null,
     integrationError: null,
+    // P1.5D (sous-etape 3) : metadonnees de reprise, persistees ATOMIQUEMENT
+    // (voir teamService.integrateOneTask, un persistNow() juste apres chaque
+    // affectation) avant toute mutation du depot principal -- jamais
+    // rededuites, jamais recalculees apres coup. integrationSourceCommit =
+    // le commit worktree a cherry-picker (connu des que commitWorktreeChanges
+    // reussit) ; integrationPreHead = le HEAD du depot principal juste avant
+    // la tentative de cherry-pick (connu des que inspectMainIntegrationState
+    // reussit). Absence de l'un ou l'autre (etat persiste avant leur
+    // introduction, ou crash avant leur ecriture) -> recovery au redemarrage
+    // refuse toute deduction, voir RECOVERY_METADATA_MISSING.
+    integrationSourceCommit: null,
+    integrationPreHead: null,
     // P1.5C2-R : relation explicite "cette tache ne constitue jamais une
     // deuxieme unite d'integration independante — c'est <id> qui possede le
     // worktree/l'integration" (voir teamService.resolveIntegrationOwner et

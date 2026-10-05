@@ -28,7 +28,19 @@ function request({ method = "GET", path = "/api/config", headers = {}, body } = 
 
 function startServer() {
   return new Promise((resolve, reject) => {
-    const script = `process.env.PORT=${PORT}; const m=require(${JSON.stringify(require.resolve("../server"))}); console.log("READY:"+m.createElectronSession().cookie); console.log("BOOTSTRAP:"+m.localAuth.createBootstrap());`;
+    // P1.5D (sous-etape 3) : server.js n'appelle plus server.listen()
+    // immediatement/synchroniquement a l'import -- l'ouverture reelle du
+    // port attend desormais explicitement teamService.recoverStartupState()
+    // (voir server.js, "le serveur ne doit pas devenir disponible pendant
+    // que le recovery est encore en cours"). Imprimer "READY:" juste apres
+    // require() (comme avant cette sous-etape) imprimait donc ce signal
+    // AVANT que le port ne soit reellement ouvert -- ce test tentait alors
+    // une connexion reelle sur un port pas encore en ecoute (ECONNREFUSED).
+    // Attendre explicitement m.serverReady (deja exporte par server.js,
+    // deja utilise par main.js) est la correction minimale : le signal
+    // "READY" ne doit avoir jamais eu un sens different de "le port ecoute
+    // reellement".
+    const script = `process.env.PORT=${PORT}; const m=require(${JSON.stringify(require.resolve("../server"))}); m.serverReady.then(() => { console.log("READY:"+m.createElectronSession().cookie); console.log("BOOTSTRAP:"+m.localAuth.createBootstrap()); }).catch((e) => { console.error(e); process.exit(1); });`;
     child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     const timer = setTimeout(() => reject(new Error("server did not start")), 10000);

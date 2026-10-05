@@ -81,8 +81,8 @@ function isValidBranchName(name) {
 
 // --- Execution Git structuree (jamais de shell) -----------------------------
 
-function runGit(args, { cwd } = {}) {
-  return runSecureGit(args, { cwd });
+function runGit(args, { cwd, input } = {}) {
+  return runSecureGit(args, { cwd, input });
 }
 
 // --- Inspection (jamais de mutation) ----------------------------------------
@@ -915,6 +915,121 @@ async function abortCherryPick({ projectDir }) {
   return { ok: true, head: headRes.code === 0 ? headRes.stdout : null, mainClean: true };
 }
 
+// --- P1.5D (sous-etape 3) : recovery intelligent d'une integration --------
+// interrompue par un redemarrage -------------------------------------------
+//
+// Primitive PURE en lecture seule (aucune mutation Git) : reconnait, avec une
+// preuve Git deterministe, qu'un cherry-pick a REELLEMENT abouti sur main
+// avant un crash survenu entre son succes et la persistance de
+// integrationStatus:"integrated" -- jamais une presomption, jamais un
+// deuxieme cherry-pick tente ici ou par l'appelant.
+//
+// Correction verifiee experimentalement (depot temporaire hors de ce
+// projet, git 2.42.0) avant d'ecrire cette fonction : la ligne produite par
+// `git cherry-pick -x` ("(cherry picked from commit <SHA>)") N'EST PAS un
+// trailer Git structure -- `git log --format=%(trailers:only=true)` et
+// `git interpret-trailers --parse` la renvoient tous deux VIDE, meme sur un
+// message multi-paragraphe. Seul `%(trailers)` par defaut l'affiche, par une
+// heuristique de mise en page ("dernier paragraphe"), pas par une analyse
+// reelle -- NON FIABLE. Cette fonction ne lit donc jamais %(trailers) :
+// uniquement %B (corps complet du message), recherche d'une ligne EXACTE.
+//
+// Preuve exigee, dans cet ordre, UNE SEULE candidate doit satisfaire TOUT :
+//   1-2. branche courante === expectedBranch, aucune operation Git en cours,
+//        worktree principal propre -- reutilise inspectMainIntegrationState
+//        telle quelle, jamais une deuxieme logique qui pourrait diverger.
+//   3-4. integrationSourceCommit et integrationPreHead fournis (sinon
+//        RECOVERY_METADATA_MISSING, verifie par l'appelant avant meme
+//        d'appeler cette fonction -- voir teamService -- mais revalide ici
+//        aussi, defense en profondeur, jamais une confiance aveugle).
+//   5-6. les deux SHA existent reellement comme objets commit (`cat-file -e`)
+//        -- jamais supposes lisibles.
+//   7.   integrationPreHead est un ANCETRE reel du HEAD courant
+//        (`merge-base --is-ancestor`) -- si ce n'est plus le cas (reset,
+//        reecriture d'historique), aucune conclusion n'est possible :
+//        RECOVERY_AMBIGUOUS_HISTORY. Un commit est son propre ancetre : si
+//        integrationPreHead === HEAD courant, ce test reussit et la plage
+//        ci-dessous est simplement vide (voir RECOVERY_NOT_PRESENT).
+//   8.   seule la plage integrationPreHead..HEAD est examinee -- jamais tout
+//        l'historique, et jamais seulement HEAD lui-meme (une AUTRE tache a
+//        pu etre integree apres la notre mais avant le crash -- cas normal,
+//        meme principe que inspectMainIntegrationState : voir l'audit).
+//   9.   %B de la candidate contient la ligne EXACTE
+//        "(cherry picked from commit <integrationSourceCommit>)".
+//   10.  patch-id --stable de la candidate === patch-id --stable du commit
+//        source (defense en profondeur contre un trailer qui, en theorie,
+//        pourrait avoir ete ecrit par autre chose que notre propre
+//        cherryPickIntoMain -- la preuve de contenu, jamais seulement le
+//        texte du message).
+//   11.  implicite : aucune operation Git n'est en cours (deja verifie en
+//        1-2, applique au moment de l'inspection, pas seulement au moment du
+//        cherry-pick).
+//   12.  EXACTEMENT une candidate satisfait 9+10 ensemble -- zero ou
+//        plusieurs -> jamais de promotion automatique.
+async function inspectIntegrationRecovery({ projectDir, expectedBranch, integrationSourceCommit, integrationPreHead }) {
+  if (!isValidCommitSha(integrationSourceCommit) || !isValidCommitSha(integrationPreHead)) {
+    return { ok: false, code: "RECOVERY_METADATA_MISSING" };
+  }
+
+  // 1-2 : branche attendue, aucune operation en cours, worktree principal
+  // propre -- primitive EXISTANTE, inchangee, jamais une deuxieme logique.
+  const mainState = await inspectMainIntegrationState({ projectDir, expectedBranch });
+  if (!mainState.ok) return mainState;
+
+  // 5 : le commit source existe-t-il toujours (objet lisible) ?
+  const sourceExists = await runGit(["cat-file", "-e", `${integrationSourceCommit}^{commit}`], { cwd: projectDir });
+  if (sourceExists.code !== 0) return { ok: false, code: "RECOVERY_SOURCE_COMMIT_UNREADABLE" };
+
+  // 6 : integrationPreHead existe-t-il toujours ?
+  const preHeadExists = await runGit(["cat-file", "-e", `${integrationPreHead}^{commit}`], { cwd: projectDir });
+  if (preHeadExists.code !== 0) return { ok: false, code: "RECOVERY_PREHEAD_UNREADABLE" };
+
+  // 7 : integrationPreHead est-il toujours un ancetre reel du HEAD courant ?
+  const ancestry = await runGit(["merge-base", "--is-ancestor", integrationPreHead, mainState.head], { cwd: projectDir });
+  if (ancestry.code !== 0) return { ok: false, code: "RECOVERY_AMBIGUOUS_HISTORY" };
+
+  // 8 : uniquement la plage integrationPreHead..HEAD (jamais tout
+  // l'historique, jamais seulement HEAD) -- vide si integrationPreHead ===
+  // HEAD courant (voir le commentaire d'entete : pas une erreur).
+  const rangeRes = await runGit(["log", "--format=%H", `${integrationPreHead}..${mainState.head}`], { cwd: projectDir });
+  if (rangeRes.code !== 0) return { ok: false, code: "RECOVERY_HISTORY_UNREADABLE" };
+  const candidates = rangeRes.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+
+  const expectedLine = `(cherry picked from commit ${integrationSourceCommit})`;
+  const sourceShow = await runGit(["show", integrationSourceCommit], { cwd: projectDir });
+  if (sourceShow.code !== 0) return { ok: false, code: "RECOVERY_SOURCE_COMMIT_UNREADABLE" };
+  const sourcePatchId = await runGit(["patch-id", "--stable"], { cwd: projectDir, input: sourceShow.stdout });
+  const sourcePatchIdValue = sourcePatchId.code === 0 ? sourcePatchId.stdout.split(/\s+/)[0] : null;
+
+  const confirmed = [];
+  for (const candidateSha of candidates) {
+    // 9 : ligne EXACTE dans le corps complet du message -- jamais
+    // %(trailers) (voir l'entete : non fiable, verifie experimentalement).
+    const bodyRes = await runGit(["log", "-1", "--format=%B", candidateSha], { cwd: projectDir });
+    if (bodyRes.code !== 0) continue;
+    const bodyLines = bodyRes.stdout.split("\n").map((l) => l.replace(/\r$/, ""));
+    if (!bodyLines.includes(expectedLine)) continue;
+
+    // 10 : preuve de contenu, en plus du texte du message.
+    if (!sourcePatchIdValue) continue;
+    const candidateShow = await runGit(["show", candidateSha], { cwd: projectDir });
+    if (candidateShow.code !== 0) continue;
+    const candidatePatchId = await runGit(["patch-id", "--stable"], { cwd: projectDir, input: candidateShow.stdout });
+    if (candidatePatchId.code !== 0) continue;
+    const candidatePatchIdValue = candidatePatchId.stdout.split(/\s+/)[0];
+    if (candidatePatchIdValue !== sourcePatchIdValue) continue;
+
+    confirmed.push(candidateSha);
+  }
+
+  // 12 : exactement une candidate -- zero ou plusieurs -> jamais de
+  // promotion automatique.
+  if (confirmed.length === 0) return { ok: true, found: false, code: "RECOVERY_NOT_PRESENT" };
+  if (confirmed.length > 1) return { ok: false, code: "RECOVERY_AMBIGUOUS_CANDIDATES" };
+
+  return { ok: true, found: true, commitSha: confirmed[0] };
+}
+
 module.exports = {
   BRANCH_PREFIX,
   isValidRunOrTaskId,
@@ -941,4 +1056,5 @@ module.exports = {
   inspectMainIntegrationState,
   cherryPickIntoMain,
   abortCherryPick,
+  inspectIntegrationRecovery,
 };

@@ -1374,6 +1374,343 @@ test("P1.5D sous-etape 2 (negatif) : branche principale changee entre le commit 
   assert.equal(git(["rev-parse", "HEAD"], devWorktreePath).stdout, devCommitSha);
 });
 
+// --- 12quater : P1.5D sous-etape 3 -- recovery intelligent au redemarrage ----
+// Toutes ces tests pilotent un VRAI redemarrage (nouvelle instance
+// createTeamService sur le MEME stateFile) puis appellent
+// recoverStartupState() (jamais init() seul, qui ne tente aucun recovery
+// Git par defaut -- voir orchestrator/teamService.js). Aucun mock de
+// worktreeService n'est utilise cote service2 : le recovery tourne contre
+// de VRAIES commandes Git.
+
+test("P1.5D sous-etape 3 : crash avant tout cherry-pick (metadonnees deja persistees) -> RECOVERY_NOT_PRESENT au redemarrage, aucun cherry-pick tente", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const cherryPickHang = deferred();
+  const hangingWorktreeService = {
+    ...worktreeService,
+    cherryPickIntoMain: () => cherryPickHang.promise, // jamais appelee reellement
+  };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => !!findTaskByTitle(service.getState(), "Dev")?.integrationPreHead);
+
+  const before = findTaskByTitle(service.getState(), "Dev");
+  assert.ok(before.integrationSourceCommit, "integrationSourceCommit doit deja etre persiste");
+  assert.ok(before.integrationPreHead, "integrationPreHead doit deja etre persiste");
+
+  const cherryPickCalls = [];
+  const trackingWorktreeService = {
+    ...worktreeService,
+    cherryPickIntoMain: async (args) => {
+      cherryPickCalls.push(args);
+      return worktreeService.cherryPickIntoMain(args);
+    },
+  };
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot, worktreeService: trackingWorktreeService }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "interrupted");
+  assert.equal(after.integrationError.code, "RECOVERY_NOT_PRESENT");
+  assert.equal(cherryPickCalls.length, 0, "aucun cherry-pick ne doit jamais etre tente pendant le recovery lui-meme");
+  assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")));
+  assert.equal(service2.getState().run.status, "needs_human_review");
+});
+
+test("P1.5D sous-etape 3 : crash juste apres un cherry-pick -x reellement reussi, avant la persistance de integrationStatus:integrated -> reconnu et restaure, aucun second cherry-pick, le run se conclut normalement", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const afterSuccessHang = deferred();
+  let realCherryPickDone = false;
+  let realNewHead = null;
+  const hangingWorktreeService = {
+    ...worktreeService,
+    cherryPickIntoMain: async (args) => {
+      const result = await worktreeService.cherryPickIntoMain(args); // VRAI cherry-pick, reussit reellement sur disque
+      realCherryPickDone = true;
+      realNewHead = result.ok ? result.newHead : null;
+      await afterSuccessHang.promise; // puis ne resout jamais : simule le crash juste apres le succes
+      return result;
+    },
+  };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => realCherryPickDone);
+  assert.ok(realNewHead);
+  assert.ok(fs.existsSync(path.join(projectDir, "out.txt")), "le cherry-pick reel a bien deja eu lieu sur disque avant le 'crash'");
+  // L'etat en memoire du PREMIER service n'a jamais pu passer "integrated"
+  // (le wrapper hang avant le retour a integrateOneTask) -- verifie sur
+  // disque, pas seulement en memoire.
+  const onDiskBeforeRestart = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  assert.equal(onDiskBeforeRestart.tasks.find((t) => t.title === "Dev").integrationStatus, "integrating");
+
+  const cherryPickCalls = [];
+  const trackingWorktreeService = {
+    ...worktreeService,
+    cherryPickIntoMain: async (args) => {
+      cherryPickCalls.push(args);
+      return worktreeService.cherryPickIntoMain(args);
+    },
+  };
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot, worktreeService: trackingWorktreeService }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "integrated");
+  assert.equal(after.integratedCommit, realNewHead);
+  assert.ok(after.integratedAt);
+  assert.equal(after.integrationError, null);
+  assert.equal(cherryPickCalls.length, 0, "aucun second cherry-pick ne doit jamais etre tente pendant le recovery");
+  // Un seul commit de cherry-pick sur main : initial + celui deja reellement
+  // cree AVANT le crash (jamais un doublon).
+  assert.equal(git(["log", "--oneline", "master"], projectDir).stdout.split("\n").length, 2);
+  // Le run n'a plus rien d'autre en vol : doit pouvoir conclure normalement
+  // (pas rester "executing" pour toujours faute d'un maybeFinishRun jamais
+  // rappele apres un recovery reussi).
+  assert.equal(service2.getState().run.status, "done");
+});
+
+test("P1.5D sous-etape 3 : conflit reel laisse CHERRY_PICK_HEAD par le crash (avant meme l'abort automatique) -> ambigu au redemarrage, aucune recuperation ni abort automatique", async () => {
+  const projectDir = tempGitProjectDirWithFile("shared.txt", "original\n");
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["shared.txt"], taskType: "modify" }],
+  });
+  const realCommitWorktreeChanges = worktreeService.commitWorktreeChanges;
+  const commitHang = deferred();
+  let committed = false;
+  const cherryPickHang = deferred();
+  let conflictSeen = false;
+  const hangingWorktreeService = {
+    ...worktreeService,
+    commitWorktreeChanges: async (args) => {
+      const result = await realCommitWorktreeChanges(args);
+      committed = true;
+      await commitHang.promise;
+      return result;
+    },
+    cherryPickIntoMain: async (args) => {
+      const result = await worktreeService.cherryPickIntoMain(args); // VRAI cherry-pick, resulte en conflit reel
+      if (!result.ok && result.code === "CHERRY_PICK_CONFLICT") {
+        conflictSeen = true;
+        await cherryPickHang.promise; // ne resout jamais : handleCherryPickFailure (son abort automatique) jamais atteint
+      }
+      return result;
+    },
+  };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "shared.txt"), "version worktree\n", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => committed);
+
+  // Modification reellement conflictuelle du MEME fichier sur main, pendant
+  // que l'integration de "Dev" est en vol.
+  fs.writeFileSync(path.join(projectDir, "shared.txt"), "version main conflictuelle\n", "utf8");
+  git(["commit", "-qam", "modification conflictuelle sur main"], projectDir);
+  commitHang.resolve();
+
+  await waitUntil(() => conflictSeen);
+  const gitDirRes = git(["rev-parse", "--git-dir"], projectDir);
+  const gitDir = path.resolve(projectDir, gitDirRes.stdout);
+  assert.ok(fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD")), "le conflit reel doit vraiment laisser CHERRY_PICK_HEAD avant le 'crash'");
+
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "interrupted");
+  assert.equal(after.integrationError.code, "CHERRY_PICK_IN_PROGRESS");
+  assert.ok(fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD")), "le recovery ne doit JAMAIS tenter d'abort automatique lui-meme");
+  assert.equal(service2.getState().run.status, "needs_human_review");
+});
+
+test("P1.5D sous-etape 3 : mauvaise branche au redemarrage -> ambigu, aucune recuperation automatique", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const cherryPickHang = deferred();
+  const hangingWorktreeService = { ...worktreeService, cherryPickIntoMain: () => cherryPickHang.promise };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => !!findTaskByTitle(service.getState(), "Dev")?.integrationPreHead);
+
+  git(["checkout", "-qb", "autre-branche"], projectDir);
+
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "interrupted");
+  assert.equal(after.integrationError.code, "UNEXPECTED_BRANCH");
+  assert.equal(service2.getState().run.status, "needs_human_review");
+});
+
+test("P1.5D sous-etape 3 : integrationPreHead n'est plus ancetre de HEAD apres reset/reecriture -> RECOVERY_AMBIGUOUS_HISTORY, aucune recuperation automatique", async () => {
+  const projectDir = tempGitProjectDirWithFile("seed.txt", "seed\n");
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const cherryPickHang = deferred();
+  const hangingWorktreeService = { ...worktreeService, cherryPickIntoMain: () => cherryPickHang.promise };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => !!findTaskByTitle(service.getState(), "Dev")?.integrationPreHead);
+  const preHead = findTaskByTitle(service.getState(), "Dev").integrationPreHead;
+  assert.equal(preHead, git(["rev-parse", "HEAD"], projectDir).stdout);
+
+  // Reecriture reelle de l'historique : integrationPreHead n'est plus un
+  // ancetre du HEAD courant (jamais simplement "HEAD a avance").
+  git(["reset", "--hard", "HEAD~1"], projectDir);
+  assert.equal(
+    git(["merge-base", "--is-ancestor", preHead, "HEAD"], projectDir).code,
+    1,
+    "verifie directement que l'ancetrage est reellement rompu avant de tester le recovery"
+  );
+
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "interrupted");
+  assert.equal(after.integrationError.code, "RECOVERY_AMBIGUOUS_HISTORY");
+});
+
+test("P1.5D sous-etape 3 : commit etranger sur main apres le crash, sans notre provenance -> RECOVERY_NOT_PRESENT, jamais integrated", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const cherryPickHang = deferred();
+  const hangingWorktreeService = { ...worktreeService, cherryPickIntoMain: () => cherryPickHang.promise };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => !!findTaskByTitle(service.getState(), "Dev")?.integrationPreHead);
+
+  fs.writeFileSync(path.join(projectDir, "sans-rapport.txt"), "autre chose", "utf8");
+  git(["add", "."], projectDir);
+  git(["commit", "-qm", "commit humain sans rapport, survenu pendant le crash"], projectDir);
+
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "interrupted");
+  assert.equal(after.integrationError.code, "RECOVERY_NOT_PRESENT");
+  assert.ok(!fs.existsSync(path.join(projectDir, "out.txt")));
+});
+
+test("P1.5D sous-etape 3 : etat legacy sans metadonnees de recovery (crash avant meme leur ecriture) -> conservateur, RECOVERY_METADATA_MISSING, interrupted + escalade", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Dev", assignedAgentId: "a1", dependencies: [], files: ["out.txt"], taskType: "create" }],
+  });
+  const hang = deferred();
+  const hangingWorktreeService = {
+    ...worktreeService,
+    commitWorktreeChanges: () => hang.promise, // ne resout jamais, meme pas un vrai commit : integrationSourceCommit n'est donc jamais fixe
+  };
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev")?.integrationStatus === "integrating");
+  assert.equal(findTaskByTitle(service.getState(), "Dev").integrationSourceCommit, null);
+  assert.equal(findTaskByTitle(service.getState(), "Dev").integrationPreHead, null);
+
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  await service2.recoverStartupState();
+
+  const after = findTaskByTitle(service2.getState(), "Dev");
+  assert.equal(after.integrationStatus, "interrupted");
+  assert.equal(after.integrationError.code, "RECOVERY_METADATA_MISSING");
+  assert.equal(service2.getState().run.status, "needs_human_review");
+});
+
 // --- 13 : failed/stopped -> jamais integree -----------------------------------
 
 test("tache failed : jamais integree, aucun changement dans le depot principal", async () => {

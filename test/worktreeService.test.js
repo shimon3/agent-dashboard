@@ -1091,3 +1091,236 @@ test("propriete fondamentale (conflit) : A integre, B conflictuel -> abort -> ma
   assert.equal(fs.readFileSync(path.join(projectDir, "README.md"), "utf8"), "version A\n");
   assert.equal(git(["status", "--porcelain"], projectDir).stdout, "");
 });
+
+// --- P1.5D (sous-etape 3) : inspectIntegrationRecovery ------------------------
+// Primitive pure, lecture seule. Jamais de cherry-pick/commit lance ici --
+// uniquement une inspection Git reelle pour reconnaitre, avec preuve, qu'une
+// integration a deja reellement abouti avant un crash.
+
+test("inspectIntegrationRecovery : cherry-pick reel confirme -> found:true, SHA exact de la candidate", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+  const pick = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commit.commitSha, expectedBranch: "master" });
+  assert.equal(pick.ok, true);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: commit.commitSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, true);
+  assert.equal(recovery.found, true);
+  assert.equal(recovery.commitSha, pick.newHead);
+});
+
+test("inspectIntegrationRecovery : HEAD === integrationPreHead (rien ne s'est passe depuis) -> RECOVERY_NOT_PRESENT", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+  // Jamais de cherry-pick ici : simule un crash juste avant la tentative.
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: commit.commitSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, true);
+  assert.equal(recovery.found, false);
+  assert.equal(recovery.code, "RECOVERY_NOT_PRESENT");
+});
+
+test("inspectIntegrationRecovery : commit etranger apres integrationPreHead, sans notre provenance -> RECOVERY_NOT_PRESENT, jamais integrated", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+
+  fs.writeFileSync(path.join(projectDir, "sans-rapport.txt"), "autre chose", "utf8");
+  git(["add", "."], projectDir);
+  git(["commit", "-qm", "commit humain sans rapport avec cette tache"], projectDir);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: commit.commitSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, true);
+  assert.equal(recovery.found, false);
+  assert.equal(recovery.code, "RECOVERY_NOT_PRESENT");
+});
+
+test("inspectIntegrationRecovery : mauvaise branche -> code UNEXPECTED_BRANCH propage (reutilise inspectMainIntegrationState, jamais une deuxieme logique)", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  git(["checkout", "-qb", "autre-branche"], projectDir);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: integrationPreHead, // jamais atteint : refuse avant toute lecture du SHA source
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, false);
+  assert.equal(recovery.code, "UNEXPECTED_BRANCH");
+});
+
+test("inspectIntegrationRecovery : CHERRY_PICK_HEAD reellement present -> code CHERRY_PICK_IN_PROGRESS propage, jamais de conclusion", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const { sourceSha } = provokeCherryPickConflict(projectDir, "README.md");
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: sourceSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, false);
+  assert.equal(recovery.code, "CHERRY_PICK_IN_PROGRESS");
+});
+
+test("inspectIntegrationRecovery : integrationPreHead n'est plus ancetre du HEAD courant (reset/reecriture) -> RECOVERY_AMBIGUOUS_HISTORY", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+
+  // integrationPreHead avance normalement d'abord...
+  fs.writeFileSync(path.join(projectDir, "avance.txt"), "contenu", "utf8");
+  git(["add", "."], projectDir);
+  git(["commit", "-qm", "main avance normalement"], projectDir);
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+
+  // ...puis l'historique est reecrit en amont de ce point (reset --hard sur
+  // un ancetre anterieur) : integrationPreHead n'est plus un ancetre reel du
+  // HEAD courant.
+  git(["reset", "--hard", "HEAD~1"], projectDir);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: commit.commitSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, false);
+  assert.equal(recovery.code, "RECOVERY_AMBIGUOUS_HISTORY");
+});
+
+test("inspectIntegrationRecovery : integrationSourceCommit/integrationPreHead manquants ou mal formes -> RECOVERY_METADATA_MISSING, aucun appel Git exploitable", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const head = git(["rev-parse", "HEAD"], projectDir).stdout;
+  for (const bad of [undefined, null, "", "pas-un-sha", "HEAD~1"]) {
+    const recovery = await worktreeService.inspectIntegrationRecovery({
+      projectDir,
+      expectedBranch: "master",
+      integrationSourceCommit: bad,
+      integrationPreHead: head,
+    });
+    assert.equal(recovery.ok, false, `cas ${JSON.stringify(bad)} (source)`);
+    assert.equal(recovery.code, "RECOVERY_METADATA_MISSING");
+
+    const recovery2 = await worktreeService.inspectIntegrationRecovery({
+      projectDir,
+      expectedBranch: "master",
+      integrationSourceCommit: head,
+      integrationPreHead: bad,
+    });
+    assert.equal(recovery2.ok, false, `cas ${JSON.stringify(bad)} (preHead)`);
+    assert.equal(recovery2.code, "RECOVERY_METADATA_MISSING");
+  }
+});
+
+test("inspectIntegrationRecovery : integrationSourceCommit illisible (n'existe plus comme objet) -> RECOVERY_SOURCE_COMMIT_UNREADABLE", async () => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const fakeSha = "a".repeat(40);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: fakeSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, false);
+  assert.equal(recovery.code, "RECOVERY_SOURCE_COMMIT_UNREADABLE");
+});
+
+test("inspectIntegrationRecovery : plusieurs candidates satisfaisant artificiellement les criteres -> RECOVERY_AMBIGUOUS_CANDIDATES, jamais integrated", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "feature.txt"), "contenu", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commit.ok, true);
+
+  // Candidate legitime #1 : vrai cherry-pick reel.
+  const pick = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commit.commitSha, expectedBranch: "master" });
+  assert.equal(pick.ok, true);
+
+  // Candidate artificielle #2, construite a la main (jamais via
+  // cherryPickIntoMain) pour satisfaire EXACTEMENT les memes criteres
+  // (meme ligne de provenance, MEME patch-id -- meme chemin de fichier,
+  // meme delta de contenu depuis son propre parent) sans etre un second
+  // vrai cherry-pick -- prouve que la regle "exactement une candidate"
+  // protege bien contre une correspondance artificielle/fortuite, jamais
+  // une promotion automatique dans ce cas.
+  git(["rm", "-q", "feature.txt"], projectDir);
+  git(["commit", "-qm", "retrait temporaire pour fabriquer une seconde candidate"], projectDir);
+  fs.writeFileSync(path.join(projectDir, "feature.txt"), "contenu", "utf8");
+  git(["add", "feature.txt"], projectDir);
+  git(["commit", "-qm", `second commit\n\n(cherry picked from commit ${commit.commitSha})`], projectDir);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: commit.commitSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, false);
+  assert.equal(recovery.code, "RECOVERY_AMBIGUOUS_CANDIDATES");
+});
+
+test("inspectIntegrationRecovery : notre commit retrouve dans la plage meme suivi d'une autre integration legitime -> recovery reussit quand meme", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-rec-repo-"));
+  const integrationPreHead = git(["rev-parse", "HEAD"], projectDir).stdout;
+  const wtA = await makeTaskWorktree(projectDir, t);
+  const wtB = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wtA.worktreePath, "a.txt"), "contenu A", "utf8");
+  fs.writeFileSync(path.join(wtB.worktreePath, "b.txt"), "contenu B", "utf8");
+  const commitA = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wtA.worktreePath, branchName: wtA.branchName, baseCommit: wtA.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  const commitB = await worktreeService.commitWorktreeChanges({ projectDir, worktreePath: wtB.worktreePath, branchName: wtB.branchName, baseCommit: wtB.baseCommit, taskId: crypto.randomUUID(), worktreesRoot: t.worktreesRoot });
+  assert.equal(commitA.ok, true);
+  assert.equal(commitB.ok, true);
+
+  // A s'integre (c'est CELUI-LA que le recovery doit retrouver)...
+  const pickA = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitA.commitSha, expectedBranch: "master" });
+  assert.equal(pickA.ok, true);
+  // ...puis B s'integre AUSSI, APRES A mais AVANT le crash simule -- HEAD
+  // courant n'est donc plus le commit de A, mais celui de B.
+  const pickB = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitB.commitSha, expectedBranch: "master" });
+  assert.equal(pickB.ok, true);
+  assert.notEqual(pickB.newHead, pickA.newHead);
+
+  const recovery = await worktreeService.inspectIntegrationRecovery({
+    projectDir,
+    expectedBranch: "master",
+    integrationSourceCommit: commitA.commitSha,
+    integrationPreHead,
+  });
+  assert.equal(recovery.ok, true);
+  assert.equal(recovery.found, true);
+  assert.equal(recovery.commitSha, pickA.newHead, "doit retrouver A precisement, pas HEAD (qui est desormais B)");
+});

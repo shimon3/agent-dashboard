@@ -388,7 +388,18 @@ function createTeamService(deps) {
   // Appelee une fois au demarrage du serveur (voir server.js) : recharge
   // l'etat, et ne laisse JAMAIS une tache "working"/"review" fantome depuis
   // un serveur precedent (aucun processus CLI n'est plus reellement en vie).
-  function init() {
+  // P1.5D (sous-etape 3) : deferFinalization=false (defaut, TOUS les
+  // appelants existants — 156 sites a l'audit, jamais touches) preserve
+  // EXACTEMENT le comportement historique : load/migrate/validate puis
+  // reconciliation puis finalisation (maybeFinishRun/escalateToHumanReview)
+  // puis persist, tout dans cet appel synchrone unique, comme avant cette
+  // sous-etape. deferFinalization=true (utilise UNIQUEMENT par
+  // recoverStartupState ci-dessous) s'arrete juste apres la reconciliation
+  // et renvoie l'info necessaire a l'appelant pour finaliser plus tard, une
+  // fois le recovery Git reellement termine — jamais d'escalade/conclusion
+  // de run avant que cette preuve ne soit disponible (voir l'audit, section
+  // "ordre de startup").
+  function init({ deferFinalization = false } = {}) {
     const { state: loaded, recovered, corruptPath } = persistence.loadState(stateFile);
     state = loaded;
     decisions.loadEvents(state.decisions);
@@ -424,16 +435,28 @@ function createTeamService(deps) {
 
     const reconciled = taskManager.reconcileAfterRestart(state.tasks);
     // P1.5C2 — section 15 : une integration retrouvee "integrating" au
-    // demarrage n'a JAMAIS son cherry-pick repris aveuglement (l'etat reel
-    // du depot principal a l'instant du crash n'est pas verifiable ici sans
-    // inspection Git dediee — hors perimetre P1.5D, voir taskManager.js) —
-    // seulement marquee "interrupted" et escaladee, comme reconcileAfterRestart
-    // ci-dessus pour "working"/"review".
+    // demarrage n'a JAMAIS son cherry-pick repris aveuglement ici (l'etat
+    // reel du depot principal a l'instant du crash n'est pas verifie a CE
+    // point) — seulement marquee "interrupted" ; c'est recoverStartupState
+    // (P1.5D sous-etape 3, voir plus bas) qui tente ensuite une VRAIE
+    // verification Git, jamais ce module pur ni cette fonction elle-meme.
     const integrationReconciled = taskManager.reconcileIntegrationAfterRestart(state.tasks);
     if (recovered) {
       decisions.logEvent(null, "state_corrupted", { corruptPath });
       logDebug("error", `Etat Equipe illisible, mis de cote (${corruptPath}) : redemarrage a vide.`);
     }
+
+    const info = { recovered, corruptPath, reconciled, integrationReconciled, migration };
+    if (!deferFinalization) finalizeStartupReconciliation(info);
+    return info;
+  }
+
+  // Extrait de l'ancien corps de init() (P1.5D sous-etape 3) — SEULE
+  // fonction qui conclut/escalade un run au demarrage, que ce soit appelee
+  // immediatement par init() (deferFinalization=false, comportement
+  // historique inchange) ou plus tard par recoverStartupState() une fois le
+  // recovery Git termine. Jamais une deuxieme logique divergente.
+  function finalizeStartupReconciliation({ recovered, reconciled, integrationReconciled, migration }) {
     if (reconciled.length) {
       logDebug("info", `${reconciled.length} tache(s) Equipe reconciliee(s) apres redemarrage (etaient en cours).`);
 
@@ -459,10 +482,35 @@ function createTeamService(deps) {
       // consommation de tokens) sans action explicite de l'utilisateur.
       for (const runId of reconciledByRun.keys()) maybeFinishRun(runId);
     }
-    if (integrationReconciled.length) {
+    // P1.5D (sous-etape 3) : ne jamais escalader un run pour une tache dont
+    // le recovery (s'il a eu lieu, voir recoverStartupState) a entre-temps
+    // prouve l'integration reussie (integrationStatus:"integrated") — seules
+    // les taches TOUJOURS "interrupted" au moment de cette finalisation
+    // pesent encore sur la decision. Quand deferFinalization=false (defaut,
+    // aucun recovery n'a encore pu s'executer), ceci est un no-op strict :
+    // chaque tache listee ici est encore necessairement "interrupted" (rien
+    // d'autre n'a pu la toucher entre reconcileIntegrationAfterRestart et
+    // cet appel), donc le comportement historique est preserve a l'identique.
+    const stillInterrupted = [];
+    const recoveredRunIds = new Set();
+    for (const taskId of integrationReconciled) {
+      const task = findTask(taskId);
+      if (!task) continue;
+      if (task.integrationStatus === "interrupted") stillInterrupted.push(taskId);
+      // Promue "integrated" par recoverStartupState entre-temps (jamais par
+      // cette fonction elle-meme) : le run correspondant n'a jamais ete
+      // reconsidere par maybeFinishRun depuis (ce chemin n'appelait
+      // jusqu'ici QUE escalateToHumanReview, voir plus bas) -- sans ce
+      // rattrapage, un run entierement recupere resterait "executing" pour
+      // toujours, meme si plus rien ne progresse reellement. Idempotent et
+      // sans effet si le run attend encore autre chose (voir maybeFinishRun).
+      else if (task.integrationStatus === "integrated") recoveredRunIds.add(task.runId);
+    }
+    for (const runId of recoveredRunIds) maybeFinishRun(runId);
+    if (stillInterrupted.length) {
       logDebug(
         "error",
-        `${integrationReconciled.length} integration(s) Equipe interrompue(s) par un redemarrage (etat "integrating") : revue humaine requise.`
+        `${stillInterrupted.length} integration(s) Equipe interrompue(s) par un redemarrage (etat "integrating") : revue humaine requise.`
       );
       // HIST-V1B1 : plus d'evenement generique "integration_human_review"
       // (runId=null, jamais attribuable) ici — escalateToHumanReview(...)
@@ -480,7 +528,7 @@ function createTeamService(deps) {
       // "integrating" en cours (voir maybeFinishRun, UNFINISHED_TASK_STATUSES
       // ne couvre pas ce champ — c'est integrationStatus qui bloquait deja
       // implicitement via la tache dependante encore "blocked"/"pending").
-      const integrationReconciledByRun = groupTaskIdsByRunId(integrationReconciled);
+      const integrationReconciledByRun = groupTaskIdsByRunId(stillInterrupted);
       for (const [runId, taskIds] of integrationReconciledByRun) {
         const run = findRun(runId);
         if (run) {
@@ -497,8 +545,95 @@ function createTeamService(deps) {
     // des compteurs deja calcules en memoire sans jamais les ecrire, voir
     // HIST-V1B2 FINAL DESIGN section 4 : une seule ecriture atomique en fin
     // d'init() couvre migration + validation + reconciliation ensemble,
-    // jamais une persistance separee au milieu de la migration).
+    // jamais une persistance separee au milieu de la migration). P1.5D
+    // sous-etape 3 : integrationReconciled.length (pas stillInterrupted.length)
+    // reste dans cette condition -- une tache promue "integrated" par le
+    // recovery a, elle aussi, reellement mute l'etat depuis le dernier
+    // persist, et doit donc etre ecrite, meme si elle ne pese plus sur
+    // l'escalade ci-dessus.
     if (recovered || reconciled.length || integrationReconciled.length || migration.applied) persistNow();
+  }
+
+  // P1.5D (sous-etape 3) : point d'entree UNIQUE pour un recovery intelligent
+  // au demarrage — appelle init() en mode deferre (la partie load/migrate/
+  // validate/reconciliation reste IDENTIQUE et s'execute de facon
+  // SYNCHRONE, au moment ou cette fonction est appelee, avant le premier
+  // await ci-dessous — voir l'audit, "architecture minimale"), tente une
+  // VRAIE verification Git pour chaque tache retrouvee "integrating" au
+  // demarrage, puis SEULEMENT APRES finalise (escalade/conclusion de run) —
+  // jamais l'inverse. Jamais appelee par les 156 appelants historiques de
+  // init() : ceux-ci continuent a l'appeler sans argument, comportement
+  // inchange. Seul le bootstrap de production (server.js) et les tests
+  // dedies au recovery P1.5D appellent cette fonction, toujours awaitee.
+  async function recoverStartupState() {
+    const info = init({ deferFinalization: true });
+    for (const taskId of info.integrationReconciled) {
+      const task = findTask(taskId);
+      if (!task) continue;
+      const run = findRun(task.runId);
+      if (!run) continue;
+      // Meme verrou que toute mutation/lecture d'integration pour ce
+      // projet (voir attemptIntegrations) — defense en profondeur : rien ne
+      // peut normalement etre concurrent a ce stade du demarrage (aucun
+      // agent n'est encore reparti, voir l'audit), mais ce recovery lit
+      // reellement le depot principal et ne doit jamais diverger du seul
+      // mecanisme de serialisation par projet deja etabli.
+      await withIntegrationLock(run.projectId, () => attemptTaskIntegrationRecovery(run, task));
+    }
+    finalizeStartupReconciliation(info);
+  }
+
+  // P1.5D (sous-etape 3) : tentative de reconnaissance, avec PREUVE Git
+  // deterministe, qu'une tache "interrupted" a en realite ete integree avec
+  // succes avant le crash qui a interrompu le serveur. Ne mute JAMAIS
+  // task.status, ne lance JAMAIS cherryPickIntoMain/commitWorktreeChanges —
+  // lecture seule cote Git (voir worktreeService.inspectIntegrationRecovery),
+  // seule la MUTATION DE VERDICT (integrationStatus/integratedCommit/
+  // integratedAt/integrationError) est faite ici, en memoire — la
+  // persistance reste la responsabilite de finalizeStartupReconciliation,
+  // appelee une seule fois par recoverStartupState apres TOUTES les taches.
+  async function attemptTaskIntegrationRecovery(run, task) {
+    if (!task.expectedBranch || !task.integrationSourceCommit || !task.integrationPreHead) {
+      // Cas legacy (P1.5D, section 6) : etat persiste AVANT l'introduction
+      // de ces champs, ou crash survenu avant leur propre ecriture durable
+      // (voir integrateOneTask) — aucune deduction, jamais une supposition :
+      // reste "interrupted", diagnostic clair, revue humaine requise.
+      task.integrationError = {
+        code: "RECOVERY_METADATA_MISSING",
+        message: "Metadonnees de reprise absentes (etat persiste avant leur introduction, ou crash avant leur ecriture durable) : aucune deduction automatique, revue manuelle requise.",
+      };
+      return;
+    }
+    const resolved = projectContext.resolveRunProjectContext(run);
+    if (!resolved.ok) {
+      task.integrationError = { code: "RECOVERY_PROJECT_CONTEXT_UNAVAILABLE", message: null };
+      return;
+    }
+    const recovery = await worktreeService.inspectIntegrationRecovery({
+      projectDir: resolved.context.root,
+      expectedBranch: task.expectedBranch,
+      integrationSourceCommit: task.integrationSourceCommit,
+      integrationPreHead: task.integrationPreHead,
+    });
+    if (recovery.ok && recovery.found) {
+      // Preuve certaine (voir worktreeService.inspectIntegrationRecovery) :
+      // le cherry-pick a REELLEMENT abouti avant le crash. Restaure l'etat
+      // final EXACTEMENT comme l'aurait fait integrateOneTask lui-meme a
+      // l'epoque — jamais un second cherry-pick, jamais un second commit.
+      task.integrationStatus = "integrated";
+      task.integratedCommit = recovery.commitSha;
+      task.integratedAt = new Date().toISOString();
+      task.integrationError = null;
+      decisions.logEvent(run.id, "integration_recovered", { taskId: task.id, integratedCommit: recovery.commitSha });
+      unblockIntegrationDependents(run);
+      return;
+    }
+    // Zero preuve exploitable (RECOVERY_NOT_PRESENT) ou ambiguite
+    // structurelle (branche/operation en cours/historique reecrit/
+    // candidates multiples) : reste "interrupted", jamais de retry
+    // automatique, diagnostic precis plutot qu'une affirmation causale non
+    // prouvee (voir l'audit, correction du Cas A).
+    task.integrationError = { code: recovery.code || "RECOVERY_AMBIGUOUS_HISTORY", message: recovery.message || null };
   }
 
   // SEC-P0.6A : applique les consequences d'un verdict de
@@ -1716,6 +1851,15 @@ function createTeamService(deps) {
       return { integrated: false, noop: true, taskId: task.id };
     }
 
+    // P1.5D (sous-etape 3) : persistance ATOMIQUE immediate, AVANT toute
+    // autre lecture/mutation du depot principal -- jamais une fenetre ou le
+    // cherry-pick pourrait demarrer alors que ce SHA n'est pas encore
+    // durable sur disque (sinon un crash juste apres un cherry-pick reussi
+    // laisserait un recovery sans preuve a verifier, voir
+    // worktreeService.inspectIntegrationRecovery).
+    task.integrationSourceCommit = commitResult.commitSha;
+    persistNow();
+
     // Revalidation du depot principal JUSTE AVANT le cherry-pick (voir
     // l'audit section 5E) : HEAD != baseCommit de la tache n'est PAS un
     // motif de refus ici (une autre tache a pu etre integree entre-temps —
@@ -1736,6 +1880,14 @@ function createTeamService(deps) {
       // depot principal remis en ordre par un humain.
       return failIntegration(run, task, mainState, { humanReview: false });
     }
+
+    // P1.5D (sous-etape 3) : meme discipline que ci-dessus -- persiste AVANT
+    // le cherry-pick lui-meme, jamais apres. Les deux metadonnees
+    // (integrationSourceCommit + integrationPreHead) sont desormais TOUTES
+    // LES DEUX durables avant que la moindre mutation du depot principal ne
+    // commence : aucune fenetre de crash ne peut laisser l'une sans l'autre.
+    task.integrationPreHead = mainState.head;
+    persistNow();
 
     const cpResult = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commitResult.commitSha, expectedBranch: task.expectedBranch });
     if (!cpResult.ok) {
@@ -3810,6 +3962,7 @@ function createTeamService(deps) {
 
   return {
     init,
+    recoverStartupState,
     analyze,
     editProposal,
     start,

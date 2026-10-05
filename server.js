@@ -1436,7 +1436,19 @@ const teamService = createTeamService({
 });
 // Recharge l'etat persiste et reconcilie toute tache restee "working" d'un
 // serveur precedent (aucun processus CLI n'est plus reellement en vie).
-teamService.init();
+// P1.5D (sous-etape 3) : recoverStartupState() est une fonction async, mais
+// sa partie load/migrate/validate/reconciliation (teamService.init en mode
+// deferFinalization) s'execute de facon strictement SYNCHRONE, ICI MEME, au
+// moment de cet appel -- avant son premier `await` interne (semantique JS
+// standard : un appel a une fonction async execute son corps de facon
+// synchrone jusqu'au premier await). Tout le code qui suit immediatement
+// (jusqu'a serverReady plus bas) continue donc de s'appuyer sur un `state`
+// deja charge, exactement comme avant cette sous-etape -- rien entre cet
+// appel et serverReady n'a besoin d'etre deplace. Seule la VERIFICATION GIT
+// reelle du recovery (asynchrone) et la finalisation/escalade qui en
+// depend sont differees ; `recoveryPromise` est awaitee plus bas, juste
+// avant que le serveur n'ouvre reellement son port (voir serverReady).
+const recoveryPromise = teamService.recoverStartupState();
 // HIST-V1A : enregistre l'ouverture du projet restaure au demarrage (voir
 // `restoredActiveProject` plus haut) — DOIT venir apres teamService.init()
 // (state.projects n'existe/n'est charge qu'a partir de la, teamService
@@ -2083,25 +2095,36 @@ app.post("/api/stop-all", async (req, res) => {
 // transforme ici en simple rejet de cette promesse, deja gere proprement par
 // main.js (dialog.showErrorBox + app.quit()).
 let serverListenSettled = false;
-const serverReady = new Promise((resolve, reject) => {
-  server.on("error", (err) => {
-    if (serverListenSettled) return;
-    serverListenSettled = true;
-    reject(err);
+// P1.5D (sous-etape 3) : le port n'est reellement ouvert (server.listen)
+// qu'APRES `await recoveryPromise` -- jamais avant. Le serveur ne doit pas
+// devenir disponible pendant que le recovery Git d'une integration
+// interrompue est encore en cours (voir l'audit, "architecture minimale") :
+// envelopper tout ce bloc dans une IIFE async, avec le `server.listen` ci-
+// dessous TEXTUELLEMENT APRES l'await, garantit qu'aucune requete HTTP ne
+// peut jamais atteindre ce process avant la fin de la finalisation/escalade
+// de recoverStartupState.
+const serverReady = (async () => {
+  await recoveryPromise;
+  return new Promise((resolve, reject) => {
+    server.on("error", (err) => {
+      if (serverListenSettled) return;
+      serverListenSettled = true;
+      reject(err);
+    });
+    server.listen(PORT, "127.0.0.1", () => {
+      if (serverListenSettled) return;
+      serverListenSettled = true;
+      console.log(`Agent Dashboard sur http://localhost:${PORT}`);
+      console.log(`Dossier de projet actuel: ${projectDir}`);
+      if (projectUnavailable) {
+        console.log(`Attention : le dernier projet actif est introuvable (${projectUnavailable.path}) — en attente d'un nouveau choix.`);
+      }
+      const browserCode = localAuth.createBootstrap();
+      console.log(`Code de jumelage navigateur (valable 5 minutes) : ${browserCode}`);
+      resolve(server);
+    });
   });
-  server.listen(PORT, "127.0.0.1", () => {
-    if (serverListenSettled) return;
-    serverListenSettled = true;
-    console.log(`Agent Dashboard sur http://localhost:${PORT}`);
-    console.log(`Dossier de projet actuel: ${projectDir}`);
-    if (projectUnavailable) {
-      console.log(`Attention : le dernier projet actif est introuvable (${projectUnavailable.path}) — en attente d'un nouveau choix.`);
-    }
-    const browserCode = localAuth.createBootstrap();
-    console.log(`Code de jumelage navigateur (valable 5 minutes) : ${browserCode}`);
-    resolve(server);
-  });
-});
+})();
 // Filet de securite pour l'usage web pur (`npm start`, sans Electron pour
 // consommer cette promesse) : Node termine le process sur un rejet de
 // promesse jamais observe (unhandledRejection) depuis Node 15 — ce .catch()
