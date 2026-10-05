@@ -1484,7 +1484,14 @@ function createTeamService(deps) {
     if (sameCanonicalPath(task.worktreePath, projectDir)) return false;
     if (task.worktreeStatus !== "ready") return false;
     const status = task.integrationStatus || "none";
-    if (status === "integrated" || status === "integrating" || status === "conflict" || status === "failed") return false;
+    // P1.5D (sous-etape 1) : "interrupted" (pose par
+    // reconcileIntegrationAfterRestart) signifie qu'un redemarrage a coupe le
+    // serveur pendant un cherry-pick en vol -- l'etat reel du depot principal
+    // a cet instant n'est pas verifie. Jamais de reprise automatique ici,
+    // meme invariant que reconcileIntegrationAfterRestart : seule une
+    // verification Git dediee (future) ou une action humaine explicite peut
+    // faire progresser cette tache.
+    if (status === "integrated" || status === "integrating" || status === "conflict" || status === "failed" || status === "interrupted") return false;
     const latestMember = findLatestIntegrationUnitMember(run, task);
     const qaTasks = findDirectQaTasksFor(run, latestMember);
     if (qaTasks.some((t) => t.status !== "completed")) return false;

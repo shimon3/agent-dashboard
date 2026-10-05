@@ -1048,6 +1048,177 @@ test("redemarrage pendant 'integrating' : les champs survivent, NE reprend PAS l
   assert.equal(persisted.integrationStatus, "interrupted");
 });
 
+// --- 12bis : P1.5D sous-etape 1 -- une tache "interrupted" n'est JAMAIS ------
+// reprise par un attemptIntegrations ulterieur declenche par une AUTRE tache
+// du meme run (pas seulement verifiee juste apres le redemarrage, comme le
+// test 12 ci-dessus -- ici une VRAIE deuxieme tache termine normalement
+// ENSUITE et redeclenche attemptIntegrations, comme en production). Reproduit
+// le worktree de la tache interrompue avec son propre commit REEL deja
+// present (le crash simule a lieu juste APRES ce commit, avant le
+// cherry-pick) -- la piste initialement envisagee pendant l'audit
+// (commitWorktreeChanges constaterait noChanges:true et marquerait
+// directement "integrated" sans jamais revalider le cherry-pick) s'est
+// revelee structurellement IMPOSSIBLE une fois verifiee par le test lui-meme
+// (desactivation temporaire du correctif) : inspectTaskWorktreeGitState
+// classe TOUT commit present entre baseCommit et HEAD comme
+// "AGENT_CREATED_COMMITS" (il ne distingue pas "l'agent a commit lui-meme"
+// de "une tentative d'integration precedente, interrompue, avait deja
+// commit") AVANT meme d'atteindre le controle noChanges -- donc
+// commitWorktreeChanges refuse toujours avec ce code en premier.
+// Consequence REELLE, verifiee empiriquement (voir le rapport) : sans le
+// correctif, la tache interrompue est malgre tout reprise a l'aveugle et
+// finit integrationStatus:"failed" avec un diagnostic trompeur
+// ("AGENT_CREATED_COMMITS", alors qu'aucun agent n'a rien commit lui-meme --
+// c'est la propre tentative d'integration interrompue d'Agent Dashboard) --
+// violation de l'invariant "jamais de reprise aveugle"
+// (reconcileIntegrationAfterRestart) tout autant que l'hypothese initiale,
+// juste via un chemin different. Avec le correctif : la tache reste
+// "interrupted", aucun second appel Git ne la concerne plus jamais.
+
+test("P1.5D sous-etape 1 : une tache integrationStatus 'interrupted' n'est jamais reprise quand une autre tache du meme run termine ensuite (reprise aveugle reproduite : worktree deja commit)", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [
+      { id: "a1", role: "backend", provider: "claude" },
+      { id: "a2", role: "backend", provider: "codex" },
+    ],
+    tasks: [
+      { id: "t1", title: "Dev1", assignedAgentId: "a1", dependencies: [], files: ["out1.txt"], taskType: "create" },
+      { id: "t2", title: "Dev2", assignedAgentId: "a2", dependencies: [], files: ["out2.txt"], taskType: "create" },
+    ],
+  });
+
+  const realCommitWorktreeChanges = worktreeService.commitWorktreeChanges;
+  const integrationHang = deferred();
+  const agentHang = deferred();
+  // Dev1 : le commit worktree REEL a lieu (condition necessaire pour que la
+  // tache reprise a l'aveugle ait deja un commit entre baseCommit et HEAD --
+  // voir le commentaire au-dessus du test), puis ne resout jamais -- simule
+  // un crash juste apres ce commit, avant tout cherry-pick.
+  let dev1RealCommitDone = false;
+  const hangingWorktreeService = {
+    ...worktreeService,
+    commitWorktreeChanges: async (args) => {
+      await realCommitWorktreeChanges(args);
+      dev1RealCommitDone = true; // le commit reel a bien eu lieu avant le "crash" simule ci-dessous
+      return integrationHang.promise;
+    },
+  };
+  const runOnce = makeProviderRoutedRunOnce({
+    claude: [
+      async () => ({ code: 0, output: proposal }),
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "out1.txt"), "contenu 1", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+    // Dev2 ne doit PAS se terminer dans cette premiere instance (service1) --
+    // il doit encore etre "working" au moment du "redemarrage", pour etre
+    // relance ensuite via retryTask apres coup, comme en production.
+    codex: [() => agentHang.promise],
+  });
+
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot(); // explicitement partage avec service2 (le "redemarrage"), comme stateFile/projectDir
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot, worktreeService: hangingWorktreeService }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev1").integrationStatus === "integrating");
+  await waitUntil(() => dev1RealCommitDone);
+  await waitUntil(() => findTaskByTitle(service.getState(), "Dev2").status === "working");
+
+  const dev1Before = findTaskByTitle(service.getState(), "Dev1");
+  const dev1WorktreePath = dev1Before.worktreePath;
+  assert.ok(fs.existsSync(dev1WorktreePath));
+  // Preuve directe que le commit reel a bien eu lieu sur disque avant le
+  // "crash" simule (condition du scenario dangereux) : 2 commits (initial +
+  // celui de l'integration), rien de non commite.
+  assert.equal(git(["log", "--oneline"], dev1WorktreePath).stdout.split("\n").length, 2);
+  assert.equal(git(["status", "--porcelain"], dev1WorktreePath).stdout, "");
+  const dev1CommitSha = git(["rev-parse", "HEAD"], dev1WorktreePath).stdout;
+
+  // "Redemarrage" : nouvelle instance sur le MEME stateFile, VRAI
+  // worktreeService mais instrumente pour observer chaque appel reel de
+  // commitWorktreeChanges/cherryPickIntoMain (jamais mocke pour Dev2, dont
+  // l'integration doit progresser normalement -- seulement observe).
+  const commitCalls = [];
+  const cherryPickCalls = [];
+  const trackingWorktreeService = {
+    ...worktreeService,
+    commitWorktreeChanges: async (args) => {
+      commitCalls.push(args);
+      return worktreeService.commitWorktreeChanges(args);
+    },
+    cherryPickIntoMain: async (args) => {
+      cherryPickCalls.push(args);
+      return worktreeService.cherryPickIntoMain(args);
+    },
+  };
+  const retryRunOnce = makeQueuedRunOnce([
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out2.txt"), "contenu 2", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service2 = createTeamService(
+    baseDeps({ projectDir, runOnce: retryRunOnce, stateFile, worktreesRoot, worktreeService: trackingWorktreeService })
+  );
+  service2.init();
+
+  const afterInit = service2.getState();
+  const dev1AfterInit = findTaskByTitle(afterInit, "Dev1");
+  const dev2AfterInit = findTaskByTitle(afterInit, "Dev2");
+  assert.equal(dev1AfterInit.integrationStatus, "interrupted", "Dev1 doit etre marquee interrompue par la reconciliation au redemarrage");
+  assert.ok(dev1AfterInit.integrationError && dev1AfterInit.integrationError.code === "INTERRUPTED_BY_RESTART");
+  assert.equal(dev2AfterInit.status, "failed", "Dev2 etait 'working' au redemarrage : force-failed par reconcileAfterRestart");
+
+  // Etape 2 du scenario demande : une AUTRE tache du meme run (Dev2) termine
+  // ensuite normalement, via le chemin de reprise reel (retryTask), et
+  // redeclenche attemptIntegrations comme le ferait executeTask en
+  // production -- jamais un appel direct/artificiel a attemptIntegrations.
+  const retried = service2.retryTask({ taskId: dev2AfterInit.id });
+  assert.ok(retried);
+  await waitUntil(() => findTaskByTitle(service2.getState(), "Dev2").integrationStatus === "integrated");
+
+  const finalState = service2.getState();
+  const dev1Final = findTaskByTitle(finalState, "Dev1");
+  const dev2Final = findTaskByTitle(finalState, "Dev2");
+
+  // 3 + 6 : la tache interrompue n'est jamais reprise, jamais transformee en
+  // "integrated" -- reste exactement dans l'etat laisse par la reconciliation
+  // au redemarrage, y compris cote persistance disque.
+  assert.equal(dev1Final.integrationStatus, "interrupted", "Dev1 ne doit jamais redevenir candidate a l'integration");
+  assert.notEqual(dev1Final.integrationStatus, "integrated");
+  assert.equal(dev1Final.integratedCommit, null);
+  assert.ok(!dev1Final.integratedAt, "Dev1 ne doit jamais avoir de date d'integration");
+  const onDiskFinal = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const dev1Persisted = onDiskFinal.tasks.find((t) => t.title === "Dev1");
+  assert.equal(dev1Persisted.integrationStatus, "interrupted", "la persistance disque ne doit jamais non plus montrer Dev1 integree");
+
+  // 4 : commitWorktreeChanges n'est jamais rappelee pour le worktree de Dev1
+  // depuis le redemarrage (seul l'appel legitime pour Dev2 doit exister).
+  assert.ok(
+    !commitCalls.some((c) => c.worktreePath === dev1WorktreePath),
+    "commitWorktreeChanges ne doit jamais etre rappelee pour le worktree de la tache interrompue"
+  );
+  assert.ok(commitCalls.some((c) => c.worktreePath === dev2Final.worktreePath), "l'appel legitime pour Dev2 doit, lui, avoir eu lieu");
+
+  // 5 : aucun cherryPickIntoMain n'est jamais lance pour le commit de Dev1.
+  assert.ok(
+    !cherryPickCalls.some((c) => c.commitSha === dev1CommitSha),
+    "cherryPickIntoMain ne doit jamais etre lance pour le commit de la tache interrompue"
+  );
+  assert.equal(cherryPickCalls.length, 1, "un seul cherry-pick doit avoir eu lieu depuis le redemarrage (celui de Dev2)");
+  assert.ok(dev2Final.integratedCommit, "Dev2 doit, lui, avoir ete reellement integre (nouveau HEAD sur main)");
+
+  // Preuve finale independante du depot principal lui-meme : seul le
+  // contenu de Dev2 y est present, jamais celui de Dev1.
+  assert.ok(!fs.existsSync(path.join(projectDir, "out1.txt")), "le contenu de la tache interrompue ne doit jamais atteindre le depot principal");
+  assert.ok(fs.existsSync(path.join(projectDir, "out2.txt")), "le contenu de Dev2 doit, lui, avoir ete integre normalement");
+});
+
 // --- 13 : failed/stopped -> jamais integree -----------------------------------
 
 test("tache failed : jamais integree, aucun changement dans le depot principal", async () => {
