@@ -32,6 +32,7 @@ const { resolveTrustedExecutable } = require("./orchestrator/execResolver");
 const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
 const processTree = require("./orchestrator/processTree");
 const { createExecutionOwnershipController } = require("./orchestrator/executionOwnership");
+const vmRunnerBridge = require("./orchestrator/vmRunnerBridge");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -425,6 +426,81 @@ app.get("/api/session/status", (req, res) => {
 
 app.get("/api/config", (_req, res) => {
   res.json({ projectDir, recentProjects: workspaceState.recentProjects, projectUnavailable });
+});
+
+// --- VM runner POC --------------------------------------------------------
+// Le navigateur ne choisit jamais le chemin Exchange. Celui-ci appartient
+// a la configuration locale de confiance du process Agent Dashboard.
+function getVmExchangeDir() {
+  return typeof process.env.AGENT_DASHBOARD_VM_EXCHANGE_DIR === "string"
+    ? process.env.AGENT_DASHBOARD_VM_EXCHANGE_DIR.trim()
+    : "";
+}
+
+function vmBridgeStatus(code) {
+  if (code === "INVALID_JOB_ID" || code === "INVALID_JOB_INPUT") return 400;
+  if (code === "JOB_INPUT_TOO_LARGE") return 413;
+  if (code === "JOB_ALREADY_EXISTS") return 409;
+  if (code === "RESULT_NOT_FOUND") return 404;
+  if (
+    code === "INVALID_EXCHANGE_DIR" ||
+    code === "EXCHANGE_DIR_NOT_ABSOLUTE" ||
+    code === "EXCHANGE_DIR_NOT_FOUND" ||
+    code === "EXCHANGE_DIR_NOT_DIRECTORY" ||
+    code === "INBOX_NOT_FOUND" ||
+    code === "OUTBOX_NOT_FOUND"
+  ) return 503;
+  return 500;
+}
+
+app.post("/api/vm/jobs", (req, res) => {
+  const exchangeDir = getVmExchangeDir();
+  if (!exchangeDir) {
+    return res.status(503).json({ ok: false, code: "VM_RUNNER_NOT_CONFIGURED" });
+  }
+
+  const result = vmRunnerBridge.submitTextJob({
+    exchangeDir,
+    jobId: req.body && req.body.jobId,
+    input: req.body && req.body.input,
+  });
+
+  if (!result.ok) {
+    return res.status(vmBridgeStatus(result.code)).json({
+      ok: false,
+      code: result.code,
+    });
+  }
+
+  return res.status(201).json({
+    ok: true,
+    jobId: result.jobId,
+  });
+});
+
+app.get("/api/vm/jobs/:jobId/result", (req, res) => {
+  const exchangeDir = getVmExchangeDir();
+  if (!exchangeDir) {
+    return res.status(503).json({ ok: false, code: "VM_RUNNER_NOT_CONFIGURED" });
+  }
+
+  const result = vmRunnerBridge.readTextResult({
+    exchangeDir,
+    jobId: req.params.jobId,
+  });
+
+  if (!result.ok) {
+    return res.status(vmBridgeStatus(result.code)).json({
+      ok: false,
+      code: result.code,
+    });
+  }
+
+  return res.json({
+    ok: true,
+    jobId: result.jobId,
+    content: result.content,
+  });
 });
 
 // Verite terrain pour savoir si Claude/Codex sont vraiment connectes : on
