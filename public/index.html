@@ -850,6 +850,18 @@
         <p id="dirStatus" class="dir-status"></p>
       </div>
 
+      <div class="settings-block panel-card" id="vmRunnerSettings">
+        <h4 data-i18n="settings.vmRunnerTitle">VM Runner (POC)</h4>
+        <div class="usage-panel">
+          <p class="usage-hint" data-i18n="settings.vmRunnerHint">Vérifie un aller-retour réel entre Agent Dashboard et Agent-POC via le dossier Exchange configuré.</p>
+          <div>
+            <button type="button" class="btn-ghost" id="vmRunnerTestBtn" data-i18n="settings.vmRunnerTest">Tester la VM</button>
+            <p class="dir-status" id="vmRunnerStatus" role="status" aria-live="polite"></p>
+          </div>
+          <p class="usage-hint" data-i18n="settings.vmRunnerPocNote">POC uniquement : ce test transporte un message de santé ; il ne lance pas encore Claude ou Codex dans la VM.</p>
+        </div>
+      </div>
+
       <div class="settings-block panel-card">
         <h4 data-i18n="settings.tokenUsage">Consommation de tokens</h4>
         <div class="usage-panel">

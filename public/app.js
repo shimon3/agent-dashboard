@@ -1596,6 +1596,91 @@ document.getElementById("dirSave").addEventListener("click", async () => {
     : `${t("providers.error")} : ${data.code === "PROJECT_SWITCH_BLOCKED_ACTIVE_RUN" ? t("workspace.runActiveBody") : data.error}`;
 });
 
+// --- VM Runner POC (Settings) ---------------------------------------------
+// Test explicite et sans entree utilisateur : le navigateur soumet un message
+// de sante fixe au bridge, puis attend le resultat produit par Agent-POC.
+// Le chemin Exchange reste exclusivement une configuration serveur de
+// confiance (AGENT_DASHBOARD_VM_EXCHANGE_DIR) et n'est jamais fourni ici.
+const vmRunnerTestBtn = document.getElementById("vmRunnerTestBtn");
+const vmRunnerStatus = document.getElementById("vmRunnerStatus");
+let vmRunnerStatusState = "idle";
+
+function renderVmRunnerStatus() {
+  if (!vmRunnerStatus) return;
+  const keyByState = {
+    testing: "settings.vmRunnerTesting",
+    ok: "settings.vmRunnerOk",
+    timeout: "settings.vmRunnerTimeout",
+    notConfigured: "settings.vmRunnerNotConfigured",
+    error: "settings.vmRunnerError",
+  };
+  const key = keyByState[vmRunnerStatusState];
+  vmRunnerStatus.textContent = key ? t(key) : "";
+}
+
+onLanguageChange(renderVmRunnerStatus);
+
+function vmRunnerDelay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function testVmRunnerRoundTrip() {
+  if (!vmRunnerTestBtn) return;
+  const jobId = `ui-health-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  vmRunnerStatusState = "testing";
+  renderVmRunnerStatus();
+  vmRunnerTestBtn.disabled = true;
+
+  try {
+    const submitResponse = await fetch("/api/vm/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId, input: "VM_RUNNER_HEALTHCHECK" }),
+    });
+    const submitData = await submitResponse.json().catch(() => ({}));
+
+    if (!submitResponse.ok) {
+      vmRunnerStatusState = submitData.code === "VM_RUNNER_NOT_CONFIGURED"
+        ? "notConfigured"
+        : "error";
+      return;
+    }
+
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      await vmRunnerDelay(1000);
+      const resultResponse = await fetch(`/api/vm/jobs/${encodeURIComponent(jobId)}/result`);
+      if (resultResponse.status === 404) continue;
+
+      const resultData = await resultResponse.json().catch(() => ({}));
+      const content = typeof resultData.content === "string" ? resultData.content : "";
+      if (
+        resultResponse.ok &&
+        resultData.ok === true &&
+        content.includes(`JOB_ID=${jobId}`) &&
+        content.includes("INPUT=VM_RUNNER_HEALTHCHECK")
+      ) {
+        vmRunnerStatusState = "ok";
+        return;
+      }
+
+      vmRunnerStatusState = "error";
+      return;
+    }
+
+    vmRunnerStatusState = "timeout";
+  } catch {
+    vmRunnerStatusState = "error";
+  } finally {
+    vmRunnerTestBtn.disabled = false;
+    renderVmRunnerStatus();
+  }
+}
+
+if (vmRunnerTestBtn) {
+  vmRunnerTestBtn.addEventListener("click", testVmRunnerRoundTrip);
+}
+
 document.getElementById("topbarSettingsBtn").addEventListener("click", () => {
   document.querySelector('.nav-item[data-view="settings"]').click();
 });
