@@ -179,11 +179,18 @@ async function waitForClaudeJobResult({
   };
 }
 
-async function executeClaudeJob(options) {
+async function executeClaudeJob(options = {}) {
+  const timeoutMs = options.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : options.timeoutMs;
+  const pollIntervalMs = options.pollIntervalMs === undefined
+    ? DEFAULT_POLL_INTERVAL_MS
+    : options.pollIntervalMs;
+  const waitOptions = validateWaitOptions(timeoutMs, pollIntervalMs);
+  if (!waitOptions.ok) return waitOptions;
+
   const submitted = submitClaudeJob(options);
   if (!submitted.ok) return submitted;
 
-  return waitForClaudeJobResult(options);
+  return waitForClaudeJobResult({ ...options, timeoutMs, pollIntervalMs });
 }
 
 module.exports = {

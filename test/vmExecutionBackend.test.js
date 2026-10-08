@@ -253,3 +253,21 @@ test("waitForClaudeJobResult renvoie un timeout explicite sans boucle infinie", 
   });
   assert.equal(reads, 6);
 });
+
+test("executeClaudeJob valide le timeout avant de deposer un job", async () => {
+  const exchangeDir = createExchange();
+  try {
+    const result = await vmExecutionBackend.executeClaudeJob({
+      exchangeDir,
+      jobId: "backend-invalid-wait",
+      prompt: "must not be submitted",
+      timeoutMs: 0,
+      pollIntervalMs: 10,
+    });
+
+    assert.deepEqual(result, { ok: false, code: "INVALID_VM_TIMEOUT" });
+    assert.deepEqual(fs.readdirSync(path.join(exchangeDir, "inbox")), []);
+  } finally {
+    cleanup(exchangeDir);
+  }
+});
