@@ -858,7 +858,11 @@
             <button type="button" class="btn-ghost" id="vmRunnerTestBtn" data-i18n="settings.vmRunnerTest">Tester la VM</button>
             <p class="dir-status" id="vmRunnerStatus" role="status" aria-live="polite"></p>
           </div>
-          <p class="usage-hint" data-i18n="settings.vmRunnerPocNote">POC uniquement : ce test transporte un message de santé ; il ne lance pas encore Claude ou Codex dans la VM.</p>
+          <div>
+            <button type="button" class="btn-ghost" id="vmClaudeTestBtn" data-i18n="settings.vmClaudeTest">Tester Claude via la VM</button>
+            <p class="dir-status" id="vmClaudeStatus" role="status" aria-live="polite"></p>
+          </div>
+          <p class="usage-hint" data-i18n="settings.vmRunnerPocNote">POC uniquement : le test Claude envoie une consigne fixe et non destructive au runner isolé.</p>
         </div>
       </div>
 

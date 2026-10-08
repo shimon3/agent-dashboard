@@ -1681,6 +1681,90 @@ if (vmRunnerTestBtn) {
   vmRunnerTestBtn.addEventListener("click", testVmRunnerRoundTrip);
 }
 
+// Test Claude reel via le meme bridge. La consigne envoyee est fixe et
+// non destructive : aucun texte utilisateur n'est transforme en commande.
+const vmClaudeTestBtn = document.getElementById("vmClaudeTestBtn");
+const vmClaudeStatus = document.getElementById("vmClaudeStatus");
+let vmClaudeStatusState = "idle";
+
+function renderVmClaudeStatus() {
+  if (!vmClaudeStatus) return;
+  const keyByState = {
+    testing: "settings.vmClaudeTesting",
+    ok: "settings.vmClaudeOk",
+    timeout: "settings.vmClaudeTimeout",
+    notConfigured: "settings.vmRunnerNotConfigured",
+    error: "settings.vmClaudeError",
+  };
+  const key = keyByState[vmClaudeStatusState];
+  vmClaudeStatus.textContent = key ? t(key) : "";
+}
+
+onLanguageChange(renderVmClaudeStatus);
+
+async function testVmClaudeRoundTrip() {
+  if (!vmClaudeTestBtn) return;
+  const jobId = `ui-claude-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  vmClaudeStatusState = "testing";
+  renderVmClaudeStatus();
+  vmClaudeTestBtn.disabled = true;
+
+  try {
+    const submitResponse = await fetch("/api/vm/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jobId,
+        input: "MODE=claude\\nReply exactly: UI_CLAUDE_VM_OK\\n",
+      }),
+    });
+    const submitData = await submitResponse.json().catch(() => ({}));
+
+    if (!submitResponse.ok) {
+      vmClaudeStatusState = submitData.code === "VM_RUNNER_NOT_CONFIGURED"
+        ? "notConfigured"
+        : "error";
+      return;
+    }
+
+    const deadline = Date.now() + 135000;
+    while (Date.now() < deadline) {
+      await vmRunnerDelay(1000);
+      const resultResponse = await fetch(`/api/vm/jobs/${encodeURIComponent(jobId)}/result`);
+      if (resultResponse.status === 404) continue;
+
+      const resultData = await resultResponse.json().catch(() => ({}));
+      const content = typeof resultData.content === "string" ? resultData.content : "";
+      if (
+        resultResponse.ok &&
+        resultData.ok === true &&
+        content.includes("STATUS=OK") &&
+        content.includes(`JOB_ID=${jobId}`) &&
+        content.includes("MODE=claude") &&
+        content.includes("RC=0") &&
+        content.includes("UI_CLAUDE_VM_OK")
+      ) {
+        vmClaudeStatusState = "ok";
+        return;
+      }
+
+      vmClaudeStatusState = "error";
+      return;
+    }
+
+    vmClaudeStatusState = "timeout";
+  } catch {
+    vmClaudeStatusState = "error";
+  } finally {
+    vmClaudeTestBtn.disabled = false;
+    renderVmClaudeStatus();
+  }
+}
+
+if (vmClaudeTestBtn) {
+  vmClaudeTestBtn.addEventListener("click", testVmClaudeRoundTrip);
+}
+
 document.getElementById("topbarSettingsBtn").addEventListener("click", () => {
   document.querySelector('.nav-item[data-view="settings"]').click();
 });
