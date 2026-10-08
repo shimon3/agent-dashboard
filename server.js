@@ -33,6 +33,7 @@ const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
 const processTree = require("./orchestrator/processTree");
 const { createExecutionOwnershipController } = require("./orchestrator/executionOwnership");
 const vmRunnerBridge = require("./orchestrator/vmRunnerBridge");
+const { createExecutionBackend } = require("./orchestrator/executionBackend");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -437,6 +438,15 @@ function getVmExchangeDir() {
     : "";
 }
 
+const executionBackend = createExecutionBackend({
+  // Cette frontiere prepare la selection future sans modifier les appels
+  // runOnce existants : en l'absence de backend demande, le meme runOnce
+  // local recoit exactement les memes champs.
+  executeLocal: ({ provider, prompt, tools, continueSession, options }) =>
+    runOnce(provider, prompt, tools, continueSession, options),
+  getVmExchangeDir,
+});
+
 function vmBridgeStatus(code) {
   if (code === "INVALID_JOB_ID" || code === "INVALID_JOB_INPUT") return 400;
   if (code === "JOB_INPUT_TOO_LARGE") return 413;
@@ -451,6 +461,39 @@ function vmBridgeStatus(code) {
     code === "OUTBOX_NOT_FOUND"
   ) return 503;
   return 500;
+}
+
+function vmExecutionStatus(code) {
+  if (code === "VM_CODEX_NOT_SUPPORTED") return 501;
+  if (code === "VM_RESULT_TIMEOUT" || code === "VM_EXECUTION_TIMEOUT") return 504;
+  if (code === "VM_PROJECT_CONTEXT_UNAVAILABLE") return 422;
+  if (
+    code === "INVALID_VM_PROVIDER" ||
+    code === "INVALID_VM_PROMPT" ||
+    code === "INVALID_VM_TIMEOUT" ||
+    code === "INVALID_VM_POLL_INTERVAL" ||
+    code === "INVALID_JOB_ID"
+  ) return 400;
+  if (code === "JOB_INPUT_TOO_LARGE" || code === "RESULT_TOO_LARGE") return 413;
+  if (code === "JOB_ALREADY_EXISTS") return 409;
+  if (
+    code === "VM_RUNNER_NOT_CONFIGURED" ||
+    code === "INVALID_EXCHANGE_DIR" ||
+    code === "EXCHANGE_DIR_NOT_ABSOLUTE" ||
+    code === "EXCHANGE_DIR_NOT_FOUND" ||
+    code === "EXCHANGE_DIR_NOT_DIRECTORY" ||
+    code === "INBOX_NOT_FOUND" ||
+    code === "OUTBOX_NOT_FOUND"
+  ) return 503;
+  return 502;
+}
+
+function publicVmExecutionResult(result) {
+  const response = { ok: result.ok === true };
+  for (const key of ["code", "status", "jobId", "mode", "rc", "output", "timeoutMs"]) {
+    if (result[key] !== undefined) response[key] = result[key];
+  }
+  return response;
 }
 
 app.post("/api/vm/jobs", (req, res) => {
@@ -501,6 +544,27 @@ app.get("/api/vm/jobs/:jobId/result", (req, res) => {
     jobId: result.jobId,
     content: result.content,
   });
+});
+
+// Probe Claude non mutatif. Le serveur choisit le jobId, le prompt fixe, le
+// wire protocol et le polling borne. Cette route ne prend aucun cwd/projet et
+// ne peut donc pas etre detournee pour executer une tache de code dans la VM.
+app.post("/api/vm/execution-probe", async (req, res) => {
+  try {
+    const provider = req.body && req.body.provider;
+    const jobId = `probe-${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}`;
+    const result = await executionBackend.execute({
+      backend: "vm",
+      provider,
+      jobId,
+      prompt: "Reply exactly: UI_CLAUDE_VM_OK",
+    });
+    const body = publicVmExecutionResult(result);
+
+    return res.status(result.ok ? 200 : vmExecutionStatus(result.code)).json(body);
+  } catch {
+    return res.status(502).json({ ok: false, code: "VM_EXECUTION_FAILED" });
+  }
 });
 
 // Verite terrain pour savoir si Claude/Codex sont vraiment connectes : on

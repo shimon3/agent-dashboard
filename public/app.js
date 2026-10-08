@@ -1704,55 +1704,33 @@ onLanguageChange(renderVmClaudeStatus);
 
 async function testVmClaudeRoundTrip() {
   if (!vmClaudeTestBtn) return;
-  const jobId = `ui-claude-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   vmClaudeStatusState = "testing";
   renderVmClaudeStatus();
   vmClaudeTestBtn.disabled = true;
 
   try {
-    const submitResponse = await fetch("/api/vm/jobs", {
+    const response = await fetch("/api/vm/execution-probe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jobId,
-        input: "MODE=claude\nReply exactly: UI_CLAUDE_VM_OK\n",
-      }),
+      body: JSON.stringify({ provider: "claude" }),
     });
-    const submitData = await submitResponse.json().catch(() => ({}));
+    const data = await response.json().catch(() => ({}));
 
-    if (!submitResponse.ok) {
-      vmClaudeStatusState = submitData.code === "VM_RUNNER_NOT_CONFIGURED"
-        ? "notConfigured"
-        : "error";
+    if (!response.ok) {
+      if (data.code === "VM_RUNNER_NOT_CONFIGURED") vmClaudeStatusState = "notConfigured";
+      else if (data.code === "VM_RESULT_TIMEOUT" || data.code === "VM_EXECUTION_TIMEOUT") vmClaudeStatusState = "timeout";
+      else vmClaudeStatusState = "error";
       return;
     }
 
-    const deadline = Date.now() + 135000;
-    while (Date.now() < deadline) {
-      await vmRunnerDelay(1000);
-      const resultResponse = await fetch(`/api/vm/jobs/${encodeURIComponent(jobId)}/result`);
-      if (resultResponse.status === 404) continue;
-
-      const resultData = await resultResponse.json().catch(() => ({}));
-      const content = typeof resultData.content === "string" ? resultData.content : "";
-      if (
-        resultResponse.ok &&
-        resultData.ok === true &&
-        content.includes("STATUS=OK") &&
-        content.includes(`JOB_ID=${jobId}`) &&
-        content.includes("MODE=claude") &&
-        content.includes("RC=0") &&
-        content.includes("UI_CLAUDE_VM_OK")
-      ) {
-        vmClaudeStatusState = "ok";
-        return;
-      }
-
-      vmClaudeStatusState = "error";
-      return;
-    }
-
-    vmClaudeStatusState = "timeout";
+    vmClaudeStatusState = data.ok === true &&
+      data.status === "OK" &&
+      data.mode === "claude" &&
+      data.rc === 0 &&
+      typeof data.output === "string" &&
+      data.output.includes("UI_CLAUDE_VM_OK")
+      ? "ok"
+      : "error";
   } catch {
     vmClaudeStatusState = "error";
   } finally {
