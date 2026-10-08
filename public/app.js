@@ -1715,7 +1715,7 @@ async function testVmClaudeRoundTrip() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jobId,
-        input: "MODE=claude\\nReply exactly: UI_CLAUDE_VM_OK\\n",
+        input: "MODE=claude\nReply exactly: UI_CLAUDE_VM_OK\n",
       }),
     });
     const submitData = await submitResponse.json().catch(() => ({}));
