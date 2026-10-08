@@ -7,6 +7,7 @@ const path = require("path");
 
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_JOB_BYTES = 64 * 1024;
+const MAX_RESULT_BYTES = 256 * 1024;
 
 function validateExchangeDir(exchangeDir) {
   if (typeof exchangeDir !== "string" || !exchangeDir.trim()) {
@@ -114,11 +115,26 @@ function readTextResult({ exchangeDir, jobId }) {
   }
 
   try {
+    const stat = fs.statSync(paths.resultPath);
+    if (!stat.isFile()) {
+      return { ok: false, code: "RESULT_NOT_FILE" };
+    }
+    if (stat.size > MAX_RESULT_BYTES) {
+      return { ok: false, code: "RESULT_TOO_LARGE" };
+    }
+
+    const content = fs.readFileSync(paths.resultPath, "utf8");
+    // Revalide apres lecture pour couvrir un remplacement/agrandissement
+    // concurrent entre statSync et readFileSync.
+    if (Buffer.byteLength(content, "utf8") > MAX_RESULT_BYTES) {
+      return { ok: false, code: "RESULT_TOO_LARGE" };
+    }
+
     return {
       ok: true,
       jobId,
       resultPath: paths.resultPath,
-      content: fs.readFileSync(paths.resultPath, "utf8"),
+      content,
     };
   } catch (err) {
     return {
@@ -132,6 +148,7 @@ function readTextResult({ exchangeDir, jobId }) {
 module.exports = {
   JOB_ID_RE,
   MAX_JOB_BYTES,
+  MAX_RESULT_BYTES,
   validateExchangeDir,
   validateJobId,
   getJobPaths,

@@ -158,3 +158,98 @@ test("readClaudeJobResult lit et parse le resultat correspondant", () => {
     cleanup(exchangeDir);
   }
 });
+
+test("parseClaudeResult transforme STATUS=ERROR en erreur structuree", () => {
+  const result = vmExecutionBackend.parseClaudeResult(
+    "STATUS=ERROR\nJOB_ID=backend-error\nMODE=claude\nRC=1\nOUTPUT<<EOF_OUTPUT\nfailed\nEOF_OUTPUT",
+    "backend-error"
+  );
+
+  assert.deepEqual(result, {
+    ok: false,
+    code: "VM_EXECUTION_ERROR",
+    status: "ERROR",
+    jobId: "backend-error",
+    mode: "claude",
+    rc: 1,
+    output: "failed",
+  });
+});
+
+test("parseClaudeResult transforme STATUS=TIMEOUT en erreur structuree", () => {
+  const result = vmExecutionBackend.parseClaudeResult(
+    "STATUS=TIMEOUT\nJOB_ID=backend-timeout\nMODE=claude\nRC=124\nOUTPUT<<EOF_OUTPUT\ntimed out\nEOF_OUTPUT",
+    "backend-timeout"
+  );
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "VM_EXECUTION_TIMEOUT");
+  assert.equal(result.status, "TIMEOUT");
+  assert.equal(result.rc, 124);
+});
+
+test("parseClaudeResult refuse les headers inattendus et les statuts inconnus", () => {
+  assert.equal(
+    vmExecutionBackend.parseClaudeResult(
+      "STATUS=OK\nJOB_ID=x\nMODE=claude\nRC=0\nSECRET=value\nOUTPUT<<EOF_OUTPUT\nX\nEOF_OUTPUT",
+      "x"
+    ).code,
+    "VM_RESULT_MALFORMED"
+  );
+  assert.equal(
+    vmExecutionBackend.parseClaudeResult(
+      "STATUS=PENDING\nJOB_ID=x\nMODE=claude\nRC=0\nOUTPUT<<EOF_OUTPUT\nX\nEOF_OUTPUT",
+      "x"
+    ).code,
+    "VM_RESULT_MALFORMED"
+  );
+});
+
+test("waitForClaudeJobResult attend de facon bornee jusqu'au resultat", async () => {
+  let reads = 0;
+  let clock = 0;
+  const result = await vmExecutionBackend.waitForClaudeJobResult({
+    exchangeDir: "/unused",
+    jobId: "backend-wait",
+    timeoutMs: 100,
+    pollIntervalMs: 25,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    readResult: () => {
+      reads += 1;
+      return reads < 3
+        ? { ok: false, code: "RESULT_NOT_FOUND" }
+        : { ok: true, status: "OK", jobId: "backend-wait", mode: "claude", rc: 0, output: "done" };
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.output, "done");
+  assert.equal(reads, 3);
+  assert.equal(clock, 50);
+});
+
+test("waitForClaudeJobResult renvoie un timeout explicite sans boucle infinie", async () => {
+  let reads = 0;
+  let clock = 0;
+  const result = await vmExecutionBackend.waitForClaudeJobResult({
+    exchangeDir: "/unused",
+    jobId: "backend-no-result",
+    timeoutMs: 50,
+    pollIntervalMs: 10,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    readResult: () => {
+      reads += 1;
+      return { ok: false, code: "RESULT_NOT_FOUND" };
+    },
+  });
+
+  assert.deepEqual(result, {
+    ok: false,
+    code: "VM_RESULT_TIMEOUT",
+    jobId: "backend-no-result",
+    timeoutMs: 50,
+  });
+  assert.equal(reads, 6);
+});
