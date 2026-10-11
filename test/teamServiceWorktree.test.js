@@ -91,6 +91,33 @@ function makeQueuedRunOnce(handlers) {
   return fn;
 }
 
+// Comme makeQueuedRunOnce, mais route CHAQUE appel par provider — une
+// identite stable et reellement observee par le mock depuis ce que runOnce
+// recoit (son 1er argument, agent.provider), plutot que par ordre global
+// d'appel. Necessaire des qu'un test fait courir deux taches independantes
+// EN CONCURRENCE REELLE sans ordre garanti entre elles (meme defaut deja
+// identifie et corrige dans test/teamServiceIntegration.test.js pour
+// SEC-P0.7C : un index global etait incorrect pour ce cas precis et
+// provoquait des echecs intermittents ~50% du temps sur un test par
+// ailleurs correct). Ne cree aucune identite artificielle : le provider est
+// deja ce que teamService.js transmet reellement a runOnce.
+function makeProviderRoutedRunOnce(handlersByProvider) {
+  const calls = [];
+  const nextIndex = {};
+  const fn = async (provider, prompt, tools, continueSession, options) => {
+    calls.push({ provider, prompt, tools, continueSession, options });
+    const list = handlersByProvider[provider];
+    const idx = nextIndex[provider] || 0;
+    if (!list || idx >= list.length) {
+      throw new Error(`runOnce appele plus de fois que prevu pour le provider ${provider} (appel n°${idx + 1})`);
+    }
+    nextIndex[provider] = idx + 1;
+    return list[idx](provider, prompt, tools, continueSession, options);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
 function baseDeps(overrides = {}) {
   const projectDir = overrides.projectDir || tempGitProjectDir();
   return {
@@ -653,19 +680,32 @@ test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, j
       { id: "t3", title: "Verifier", assignedAgentId: "a3", dependencies: ["t1", "t2"], files: [], taskType: "verify" },
     ],
   });
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    // AUCUN 4e handler : si la QA etait (a tort) lancee malgre l'ambiguite,
-    // cet appel echouerait explicitement.
-  ]);
+  // Backend (codex, t1) et Frontend (claude, t2) n'ont AUCUNE dependance
+  // entre eux : ils demarrent et appellent runOnce EN CONCURRENCE REELLE,
+  // sans ordre garanti. makeQueuedRunOnce (un seul index global, consomme
+  // dans l'ORDRE D'ARRIVEE REEL des appels plutot que dans l'ordre du plan)
+  // est donc incorrect ici — meme defaut que celui deja identifie et
+  // corrige par makeProviderRoutedRunOnce dans
+  // test/teamServiceIntegration.test.js (SEC-P0.7C). Router par provider
+  // (Backend=codex, Frontend=claude) retrouve un ordre deterministe sans
+  // dependre du timing reel des deux worktrees.
+  const runOnce = makeProviderRoutedRunOnce({
+    claude: [
+      async () => ({ code: 0, output: proposal }),
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+    codex: [
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
+        return { code: 0, output: "ok" };
+      },
+      // AUCUN 2e handler codex : si la QA etait (a tort) lancee malgre
+      // l'ambiguite, cet appel echouerait explicitement.
+    ],
+  });
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif avec 2 deps mutatives" });
   service.start({ proposalId: p.proposalId });

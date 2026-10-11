@@ -1129,16 +1129,19 @@ app.post("/api/chat", async (req, res) => {
     assignSessionId,
   });
 
-  const authError = detectAuthError(agent, result.output);
+  const authError = detectAuthError(agent, providerResultText(result));
   if (authError) logDebug("error", `Chat ${agent === "claude" ? "Claude" : "Codex"} : ${authError}`);
   // `id` (Etape 1, correctif revue) : identifiant STABLE de ce tour, genere
   // UNE SEULE fois ici, jamais regenere par un re-essai — c'est cet id qui
   // permet a POST .../turns (ci-dessous) de re-sauvegarder ce MEME tour sans
   // jamais creer de doublon (voir teamService.appendConversationTurn).
+  const successfulFunctionalOutput = (result.output || "").trim() || "(pas de reponse)";
   const agentTurn = {
     id: crypto.randomUUID(),
     role: "agent",
-    text: result.stoppedByUser ? "(arrete par l'utilisateur)" : authError || (result.output || "").trim() || "(pas de reponse)",
+    text: result.stoppedByUser
+      ? "(arrete par l'utilisateur)"
+      : authError || (result.code === 0 && !result.error ? successfulFunctionalOutput : providerFailureDiagnostic(result)),
     time: Date.now(),
   };
   // Le tour est toujours montre a l'utilisateur immediatement (broadcast
@@ -1361,7 +1364,14 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     // runOnce ne garde que la preparation specifique au CLI (deja faite
     // ci-dessus) et l'accumulation locale de la sortie texte pour son propre
     // appelant (executionOwnership ne connait, lui, que code/stoppedByUser).
-    let output = "";
+    // `codex exec` reserve stdout a la reponse finale et stderr a sa
+    // progression/aux diagnostics. Les fusionner faisait apparaitre dans le
+    // chat le preambule technique complet, puis une seconde copie de la
+    // reponse que Codex imprime aussi dans sa transcription stderr. On garde
+    // les deux flux et leurs broadcasts techniques, mais seul stdout devient
+    // la reponse utilisateur.
+    let stdoutOutput = "";
+    let stderrOutput = "";
     const cleanup = () => {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       // SEC-P0.7 CRITICAL FIX : nettoyage APRES la fin de l'execution
@@ -1381,16 +1391,26 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
         stdinFilePath,
         onStdout: (line) => {
           const text = `${line}\n`;
-          output += text;
+          stdoutOutput += text;
           broadcastLog(cliAgent, text, false);
         },
         onStderr: (line) => {
           const text = `${line}\n`;
-          output += text;
+          stderrOutput += text;
           broadcastLog(cliAgent, text, true);
         },
       })
-      .then((result) => {
+      .then(async (result) => {
+        // startExecution se resout volontairement des la sortie de la racine,
+        // pendant que la reconciliation securisee du Job Object se termine
+        // encore en arriere-plan. Une orchestration enchaine immediatement
+        // planification -> sous-tache (ou sous-tache -> retry) : sans cette
+        // attente BORNEE, le second appel du meme provider peut tomber dans
+        // cette courte fenetre et etre refuse par le garde-fou PROVIDER_BUSY.
+        // On attend uniquement la liberation de CET executionId ; on ne
+        // supprime jamais un record, on ne contourne jamais ownership_lost et
+        // on ne lance jamais un second processus avant verification.
+        await waitForExecutionRelease(cliAgent, result.executionId);
         // SEC-P0.7B : reference d'observation/compatibilite uniquement —
         // partage le MEME objet que executionOwnership.getExecution tant que
         // la reconciliation post-sortie n'est pas terminee (voir la note plus
@@ -1402,14 +1422,89 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
           persistSessionState();
         }
         cleanup();
-        resolve({ code: result.code, output: result.error ? "" : output, error: result.error, stoppedByUser: result.stoppedByUser });
+        resolve({
+          code: result.code,
+          output: result.error ? "" : stdoutOutput,
+          diagnostics: stderrOutput,
+          error: result.error,
+          stoppedByUser: result.stoppedByUser,
+        });
       })
       .catch((err) => {
         cleanup();
-        resolve({ code: -1, output: "", error: err.message });
+        resolve({ code: -1, output: "", diagnostics: stderrOutput, error: err.message });
       });
     currentChild[cliAgent] = executionOwnership.getExecution(cliAgent);
   });
+}
+
+async function waitForExecutionRelease(provider, executionId, timeoutMs = 5000) {
+  if (typeof executionId !== "string" || !executionId) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const current = executionOwnership.getExecution(provider);
+    if (!current || current.executionId !== executionId) return;
+    if (current.state === "ownership_lost" || current.state === "stop_unconfirmed") return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+function providerResultText(result) {
+  if (!result || typeof result !== "object") return "";
+  return [result.output, result.diagnostics, result.error]
+    .filter((part) => typeof part === "string" && part)
+    .join("\n");
+}
+
+// Sur un echec seulement, conserve les informations techniques que le CLI
+// peut avoir ecrites exclusivement sur stderr (diagnostics) ou exposees via
+// error. Sur succes, les consommateurs continuent d'afficher uniquement
+// stdout (result.output), sans reintroduire les preambules techniques Codex.
+function providerFailureDiagnostic(result, fallback = "Le CLI a echoue sans fournir de diagnostic.") {
+  if (!result || typeof result !== "object") return fallback;
+  const diagnostic = [result.output, result.diagnostics, result.error]
+    .filter((part) => typeof part === "string" && part.trim())
+    .map((part) => part.trim())
+    .join("\n")
+    .trim();
+  return (diagnostic || fallback).slice(-2000);
+}
+
+const CODEX_SETUP_REFRESH_PATTERN = /helper_unknown_error\s*:\s*setup refresh had errors/i;
+
+function isCodexSetupRefreshFailure(cliAgent, result) {
+  return cliAgent === "codex" && CODEX_SETUP_REFRESH_PATTERN.test(providerResultText(result));
+}
+
+const CODEX_SETUP_REFRESH_MESSAGE =
+  "Le sandbox Windows de Codex n'a pas pu etre initialise (helper_unknown_error: setup refresh had errors). " +
+  "Aucune commande de cette phase n'a demarre. Execute `codex doctor` puis repare ou reinstalle Codex avant de relancer.";
+
+const MAX_CODEX_SETUP_REFRESH_ATTEMPTS = 2;
+
+async function runWithCodexSetupRefreshRetry(cliAgent, run, phaseLabel) {
+  let result;
+  for (let attempt = 1; attempt <= MAX_CODEX_SETUP_REFRESH_ATTEMPTS; attempt++) {
+    result = await run();
+    const setupRefreshFailure = isCodexSetupRefreshFailure(cliAgent, result);
+    if (!setupRefreshFailure) return { result, attempts: attempt, setupRefreshFailure: false };
+    if (attempt === MAX_CODEX_SETUP_REFRESH_ATTEMPTS) {
+      return { result, attempts: attempt, setupRefreshFailure: true };
+    }
+    logDebug(
+      "info",
+      `${phaseLabel} : sandbox Windows Codex indisponible, nouvelle tentative bornee (${attempt + 1}/${MAX_CODEX_SETUP_REFRESH_ATTEMPTS}).`
+    );
+    // Laisse la reconciliation du Job Object de la racine terminee se
+    // conclure avant le second spawn. Delai court, fixe et strictement
+    // borne : jamais une boucle de disponibilite ni un contournement.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  return { result, attempts: MAX_CODEX_SETUP_REFRESH_ATTEMPTS, setupRefreshFailure: true };
+}
+
+function codexSetupRefreshFailureDiagnostic(result, phaseLabel, attempts) {
+  return `${CODEX_SETUP_REFRESH_MESSAGE} Phase : ${phaseLabel}. Echec persistant apres exactement ${attempts} appels. Diagnostic : ${providerFailureDiagnostic(result)}`;
 }
 
 function broadcastLog(cliAgent, chunk, isErr) {
@@ -1642,11 +1737,34 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     '{"subtasks": [{"assignee": "master", "task": "sous-tache en une phrase claire et actionnable, avec noms de fichiers precis", "files": ["fichier1.ext"]}, {"assignee": "slave", "task": "...", "files": ["fichier2.ext"]}]}',
   ].join(" ");
 
-  const planRes = await module.exports.runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot });
-  const planAuthError = detectAuthError(masterCli, planRes.output);
+  const planAttempt = await runWithCodexSetupRefreshRetry(
+    masterCli,
+    () => module.exports.runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot }),
+    "Planification"
+  );
+  const planRes = planAttempt.result;
+  const planAuthError = detectAuthError(masterCli, providerResultText(planRes));
   if (planAuthError) {
     logDebug("error", `Planification annulee : ${planAuthError}`);
     broadcast({ type: "orchestration-status", status: "error", error: planAuthError });
+    orchestration = null;
+    return;
+  }
+  if (planAttempt.setupRefreshFailure) {
+    const error = codexSetupRefreshFailureDiagnostic(planRes, "planification", planAttempt.attempts);
+    logDebug("error", `Planification annulee : ${error}`);
+    orchestration.status = "failed";
+    broadcast({ type: "orchestration-status", status: "failed", phase: "planning", attempts: planAttempt.attempts, error });
+    orchestration = null;
+    return;
+  }
+  if (planRes.stoppedByUser || planRes.code !== 0 || planRes.error) {
+    const error = planRes.stoppedByUser
+      ? "Planification arretee manuellement."
+      : `Planification en echec (code ${planRes.code}). Diagnostic : ${providerFailureDiagnostic(planRes)}`;
+    logDebug("error", error);
+    orchestration.status = "failed";
+    broadcast({ type: "orchestration-status", status: "failed", phase: "planning", attempts: planAttempt.attempts, error });
     orchestration = null;
     return;
   }
@@ -1725,7 +1843,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
       // plutot qu'a un vrai blocage systemique (sandbox, auth...), on
       // retente UNE fois avec un rappel explicite avant d'abandonner tout le
       // reste de l'orchestration pour ça.
-      let res, ok, failReason;
+      let res, ok, failReason, setupRefreshFailure, setupAttempts;
       const MAX_ATTEMPTS = 2;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         const retryNotice =
@@ -1748,9 +1866,18 @@ async function runOrchestration(goal, masterCli, slaveCli) {
             ].join(" ");
 
         const startedAt = Date.now();
-        res = await module.exports.runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot });
-        ok = res.code === 0;
-        failReason = null;
+        const setupAttempt = await runWithCodexSetupRefreshRetry(
+          cliAgent,
+          () => module.exports.runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot }),
+          `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1}`
+        );
+        res = setupAttempt.result;
+        setupRefreshFailure = setupAttempt.setupRefreshFailure;
+        setupAttempts = setupAttempt.attempts;
+        ok = res.code === 0 && !setupRefreshFailure;
+        failReason = setupRefreshFailure
+          ? codexSetupRefreshFailureDiagnostic(res, `sous-tache ${i + 1}`, setupAttempts)
+          : null;
 
         if (ok && subtasks[i].files?.length) {
           const untouched = subtasks[i].files.filter((f) => {
@@ -1769,17 +1896,17 @@ async function runOrchestration(goal, masterCli, slaveCli) {
         // On ne retente QUE ce cas precis (reponse "ok" mais livrable
         // manquant) : une vraie erreur (auth, code non-zero, arret manuel)
         // ne se resoudra pas en insistant, autant s'arreter tout de suite.
-        if (ok || failReason === null || attempt === MAX_ATTEMPTS) break;
+        if (ok || failReason === null || setupRefreshFailure || attempt === MAX_ATTEMPTS) break;
         logDebug("info", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1} : fichier(s) manquant(s), nouvelle tentative (${attempt + 1}/${MAX_ATTEMPTS}).`);
       }
 
       broadcast({ type: "subtask-status", index: i, status: ok ? "done" : "error", assignee: role });
 
       if (!ok) {
-        const authError = detectAuthError(cliAgent, res.output);
+        const authError = detectAuthError(cliAgent, providerResultText(res));
         abortError = res.stoppedByUser
           ? `Sous-tache ${i + 1} arretee manuellement.`
-          : authError || failReason || `Sous-tache ${i + 1} en echec (code ${res.code}).`;
+          : authError || failReason || `Sous-tache ${i + 1} en echec (code ${res.code}). Diagnostic : ${providerFailureDiagnostic(res)}`;
         logDebug("error", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] ${abortError}`);
         aborted = true;
       } else {
@@ -1811,7 +1938,26 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     "ce qui semble fait, si les fichiers produits par les deux agents s'integrent bien ensemble (ex: le HTML utilise bien les ids/classes attendus par le CSS ou le JS), si un agent a touche par erreur a un fichier assigne a l'autre, et ce qui manque ou pourrait etre incomplet.",
   ].join(" ");
 
-  const reviewRes = await module.exports.runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot });
+  const reviewAttempt = await runWithCodexSetupRefreshRetry(
+    masterCli,
+    () => module.exports.runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot }),
+    "Revue finale"
+  );
+  const reviewRes = reviewAttempt.result;
+  const reviewAuthError = detectAuthError(masterCli, providerResultText(reviewRes));
+  const reviewFailed = reviewAttempt.setupRefreshFailure || reviewRes.stoppedByUser || reviewRes.code !== 0 || reviewRes.error || reviewAuthError;
+  if (reviewFailed) {
+    const error = reviewAttempt.setupRefreshFailure
+      ? codexSetupRefreshFailureDiagnostic(reviewRes, "revue finale", reviewAttempt.attempts)
+      : reviewRes.stoppedByUser
+        ? "Revue finale arretee manuellement."
+        : reviewAuthError || `Revue finale en echec (code ${reviewRes.code}). Diagnostic : ${providerFailureDiagnostic(reviewRes)}`;
+    orchestration.status = "failed";
+    logDebug("error", error);
+    broadcast({ type: "orchestration-status", status: "failed", phase: "reviewing", attempts: reviewAttempt.attempts, error });
+    orchestration = null;
+    return;
+  }
   broadcast({ type: "review", text: reviewRes.output.trim() });
 
   orchestration.status = "done";

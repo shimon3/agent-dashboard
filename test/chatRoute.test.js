@@ -19,7 +19,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("http");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { spawn } = require("child_process");
+
+const { createTeamService } = require("../orchestrator/teamService");
 
 const SERVER_PATH = require.resolve("../server");
 
@@ -142,9 +147,13 @@ test("4. POST /api/chat renvoie 409 si l'agent est en pause (via la vraie route 
 // utilisateur ET tour agent verifies via GET /api/chat/:agent (route reelle,
 // jamais un acces direct a un etat interne) ---------------------------------
 
-test("5. POST /api/chat (succes) : le tour utilisateur ET le tour agent stubbe apparaissent dans l'historique reel", async () => {
+test("5. POST /api/chat (succes) : seule la reponse stdout devient le tour agent, jamais les diagnostics stderr", async () => {
   const srv = await startServer(`
-    m.runOnce = async (cliAgent, promptContent) => ({ code: 0, output: "Reponse stubbee, jamais un vrai CLI." });
+    m.runOnce = async (cliAgent, promptContent) => ({
+      code: 0,
+      output: "Reponse stubbee, jamais un vrai CLI.",
+      diagnostics: "Preambule technique Codex et transcription stderr a ne jamais afficher."
+    });
   `);
   try {
     const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "claude", message: "Bonjour" });
@@ -164,6 +173,7 @@ test("5. POST /api/chat (succes) : le tour utilisateur ET le tour agent stubbe a
     assert.equal(history[0].text, "Bonjour");
     assert.equal(history[1].role, "agent");
     assert.equal(history[1].text, "Reponse stubbee, jamais un vrai CLI.");
+    assert.equal(history[1].text.includes("Preambule technique"), false);
   } finally { stopServer(srv); }
 });
 
@@ -173,7 +183,7 @@ test("5. POST /api/chat (succes) : le tour utilisateur ET le tour agent stubbe a
 
 test("6. POST /api/chat (erreur provider) : une sortie stubbee 'not logged in' produit le message d'auth exploitable, pas la sortie brute", async () => {
   const srv = await startServer(`
-    m.runOnce = async () => ({ code: 1, output: "Error: not logged in. Please run codex login." });
+    m.runOnce = async () => ({ code: 1, output: "", diagnostics: "Error: not logged in. Please run codex login." });
   `);
   try {
     const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "Bonjour" });
@@ -191,4 +201,70 @@ test("6. POST /api/chat (erreur provider) : une sortie stubbee 'not logged in' p
     assert.match(history[1].text, /deconnecte ou son jeton a expire/);
     assert.doesNotMatch(history[1].text, /Please run codex login/, "la sortie brute ne doit jamais remonter telle quelle sur une erreur d'auth reconnue");
   } finally { stopServer(srv); }
+});
+
+test("7. POST /api/chat (erreur CLI generique) : un diagnostic present uniquement sur stderr est conserve", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({ code: 1, output: "", diagnostics: "GENERIC_STDERR_ONLY: executable introuvable" });
+  `);
+  try {
+    const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "Bonjour" });
+    assert.equal(chatRes.status, 200);
+
+    const deadline = Date.now() + 5000;
+    let history = null;
+    while (Date.now() < deadline) {
+      const histRes = await request(srv.port, { method: "GET", path: "/api/chat/codex", headers: HEADERS(srv) });
+      const parsed = JSON.parse(histRes.body);
+      if (parsed.history && parsed.history.length >= 2) { history = parsed.history; break; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(history, "l'historique doit contenir le tour d'erreur sous 5s");
+    assert.equal(history[1].text, "GENERIC_STDERR_ONLY: executable introuvable");
+    assert.notEqual(history[1].text, "(pas de reponse)");
+  } finally { stopServer(srv); }
+});
+
+test("8. Mode Equipe : une erreur CLI generique uniquement sur stderr conserve son diagnostic", async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-stderr-diagnostic-"));
+  const stateFile = path.join(os.tmpdir(), `team-stderr-state-${process.pid}-${Date.now()}.json`);
+  const proposalOutput = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "qa", provider: "codex" }],
+    tasks: [{ id: "t1", title: "Verifier le projet", taskType: "verify", assignedAgentId: "a1", dependencies: [], files: [] }],
+  });
+  let call = 0;
+  const service = createTeamService({
+    getProjectDir: () => projectDir,
+    runOnce: async () => {
+      call += 1;
+      if (call === 1) return { code: 0, output: proposalOutput };
+      return { code: 1, output: "", diagnostics: "TEAM_STDERR_ONLY: lancement impossible" };
+    },
+    detectAuthError: () => null,
+    checkClaudeAuth: async () => ({ connected: true }),
+    checkCodexAuth: async () => ({ connected: true }),
+    busy: { claude: false, codex: false },
+    stopRequested: { claude: false, codex: false },
+    activeExecutions: {},
+    broadcast: () => {},
+    logDebug: () => {},
+    stateFile,
+    dispatcherRetryIntervalMs: 5,
+  });
+
+  const proposal = await service.analyze({ goal: "verifie le projet", plannerProvider: "codex" });
+  service.start({ proposalId: proposal.proposalId });
+
+  const deadline = Date.now() + 5000;
+  let task = null;
+  while (Date.now() < deadline) {
+    task = service.getState().tasks[0] || null;
+    if (task && task.status === "failed") break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(task, "la tache Team doit etre observable");
+  assert.equal(task.status, "failed");
+  assert.equal(task.result.exitCode, 1);
+  assert.equal(task.result.agentNotes, "TEAM_STDERR_ONLY: lancement impossible");
 });

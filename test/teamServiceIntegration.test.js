@@ -912,39 +912,52 @@ test("remediation ambigue : issue couvrant des fichiers de DEUX worktrees distin
       { id: "t3", title: "QA", assignedAgentId: "a3", dependencies: ["t1"], files: [], taskType: "verify" },
     ],
   });
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async () =>
-      ({
-        code: 0,
-        output: JSON.stringify({
-          taskResult: {
-            verdict: "failed",
-            summary: "incoherence entre backend et frontend",
-            checks: [],
-            issues: [
-              {
-                id: "issue-1",
-                severity: "high",
-                category: "bug",
-                description: "backend et frontend incoherents",
-                files: ["backend.txt", "frontend.txt"],
-              },
-            ],
-          },
+  // Backend (codex, t1) et Frontend (claude, t2) n'ont AUCUNE dependance
+  // entre eux : ils demarrent et appellent runOnce EN CONCURRENCE REELLE,
+  // sans ordre garanti. makeQueuedRunOnce (un seul index global, consomme
+  // dans l'ORDRE D'ARRIVEE REEL des appels plutot que dans l'ordre du plan)
+  // est donc incorrect ici — exactement le defaut deja identifie et corrige
+  // pour SEC-P0.7C plus haut dans ce fichier (voir makeProviderRoutedRunOnce :
+  // "intermittent ~50% du temps sur un test par ailleurs correct"). Router
+  // par provider (Backend+QA=codex, Frontend=claude) retrouve un ordre
+  // deterministe sans dependre du timing reel des deux worktrees.
+  const runOnce = makeProviderRoutedRunOnce({
+    claude: [
+      async () => ({ code: 0, output: proposal }),
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+    codex: [
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
+        return { code: 0, output: "ok" };
+      },
+      async () =>
+        ({
+          code: 0,
+          output: JSON.stringify({
+            taskResult: {
+              verdict: "failed",
+              summary: "incoherence entre backend et frontend",
+              checks: [],
+              issues: [
+                {
+                  id: "issue-1",
+                  severity: "high",
+                  category: "bug",
+                  description: "backend et frontend incoherents",
+                  files: ["backend.txt", "frontend.txt"],
+                },
+              ],
+            },
+          }),
         }),
-      }),
-    // AUCUN 5e handler : si une tache de correction etait (a tort) creee et
-    // dispatchee, cet appel echouerait explicitement.
-  ]);
+      // AUCUN 3e handler codex : si une tache de correction etait (a tort)
+      // creee et dispatchee, cet appel echouerait explicitement.
+    ],
+  });
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });

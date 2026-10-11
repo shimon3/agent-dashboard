@@ -49,6 +49,26 @@ const MAX_TASK_ATTEMPTS = 2;
 // deps.maxRemediationCycles (meme pattern que maxAgents/maxAgentDepth).
 const DEFAULT_MAX_REMEDIATION_CYCLES = 2;
 
+function providerResultText(result) {
+  if (!result || typeof result !== "object") return "";
+  return [result.output, result.diagnostics, result.error]
+    .filter((part) => typeof part === "string" && part)
+    .join("\n");
+}
+
+// Les diagnostics techniques ne sont utilises que pour expliquer un echec.
+// Les chemins de succes continuent de conserver exclusivement stdout afin
+// de ne pas faire remonter les preambules/transcriptions CLI dans l'UI.
+function providerFailureDiagnostic(result, fallback = "Le CLI a echoue sans fournir de diagnostic.") {
+  if (!result || typeof result !== "object") return fallback;
+  const diagnostic = [result.output, result.diagnostics, result.error]
+    .filter((part) => typeof part === "string" && part.trim())
+    .map((part) => part.trim())
+    .join("\n")
+    .trim();
+  return (diagnostic || fallback).slice(-2000);
+}
+
 // HIST-V1B2B : plafonds de retention AUTORITAIRES, partages a l'identique par
 // migrateToV2 (eviction historique, une fois) ET par la configuration reelle
 // de decisions.configureRetention (eviction en continu, voir createTeamService
@@ -881,7 +901,7 @@ function createTeamService(deps) {
       priority: "NORMAL",
     });
 
-    const authError = detectAuthError(plannerProvider, res.output);
+    const authError = detectAuthError(plannerProvider, providerResultText(res));
     if (authError) throw apiError("PROVIDER_UNAVAILABLE", authError);
 
     const validated = planValidator.validateTeamProposal(res.output, { maxAgents });
@@ -2280,7 +2300,7 @@ function createTeamService(deps) {
         // exitCode != 0 : echec TECHNIQUE reel du CLI. "blocked" seulement
         // si la cause identifiee est externe/recuperable (auth/connexion),
         // "failed" sinon — jamais "completed" quoi qu'il arrive.
-        const authError = detectAuthError(agent.provider, res.output);
+        const authError = detectAuthError(agent.provider, providerResultText(res));
         if (authError) {
           taskManager.transition(task, "blocked", {
             result: { exitCode: res.code, checks: [], agentNotes: authError, passed: false, interrupted: false },
@@ -2292,7 +2312,7 @@ function createTeamService(deps) {
             result: {
               exitCode: res.code,
               checks: [],
-              agentNotes: (res.output || "").trim().slice(-2000),
+              agentNotes: providerFailureDiagnostic(res),
               passed: false,
               interrupted: false,
             },
@@ -2471,12 +2491,12 @@ function createTeamService(deps) {
         decisions.logEvent(run.id, "task_failed", { taskId: task.id, reason });
       }
     } else {
-      const authError = detectAuthError(agent.provider, res.output);
+      const authError = detectAuthError(agent.provider, providerResultText(res));
       taskManager.transition(task, "failed", {
         result: {
           exitCode: res.code,
           checks: [],
-          agentNotes: (authError || res.output || "").trim().slice(-2000),
+          agentNotes: authError || providerFailureDiagnostic(res),
           passed: false,
           interrupted: false,
         },

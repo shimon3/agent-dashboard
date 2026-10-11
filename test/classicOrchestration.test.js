@@ -271,3 +271,174 @@ test("6. echec de planification : statut 'error' diffuse et le verrou est libere
     assert.equal(after.status, 200, "le verrou 'orchestration en cours' doit etre libere apres un echec de planification, jamais bloque indefiniment");
   } finally { stopServer(srv); }
 });
+
+test("7. helper_unknown_error Codex : une seule relance bornee permet a l'orchestration de terminer", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    let codexAttempts = 0;
+    m.runOnce = async (provider, prompt) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
+      }
+      if (provider === "codex") {
+        codexAttempts += 1;
+        if (codexAttempts === 1) {
+          return { code: 0, output: "Impossible de lancer la commande.", diagnostics: "Failed to create unified exec process: helper_unknown_error: setup refresh had errors" };
+        }
+        return { code: 0, output: "Codex a termine apres la relance.", diagnostics: "" };
+      }
+      if (prompt.includes("Inspecte rapidement le dossier")) {
+        return { code: 0, output: "CODEX_SUBTASK_CALLS=" + codexAttempts, diagnostics: "" };
+      }
+      return { code: 0, output: "Claude a termine.", diagnostics: "" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester la relance Codex", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const done = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "done"));
+    assert.ok(done, `la relance ciblee doit permettre le statut final 'done', messages recus:\n${JSON.stringify(messages)}`);
+    const review = messages.find((m) => m.type === "review");
+    assert.equal(review && review.text, "CODEX_SUBTASK_CALLS=2", "la relance reussie doit effectuer exactement deux appels Codex");
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "error"), false);
+  } finally { stopServer(srv); }
+});
+
+test("8. helper_unknown_error Codex persistant : echec explicite apres exactement une relance, jamais de fallback non sandboxe", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    let codexAttempts = 0;
+    m.runOnce = async (provider) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
+      }
+      if (provider === "codex") {
+        codexAttempts += 1;
+        return { code: 0, output: "Impossible de lancer la commande.", diagnostics: "CODEX_ATTEMPT_" + codexAttempts + ": helper_unknown_error: setup refresh had errors" };
+      }
+      return { code: 0, output: "Claude a termine.", diagnostics: "" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester l'echec sandbox persistant", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const failed = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(failed, `l'echec persistant doit etre rapporte, messages recus:\n${JSON.stringify(messages)}`);
+    assert.match(failed.error, /sandbox Windows de Codex/i);
+    assert.match(failed.error, /Aucune commande de cette phase n'a demarre/i);
+    assert.match(failed.error, /exactement 2 appels/i);
+    assert.match(failed.error, /CODEX_ATTEMPT_2/i, "le diagnostic doit provenir du second et dernier appel Codex");
+    assert.doesNotMatch(failed.error, /CODEX_ATTEMPT_3/i);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
+  } finally { stopServer(srv); }
+});
+
+test("9. planification Codex : helper_unknown_error puis succes, exactement deux appels", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planningAttempts = 0;
+    m.runOnce = async (provider, prompt) => {
+      if (provider === "codex" && prompt.includes("Tu es l'agent MAITRE")) {
+        planningAttempts += 1;
+        if (planningAttempts === 1) {
+          return { code: 0, output: "Impossible de planifier.", diagnostics: "helper_unknown_error: setup refresh had errors" };
+        }
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
+      }
+      if (provider === "codex" && prompt.includes("Inspecte rapidement le dossier")) {
+        return { code: 0, output: "PLANNING_CODEX_CALLS=" + planningAttempts, diagnostics: "" };
+      }
+      return { code: 0, output: "Sous-tache terminee.", diagnostics: "" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester la planification Codex", master: "codex" });
+    assert.equal(res.status, 200);
+
+    const done = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "done"));
+    assert.ok(done, `la planification doit reprendre puis finir, messages recus:\n${JSON.stringify(messages)}`);
+    const review = messages.find((m) => m.type === "review");
+    assert.equal(review && review.text, "PLANNING_CODEX_CALLS=2");
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "failed"), false);
+  } finally { stopServer(srv); }
+});
+
+test("10. Codex maitre, revue finale : helper_unknown_error puis succes au second appel", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    let reviewAttempts = 0;
+    m.runOnce = async (provider, prompt) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
+      }
+      if (provider === "codex" && prompt.includes("Inspecte rapidement le dossier")) {
+        reviewAttempts += 1;
+        if (reviewAttempts === 1) {
+          return { code: 0, output: "Impossible de revoir.", diagnostics: "helper_unknown_error: setup refresh had errors" };
+        }
+        return { code: 0, output: "REVIEW_CODEX_CALLS=" + reviewAttempts, diagnostics: "" };
+      }
+      return { code: 0, output: "Sous-tache terminee.", diagnostics: "" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester la revue Codex", master: "codex" });
+    assert.equal(res.status, 200);
+
+    const done = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "done"));
+    assert.ok(done, `la revue relancee doit atteindre done, messages recus:\n${JSON.stringify(messages)}`);
+    const review = messages.find((m) => m.type === "review");
+    assert.equal(review && review.text, "REVIEW_CODEX_CALLS=2", "la revue reussie doit effectuer exactement deux appels Codex");
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "failed"), false);
+  } finally { stopServer(srv); }
+});
+
+test("11. Codex maitre, revue finale persistante : failed, jamais done, exactement deux appels", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    let reviewAttempts = 0;
+    m.runOnce = async (provider, prompt) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
+      }
+      if (provider === "codex" && prompt.includes("Inspecte rapidement le dossier")) {
+        reviewAttempts += 1;
+        return { code: 0, output: "Impossible de revoir.", diagnostics: "REVIEW_ATTEMPT_" + reviewAttempts + ": helper_unknown_error: setup refresh had errors" };
+      }
+      return { code: 0, output: "Sous-tache terminee.", diagnostics: "" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester l'echec persistant de revue", master: "codex" });
+    assert.equal(res.status, 200);
+
+    const failed = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "failed"));
+    assert.ok(failed, `la revue persistante doit atteindre failed, messages recus:\n${JSON.stringify(messages)}`);
+    assert.equal(failed.phase, "reviewing");
+    assert.equal(failed.attempts, 2);
+    assert.match(failed.error, /REVIEW_ATTEMPT_2/);
+    assert.doesNotMatch(failed.error, /REVIEW_ATTEMPT_3/);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
+    assert.equal(messages.some((m) => m.type === "review"), false, "une revue en echec ne doit pas etre presentee comme une revue fonctionnelle reussie");
+  } finally { stopServer(srv); }
+});
