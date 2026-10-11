@@ -2045,6 +2045,10 @@ const TEAM_ERROR_STATUS = {
   MISSING_REASON: 400,
   PROJECT_DIR_INVALID: 400,
   PROVIDER_UNAVAILABLE: 409,
+  // Arret volontaire (Stop-All/Stop) pendant l'analyse : pas une erreur de
+  // requete (jamais 4xx "malforme"), juste pas le bon moment -- meme
+  // famille que PROVIDER_UNAVAILABLE/TEAM_ALREADY_RUNNING ci-dessous.
+  ANALYSIS_STOPPED: 409,
   INVALID_PLAN: 422,
   PROPOSAL_NOT_FOUND: 409,
   TEAM_ALREADY_RUNNING: 409,

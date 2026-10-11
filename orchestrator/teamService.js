@@ -901,6 +901,19 @@ function createTeamService(deps) {
       priority: "NORMAL",
     });
 
+    // Un arret volontaire (Stop-All/Stop) n'est JAMAIS un plan invalide —
+    // meme principe que runOrchestration() (voir server.js, correctif
+    // Stop-All). Fail-closed : seul res.stoppedByUser === true (strict)
+    // declenche cette branche ; absent, false ou ambigu retombe INCHANGE
+    // sur la classification existante (authError puis validateTeamProposal)
+    // juste en dessous. dispatcher.schedule a deja libere son slot avant de
+    // resoudre cette promesse (voir pump() dans dispatcher.js) : rien a
+    // nettoyer ici, exactement comme pour les autres throw de cette fonction.
+    if (res.stoppedByUser === true) {
+      decisions.logEvent(null, "analysis_stopped", { requestId, projectId });
+      throw apiError("ANALYSIS_STOPPED", "Analyse interrompue : arret demande par l'utilisateur.");
+    }
+
     const authError = detectAuthError(plannerProvider, providerResultText(res));
     if (authError) throw apiError("PROVIDER_UNAVAILABLE", authError);
 

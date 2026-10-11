@@ -2310,6 +2310,11 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
   font-size: 0.85rem;
 }
 .error-banner button { background: none; border: none; color: var(--danger); font-size: 1.1rem; cursor: pointer; line-height: 1; padding: 0 4px; }
+/* Arret volontaire (ex. analyse interrompue par Stop-All) : jamais la
+   meme presentation rouge qu'une vraie erreur technique -- voir
+   showError(message, "neutral") dans app.js. */
+.error-banner.is-neutral { background: var(--surface-secondary); border-bottom-color: var(--border-strong); color: var(--text-primary); }
+.error-banner.is-neutral button { color: var(--text-primary); }
 
 /* ============================================================================
    PANEL CARD — carte generique partagee par les vues restylees a l'etape 7

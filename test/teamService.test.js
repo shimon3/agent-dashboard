@@ -257,6 +257,96 @@ test("analyze rejette un plan avec provider/role invalide cote LLM", async () =>
   await rejectsWithCode(service.analyze({ goal: "construis un site" }), "INVALID_PLAN");
 });
 
+// --- Correctif Stop-All (2e volet) : analyze() interrompu par un arret
+// volontaire (Stop-All/Stop) ne doit JAMAIS etre presente comme un plan
+// invalide -- voir orchestrator/teamService.js:analyze(), juste apres
+// dispatcher.schedule(). Meme principe fail-closed que runOrchestration()
+// (server.js) : seul res.stoppedByUser === true (strict) declenche la
+// nouvelle branche ; tout le reste retombe, INCHANGE, sur la classification
+// existante (authError puis validateTeamProposal/INVALID_PLAN).
+
+test("analyze : un arret volontaire (stoppedByUser=true) produit ANALYSIS_STOPPED, journalise analysis_stopped (jamais plan_rejected), et ne laisse AUCUN verrou -- une 2e analyze() reussit tout de suite apres", async () => {
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: -1, output: "", stoppedByUser: true }),
+    async () => ({ code: 0, output: SIMPLE_PROPOSAL }),
+  ]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  await rejectsWithCode(service.analyze({ goal: "construis un site" }), "ANALYSIS_STOPPED");
+
+  const events = decisions.getEvents();
+  assert.ok(events.find((e) => e.type === "analysis_stopped"), "analysis_stopped doit etre journalise");
+  assert.equal(events.some((e) => e.type === "plan_rejected"), false, "un arret volontaire ne doit jamais journaliser plan_rejected");
+
+  // Verrous (condition explicitement demandee) : dispatcher.schedule a
+  // deja libere son slot provider AVANT de resoudre la promesse consommee
+  // par analyze() (voir dispatcher.js:pump, .then(...) decremente
+  // active[provider] quelle que soit la VALEUR resolue) -- rien a nettoyer
+  // cote teamService. Une 2e analyze() sur le MEME service, immediatement
+  // apres, doit donc reussir normalement, exactement comme si la premiere
+  // n'avait jamais eu lieu.
+  const result = await service.analyze({ goal: "construis un site, deuxieme tentative" });
+  assert.ok(result.proposalId);
+  assert.equal(result.proposal.complexity, "simple");
+});
+
+test("analyze : une vraie sortie invalide SANS arret volontaire (stoppedByUser:false explicite) reste INVALID_PLAN, jamais ANALYSIS_STOPPED", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: "je n'ai pas compris la consigne", stoppedByUser: false })]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  await rejectsWithCode(service.analyze({ goal: "construis un site" }), "INVALID_PLAN");
+
+  const events = decisions.getEvents();
+  assert.ok(events.find((e) => e.type === "plan_rejected"));
+  assert.equal(events.some((e) => e.type === "analysis_stopped"), false);
+});
+
+test("analyze : fail-closed -- stoppedByUser absent (ni true ni false) retombe sur INVALID_PLAN, jamais ANALYSIS_STOPPED", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: "texte non-JSON" })]); // aucun champ stoppedByUser du tout
+  const service = createTeamService(baseDeps({ runOnce }));
+  await rejectsWithCode(service.analyze({ goal: "construis un site" }), "INVALID_PLAN");
+});
+
+test("analyze : un succes reste totalement inchange (stoppedByUser:false explicite, non-regression)", async () => {
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL, stoppedByUser: false })]);
+  const service = createTeamService(baseDeps({ runOnce }));
+  const result = await service.analyze({ goal: "ecris un fichier" });
+  assert.ok(result.proposalId);
+  assert.equal(result.proposal.complexity, "simple");
+  assert.equal(result.proposal.agents.length, 1);
+});
+
+// --- i18n HE : ordre logique (jamais inverse) -------------------------------
+// Verifie le PREMIER CODEPOINT reel des deux nouvelles chaines hebraiques
+// (events.analysis_stopped / team.analyzeStopped) plutot qu'une simple
+// comparaison visuelle (qui peut etre trompee par le rendu bidi RTL d'un
+// terminal) -- U+05E0 (נ) / U+05D4 (ה) attendus en PREMIERE position pour
+// prouver que la chaine est stockee en ordre logique, jamais inversee.
+test("i18n HE : events.analysis_stopped et team.analyzeStopped sont stockees en ORDRE LOGIQUE (premier codepoint reel, jamais inverse par un artefact RTL)", () => {
+  const i18nSource = fs.readFileSync(path.join(__dirname, "..", "public", "i18n.js"), "utf8");
+  const heBlockStart = i18nSource.indexOf("he: {");
+  assert.ok(heBlockStart >= 0, "le bloc de traductions he: { doit exister");
+  const heBlock = i18nSource.slice(heBlockStart);
+
+  const analysisStoppedMatch = heBlock.match(/"events\.analysis_stopped":\s*"([^"]+)"/);
+  assert.ok(analysisStoppedMatch, '"events.analysis_stopped" doit exister dans le bloc he');
+  const analysisStopped = analysisStoppedMatch[1];
+  assert.equal(analysisStopped, "ניתוח הופסק");
+  assert.equal(
+    analysisStopped.codePointAt(0),
+    0x05e0,
+    `premier codepoint attendu U+05E0 (נ), trouve U+${analysisStopped.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`
+  );
+
+  const analyzeStoppedMatch = heBlock.match(/"team\.analyzeStopped":\s*"([^"]+)"/);
+  assert.ok(analyzeStoppedMatch, '"team.analyzeStopped" doit exister dans le bloc he');
+  const analyzeStopped = analyzeStoppedMatch[1];
+  assert.equal(analyzeStopped, "הניתוח הופסק: התבקשה עצירה.");
+  assert.equal(
+    analyzeStopped.codePointAt(0),
+    0x05d4,
+    `premier codepoint attendu U+05D4 (ה), trouve U+${analyzeStopped.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`
+  );
+});
+
 test("analyze accepte un objectif simple et renvoie une proposition validee", async () => {
   const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
   const service = createTeamService(baseDeps({ runOnce }));

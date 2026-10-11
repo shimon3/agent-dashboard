@@ -86,8 +86,14 @@ document.getElementById("errorBannerClose").addEventListener("click", () => {
   errorBanner.hidden = true;
 });
 
-function showError(message) {
+// `tone` optionnel ("error" par defaut, inchange pour tous les appels
+// existants) : "neutral" pour un arret VOLONTAIRE (ex. analyse interrompue
+// par Stop-All) qui ne doit jamais avoir l'air d'une vraie erreur technique
+// (meme principe que le ton neutre du bouton TOUT ARRETER, voir
+// public/stopAllOutcome.js).
+function showError(message, tone = "error") {
   errorBannerText.textContent = message;
+  errorBanner.classList.toggle("is-neutral", tone === "neutral");
   errorBanner.hidden = false;
 }
 
@@ -2148,6 +2154,7 @@ const ACTIVITY_ICONS = {
   run_resumed: "play-circle",
   stop_requested: "stop-circle",
   plan_rejected: "x-circle",
+  analysis_stopped: "stop-circle",
   state_corrupted: "alert-triangle",
 };
 
@@ -2194,6 +2201,9 @@ const EVENT_TYPE_SEVERITY = {
   run_resumed: "success",
   stop_requested: "warning",
   plan_rejected: "failure",
+  // Arret volontaire : meme ton que stop_requested/run_interrupted, JAMAIS
+  // "failure" (voir le correctif Stop-All — un arret n'est pas une erreur).
+  analysis_stopped: "warning",
   state_corrupted: "failure",
 };
 function severityForEntry(entry) {
@@ -2235,7 +2245,17 @@ teamAnalyzeBtn.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || t("errors.analyzeFailed"));
+      // ANALYSIS_STOPPED : arret VOLONTAIRE (Stop-All/Stop) pendant
+      // l'analyse -- jamais presente comme une erreur rouge (meme principe
+      // que le correctif Stop-All sur l'orchestration classique). fetch()
+      // ne rejette JAMAIS sur un statut HTTP non-2xx (ici 409) : res.json()
+      // lit donc bien ce corps quel que soit le code, cette branche est
+      // reellement atteinte.
+      if (data.code === "ANALYSIS_STOPPED") {
+        showError(t("team.analyzeStopped", null, data.message), "neutral");
+      } else {
+        showError(data.message || t("errors.analyzeFailed"));
+      }
     } else {
       renderTeamProposal(data.proposalId, data.proposal);
     }
