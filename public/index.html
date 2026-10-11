@@ -746,9 +746,10 @@
     <section class="view-page" id="view-providers" hidden>
       <div class="view-page-header"><div><h2 data-i18n="nav.providers">Providers</h2><p data-i18n="providers.subtitle">Claude et Codex — les deux seuls providers supportes</p></div></div>
       <div class="accounts-bar">
-        <button type="button" class="stop-all-btn" id="stopAllBtn" data-i18n-title="providers.stopAllTitle">
-          <span class="icon icon-sm" data-icon="stop-circle"></span><span data-i18n="providers.stopAll">STOP ALL</span>
+        <button type="button" class="stop-all-btn" id="stopAllBtn" data-i18n-title="providers.stopAllTitle" aria-describedby="stopAllStatus">
+          <span class="icon icon-sm" data-icon="stop-circle" aria-hidden="true"></span><span id="stopAllBtnLabel" data-i18n="providers.stopAll">STOP ALL</span>
         </button>
+        <p class="stop-all-status" id="stopAllStatus" role="status" aria-live="polite" hidden></p>
 
         <div class="provider-card panel-card">
           <div class="provider-card-head">
@@ -1025,6 +1026,7 @@
 <script src="icons.js"></script>
 <script src="timelineHelpers.js"></script>
 <script src="chatHelpers.js"></script>
+<script src="stopAllOutcome.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

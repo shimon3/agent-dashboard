@@ -1763,8 +1763,11 @@ async function runOrchestration(goal, masterCli, slaveCli) {
       ? "Planification arretee manuellement."
       : `Planification en echec (code ${planRes.code}). Diagnostic : ${providerFailureDiagnostic(planRes)}`;
     logDebug("error", error);
-    orchestration.status = "failed";
-    broadcast({ type: "orchestration-status", status: "failed", phase: "planning", attempts: planAttempt.attempts, error });
+    // Un arret volontaire (Stop-All/Stop) n'est jamais une "erreur" : voir
+    // abortedByUser plus bas pour la meme distinction sur les sous-taches.
+    const statusValue = planRes.stoppedByUser ? "stopped" : "failed";
+    orchestration.status = statusValue;
+    broadcast({ type: "orchestration-status", status: statusValue, phase: "planning", attempts: planAttempt.attempts, error });
     orchestration = null;
     return;
   }
@@ -1791,6 +1794,19 @@ async function runOrchestration(goal, masterCli, slaveCli) {
   // d'un plan dont une partie a echoue).
   let aborted = false;
   let abortError = null;
+  // Un arret demande par l'utilisateur (Stop-All, ou /api/agent/stop) et une
+  // VRAIE erreur technique sont deja distingues cote execution
+  // (res.stoppedByUser, voir executionOwnership.js) : ce drapeau reporte
+  // cette meme distinction jusqu'au statut final diffuse ci-dessous, pour
+  // ne JAMAIS afficher "erreur" (rouge) pour un arret volontaire. Initialise
+  // a `true` (neutre : aucun abandon constate encore) et combine par ET
+  // logique a chaque abandon rencontre — maitre ET esclave tournent EN
+  // PARALLELE (Promise.all ci-dessous) et peuvent chacun abandonner pour une
+  // raison DIFFERENTE : une seule vraie erreur technique parmi les deux
+  // suffit a ne JAMAIS presenter l'ensemble comme un simple arret volontaire
+  // (meme principe fail-closed que teamService.stopAll : jamais un faux
+  // succes/etat neutre global quand une partie a reellement echoue).
+  let abortedByUser = true;
 
   // Journal partage : a chaque sous-tache terminee, un resume est ajoute ici
   // et injecte dans le prochain prompt des DEUX agents (pas seulement celui
@@ -1900,10 +1916,11 @@ async function runOrchestration(goal, masterCli, slaveCli) {
         logDebug("info", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1} : fichier(s) manquant(s), nouvelle tentative (${attempt + 1}/${MAX_ATTEMPTS}).`);
       }
 
-      broadcast({ type: "subtask-status", index: i, status: ok ? "done" : "error", assignee: role });
+      broadcast({ type: "subtask-status", index: i, status: ok ? "done" : res.stoppedByUser ? "stopped" : "error", assignee: role });
 
       if (!ok) {
         const authError = detectAuthError(cliAgent, providerResultText(res));
+        abortedByUser = abortedByUser && !!res.stoppedByUser;
         abortError = res.stoppedByUser
           ? `Sous-tache ${i + 1} arretee manuellement.`
           : authError || failReason || `Sous-tache ${i + 1} en echec (code ${res.code}). Diagnostic : ${providerFailureDiagnostic(res)}`;
@@ -1920,7 +1937,8 @@ async function runOrchestration(goal, masterCli, slaveCli) {
   await Promise.all([runChain("master", masterCli), runChain("slave", slaveCli)]);
 
   if (aborted) {
-    broadcast({ type: "orchestration-status", status: "error", error: abortError });
+    orchestration.status = abortedByUser ? "stopped" : "failed";
+    broadcast({ type: "orchestration-status", status: abortedByUser ? "stopped" : "error", error: abortError });
     orchestration = null;
     return;
   }
@@ -1952,9 +1970,14 @@ async function runOrchestration(goal, masterCli, slaveCli) {
       : reviewRes.stoppedByUser
         ? "Revue finale arretee manuellement."
         : reviewAuthError || `Revue finale en echec (code ${reviewRes.code}). Diagnostic : ${providerFailureDiagnostic(reviewRes)}`;
-    orchestration.status = "failed";
+    // Un arret volontaire (Stop-All/Stop) n'est jamais une "erreur" : voir
+    // abortedByUser plus haut pour la meme distinction sur les sous-taches.
+    // setupRefreshFailure reste TOUJOURS une vraie erreur technique, meme si
+    // reviewRes.stoppedByUser etait aussi vrai par ailleurs.
+    const statusValue = !reviewAttempt.setupRefreshFailure && reviewRes.stoppedByUser ? "stopped" : "failed";
+    orchestration.status = statusValue;
     logDebug("error", error);
-    broadcast({ type: "orchestration-status", status: "failed", phase: "reviewing", attempts: reviewAttempt.attempts, error });
+    broadcast({ type: "orchestration-status", status: statusValue, phase: "reviewing", attempts: reviewAttempt.attempts, error });
     orchestration = null;
     return;
   }

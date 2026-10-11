@@ -171,6 +171,9 @@ const TRANSLATIONS = {
     "providers.subtitle": "Claude et Codex — les deux seuls providers supportés",
     "providers.stopAll": "TOUT ARRÊTER",
     "providers.stopAllTitle": "Arrête le chat, l'orchestration classique et toute équipe en cours",
+    "providers.stopAllBusy": "Arrêt en cours…",
+    "providers.stopAllSuccess": "Tous les agents ont été arrêtés.",
+    "providers.stopAllNoneActive": "Aucun agent actif à arrêter.",
     "providers.connect": "Se connecter",
     "providers.hint": "« Connecté » ici veut dire que ce dashboard peut lancer Claude/Codex pour toi — ça n'affiche rien de spécial sur claude.ai ou chatgpt.com, c'est normal.",
 
@@ -433,6 +436,8 @@ const TRANSLATIONS = {
     "status.stopSpawnFailed": "{agent} n'a en fait jamais démarré (échec de lancement) ; rien n'a été arrêté, rien ne tourne.",
     "status.stopAllOwnershipLost": "Suivi perdu pour : {agents}. Le(s) processus peuvent encore tourner ; une vérification manuelle et/ou un redémarrage de l'application peuvent être nécessaires.",
     "status.stopAllUnconfirmed": "Arrêt non confirmé pour : {agents}. Une nouvelle tentative peut réussir.",
+    "status.stopAllPending": "Démarrage encore en cours pour : {agents}. L'arrêt s'appliquera dès que possible.",
+    "status.stopAllError": "Échec réel de l'arrêt : {detail}",
 
     "duration.hoursMinutes": "{h}h {m}min",
     "duration.minutesSeconds": "{m} min {s}s",
@@ -638,6 +643,9 @@ const TRANSLATIONS = {
     "providers.subtitle": "Claude and Codex — the only two supported providers",
     "providers.stopAll": "STOP ALL",
     "providers.stopAllTitle": "Stops chat, classic orchestration, and any running team",
+    "providers.stopAllBusy": "Stopping…",
+    "providers.stopAllSuccess": "All agents have been stopped.",
+    "providers.stopAllNoneActive": "No active agent to stop.",
     "providers.connect": "Connect",
     "providers.hint": "“Connected” here means this dashboard can launch Claude/Codex for you — it doesn't show anything special on claude.ai or chatgpt.com, that's normal.",
 
@@ -900,6 +908,8 @@ const TRANSLATIONS = {
     "status.stopSpawnFailed": "{agent} never actually started (launch failed); nothing was stopped, nothing is running.",
     "status.stopAllOwnershipLost": "Tracking lost for: {agents}. The process(es) may still be running; a manual check and/or an app restart may be needed.",
     "status.stopAllUnconfirmed": "Stop not confirmed for: {agents}. A retry may succeed.",
+    "status.stopAllPending": "Still starting for: {agents}. The stop will apply as soon as possible.",
+    "status.stopAllError": "Stop actually failed: {detail}",
 
     "duration.hoursMinutes": "{h}h {m}min",
     "duration.minutesSeconds": "{m} min {s}s",
@@ -1105,6 +1115,9 @@ const TRANSLATIONS = {
     "providers.subtitle": "Claude ו-Codex — שני הספקים הנתמכים היחידים",
     "providers.stopAll": "עצור הכול",
     "providers.stopAllTitle": "עוצר את הצ'אט, את התזמור הקלאסי ואת כל צוות פעיל",
+    "providers.stopAllBusy": "העצירה מתבצעת…",
+    "providers.stopAllSuccess": "כל הסוכנים נעצרו.",
+    "providers.stopAllNoneActive": "אין סוכן פעיל לעצירה.",
     "providers.connect": "התחבר",
     "providers.hint": "“מחובר” כאן אומר שהדשבורד הזה יכול להפעיל עבורך את Claude/Codex — זה לא מציג שום דבר מיוחד באתר claude.ai או chatgpt.com, וזה תקין.",
 
@@ -1367,6 +1380,8 @@ const TRANSLATIONS = {
     "status.stopSpawnFailed": "{agent} מעולם לא התחיל בפועל (ההפעלה נכשלה); שום דבר לא נעצר, שום דבר לא רץ.",
     "status.stopAllOwnershipLost": "המעקב אבד עבור: {agents}. התהליכים עשויים עדיין לרוץ; ייתכן שיידרש בדיקה ידנית ו/או הפעלה מחדש של האפליקציה.",
     "status.stopAllUnconfirmed": "העצירה לא אושרה עבור: {agents}. ניסיון חוזר עשוי להצליח.",
+    "status.stopAllPending": "ההפעלה עדיין מתבצעת עבור: {agents}. העצירה תחול בהקדם האפשרי.",
+    "status.stopAllError": "העצירה נכשלה בפועל: {detail}",
 
     "duration.hoursMinutes": "{h} שע׳ {m} דק׳",
     "duration.minutesSeconds": "{m} דק׳ {s} שנ׳",

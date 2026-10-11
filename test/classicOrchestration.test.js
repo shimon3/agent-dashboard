@@ -442,3 +442,136 @@ test("11. Codex maitre, revue finale persistante : failed, jamais done, exacteme
     assert.equal(messages.some((m) => m.type === "review"), false, "une revue en echec ne doit pas etre presentee comme une revue fonctionnelle reussie");
   } finally { stopServer(srv); }
 });
+
+// --- Semantique d'etat Stop-All (correctif : les cartes Claude/Codex
+// affichaient "erreur" rouge apres un arret manuel) ---------------------
+//
+// res.stoppedByUser (voir executionOwnership.js:record.stopRequested,
+// propage par server.js:runOnce) distingue DEJA un arret demande par
+// l'utilisateur (Stop-All/Stop) d'une vraie erreur technique -- l'info
+// existait, elle n'etait simplement jamais reportee jusqu'au statut final
+// diffuse ici. Les 4 tests suivants couvrent exactement les 4 scenarios
+// demandes : arret manuel, vraie erreur, arret partiel avec erreur reelle
+// sur un seul des deux agents, et l'etat final de l'orchestration.
+
+test("12. arret manuel (Stop-All/Stop) pendant une sous-tache : statut 'stopped', jamais 'error' ni 'done'", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    m.runOnce = async () => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)} };
+      }
+      // Stop-All/Stop reel pendant l'execution : processus tue (code
+      // technique non-zero) MAIS stoppedByUser=true -- c'est cette
+      // information, DEJA DISPONIBLE, que runOrchestration doit desormais
+      // propager jusqu'au statut final, jamais comme "error".
+      return { code: -1, output: "", stoppedByUser: true };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester l'arret manuel", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const stopped = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "stopped"));
+    assert.ok(stopped, `l'arret manuel doit produire le statut 'stopped', messages recus:\n${JSON.stringify(messages)}`);
+    assert.match(stopped.error, /arretee manuellement/i);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "error"), false, "un arret volontaire ne doit jamais etre presente comme une erreur");
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
+    const stoppedSubtask = messages.find((m) => m.type === "subtask-status" && m.status === "stopped");
+    assert.ok(stoppedSubtask, "la sous-tache arretee doit porter le statut 'stopped', jamais 'error' (voir public/app.js:setSubtaskStatus)");
+  } finally { stopServer(srv); }
+});
+
+test("13. vraie erreur technique (jamais stoppedByUser) pendant une sous-tache : statut 'error' inchange, jamais 'stopped'", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    m.runOnce = async () => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)} };
+      }
+      // Vraie erreur technique (crash CLI, sandbox...) -- stoppedByUser
+      // reste absent, AUCUN rapport avec Stop-All/Stop.
+      return { code: 1, output: "", diagnostics: "GENUINE_CLI_CRASH" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester une vraie erreur", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const errorMsg = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(errorMsg, `une vraie erreur technique doit toujours produire 'error', messages recus:\n${JSON.stringify(messages)}`);
+    assert.match(errorMsg.error, /GENUINE_CLI_CRASH/);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "stopped"), false, "une vraie erreur ne doit jamais etre presentee comme un arret volontaire");
+  } finally { stopServer(srv); }
+});
+
+test("14. arret partiel : Claude arrete manuellement, Codex en vraie erreur -> statut global 'error' (fail-closed), jamais 'stopped'", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    m.runOnce = async (provider) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)} };
+      }
+      if (provider === "claude") return { code: -1, output: "", stoppedByUser: true };
+      return { code: 1, output: "", diagnostics: "CODEX_REAL_FAILURE" };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester l'arret partiel", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const finalMsg = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && (m.status === "error" || m.status === "stopped")));
+    assert.ok(finalMsg, `un statut final doit etre diffuse, messages recus:\n${JSON.stringify(messages)}`);
+    assert.equal(
+      finalMsg.status,
+      "error",
+      "une vraie erreur sur UN SEUL des deux agents doit l'emporter sur l'arret volontaire de l'autre -- jamais un faux 'stopped' global (meme principe fail-closed que teamService.stopAll)"
+    );
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
+  } finally { stopServer(srv); }
+});
+
+test("15. etat final de l'orchestration apres un arret manuel pendant la revue finale : 'stopped', jamais 'failed' ni 'done', verrou libere", async () => {
+  const srv = await startServer(`
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    m.runOnce = async (provider, prompt) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)} };
+      }
+      if (prompt.includes("Inspecte rapidement le dossier")) {
+        return { code: -1, output: "", stoppedByUser: true };
+      }
+      return { code: 0, output: "Sous-tache terminee." };
+    };
+  `);
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester l'arret pendant la revue", master: "claude" });
+    assert.equal(res.status, 200);
+
+    const stopped = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "stopped" && m.phase === "reviewing"));
+    assert.ok(stopped, `l'arret pendant la revue doit produire 'stopped' (phase reviewing), messages recus:\n${JSON.stringify(messages)}`);
+    assert.match(stopped.error, /arretee manuellement/i);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "failed"), false);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
+
+    // Le verrou doit etre libere : une nouvelle orchestration peut demarrer.
+    const after = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "un autre objectif", master: "codex" });
+    assert.equal(after.status, 200, "le verrou 'orchestration en cours' doit etre libere apres un arret manuel, jamais bloque indefiniment");
+  } finally { stopServer(srv); }
+});

@@ -424,7 +424,7 @@ function setState(agent, status) {
   const el = states[agent];
   const lane = lanes[agent];
   if (!el || !lane) return;
-  lane.classList.remove("busy", "error");
+  lane.classList.remove("busy", "error", "stopped");
   if (status === "running") {
     el.textContent = t("status.running");
     lane.classList.add("busy");
@@ -433,6 +433,11 @@ function setState(agent, status) {
   } else if (status === "error") {
     el.textContent = t("status.error");
     lane.classList.add("error");
+  } else if (status === "stopped") {
+    // Arret VOLONTAIRE (Stop-All / Stop manuel) : jamais la meme
+    // presentation qu'une vraie erreur technique (voir handleOrchestrationStatus).
+    el.textContent = t("status.stopped");
+    lane.classList.add("stopped");
   } else if (status === "") {
     el.textContent = t("status.waiting");
   } else {
@@ -513,7 +518,7 @@ function addHandoffEntry(entry) {
 function setSubtaskStatus(index, status, assignee) {
   const li = planList.children[index];
   if (li) {
-    li.classList.remove("running", "done", "error", "skipped");
+    li.classList.remove("running", "done", "error", "skipped", "stopped");
     li.classList.add(status);
   }
   if (assignee) updateLaneFromSubtasks(assignee);
@@ -526,6 +531,9 @@ function updateLaneFromSubtasks(agent) {
     setState(agent, "running");
   } else if (items.some((li) => li.classList.contains("error"))) {
     setState(agent, "error");
+  } else if (items.some((li) => li.classList.contains("stopped"))) {
+    // Arret volontaire : jamais confondu avec une erreur (voir setState).
+    setState(agent, "stopped");
   } else if (items.every((li) => li.classList.contains("done"))) {
     setState(agent, "done");
   }
@@ -1502,6 +1510,14 @@ function handleOrchestrationStatus(msg) {
     setState("claude", "done");
     setState("codex", "done");
     btn.disabled = false;
+  } else if (msg.status === "stopped") {
+    // Arret VOLONTAIRE (Stop-All / Stop manuel) : jamais le badge rouge
+    // "erreur" ni la banniere d'erreur globale — l'utilisateur sait deja
+    // qu'il vient de demander cet arret (voir le bouton TOUT ARRETER,
+    // public/stopAllOutcome.js, qui affiche deja sa propre confirmation).
+    setState("claude", "stopped");
+    setState("codex", "stopped");
+    btn.disabled = false;
   } else if (msg.status === "error") {
     setState("claude", "error");
     setState("codex", "error");
@@ -2390,27 +2406,71 @@ teamResumeBtn.addEventListener("click", async () => {
   refreshTeamState();
 });
 
-document.getElementById("stopAllBtn").addEventListener("click", async () => {
+// Bouton "TOUT ARRETER" (providers.stopAll) : UX corrigee apres remontee
+// manuelle (chevauchement icone/texte, aucun retour visuel au clic, effet
+// backend non confirme). La classification succes/neutre/erreur vient de
+// classifyStopAllOutcome (public/stopAllOutcome.js, pure et testee) —
+// jamais recalculee ici a la main, pour ne jamais diverger du fail-closed
+// deja en place cote backend (SEC-P0.7C : un arret partiel/non confirme
+// n'est jamais presente comme un succes complet).
+const stopAllBtn = document.getElementById("stopAllBtn");
+const stopAllBtnLabel = document.getElementById("stopAllBtnLabel");
+const stopAllStatusEl = document.getElementById("stopAllStatus");
+// Garde anti-double-clic explicite : `disabled` seul ne suffit pas (un
+// second `click` synthetique ou tres rapproche peut arriver avant que le
+// rendu du DOM n'ait applique l'attribut) — ce flag est verifie AVANT toute
+// autre action, jamais apres.
+let stopAllInFlight = false;
+
+function setStopAllStatus(tone, text) {
+  stopAllStatusEl.textContent = text;
+  stopAllStatusEl.hidden = !text;
+  stopAllStatusEl.classList.remove("is-busy", "is-success", "is-neutral", "is-error");
+  if (tone) stopAllStatusEl.classList.add(`is-${tone}`);
+}
+
+function stopAllOutcomeMessage(outcome) {
+  if (outcome.reason === "none-active") return { tone: "neutral", text: t("providers.stopAllNoneActive") };
+  if (outcome.reason === "stopped") return { tone: "success", text: t("providers.stopAllSuccess") };
+  // "partial-or-failed" : jamais un succes, un diagnostic par categorie
+  // reelle (jamais fusionnes en un seul message vague).
+  const parts = [];
+  if (outcome.ownershipLost.length) parts.push(t("status.stopAllOwnershipLost", { agents: outcome.ownershipLost.join(", ") }));
+  if (outcome.unconfirmed.length) parts.push(t("status.stopAllUnconfirmed", { agents: outcome.unconfirmed.join(", ") }));
+  if (outcome.pending.length) parts.push(t("status.stopAllPending", { agents: outcome.pending.join(", ") }));
+  if (outcome.stopErrors.length) {
+    const detail = outcome.stopErrors.map((e) => `${e.provider}: ${e.error}`).join(" / ");
+    parts.push(t("status.stopAllError", { detail }));
+  }
+  return { tone: "error", text: parts.join(" ") };
+}
+
+stopAllBtn.addEventListener("click", async () => {
+  if (stopAllInFlight) return;
+  stopAllInFlight = true;
+  stopAllBtn.disabled = true;
+  stopAllBtn.setAttribute("aria-busy", "true");
+  stopAllBtnLabel.textContent = t("providers.stopAllBusy");
+  setStopAllStatus("busy", t("providers.stopAllBusy"));
   try {
     const res = await fetch("/api/stop-all", { method: "POST" });
     const data = await res.json();
-    // SEC-P0.7C : un Stop All partiel (une ownership perdue ou non
-    // confirmee) ne doit jamais avoir l'air d'un succes complet — le
-    // reste (taches/runs Equipe, file du dispatcher) est bien arrete de
-    // facon fiable, mais un provider tracke peut rester dans un etat qui
-    // demande une attention explicite.
-    const ownershipLost = data.ownershipLost || [];
-    const unconfirmed = data.unconfirmed || [];
-    if (ownershipLost.length || unconfirmed.length) {
-      const parts = [];
-      if (ownershipLost.length) parts.push(t("status.stopAllOwnershipLost", { agents: ownershipLost.join(", ") }));
-      if (unconfirmed.length) parts.push(t("status.stopAllUnconfirmed", { agents: unconfirmed.join(", ") }));
-      showError(parts.join(" "));
-    }
+    const outcome = classifyStopAllOutcome(data);
+    const message = stopAllOutcomeMessage(outcome);
+    setStopAllStatus(message.tone, message.text);
   } catch (err) {
-    showError(t("errors.serverConnection"));
+    setStopAllStatus("error", t("errors.serverConnection"));
+  } finally {
+    stopAllBtn.disabled = false;
+    stopAllBtn.removeAttribute("aria-busy");
+    stopAllBtnLabel.textContent = t("providers.stopAll");
+    stopAllInFlight = false;
+    // Actualise immediatement les etats Claude/Codex (auth, taches/agents
+    // Equipe) plutot que d'attendre le prochain poll — succes ET echec :
+    // meme apres un echec partiel, l'etat reel cote serveur a pu changer
+    // (ex: un provider bien arrete pendant qu'un autre reste ownership_lost).
+    refreshTeamState();
   }
-  refreshTeamState();
 });
 
 async function refreshTeamState() {
