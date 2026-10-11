@@ -32,6 +32,15 @@ function port() {
   return 45000 + (process.pid % 1000);
 }
 
+// Isolation : jamais le vrai ~/.agent-dashboard/orchestrator-state.json de
+// la machine qui execute ces tests (voir test/vmExecutionRoutes.test.js,
+// meme modele). server.js ne passe jamais stateFile a createTeamService —
+// sans ceci, n'importe quelle ecriture d'etat du process enfant spawne
+// ci-dessous atteindrait le vrai profil utilisateur.
+function tempHomeDir() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "chat-route-home-")));
+}
+
 function request(p, { method = "GET", path = "/api/config", headers = {} } = {}, body) {
   return new Promise((resolve, reject) => {
     const req = http.request({ hostname: "127.0.0.1", port: p, method, path, headers: { "Content-Type": "application/json", ...headers } }, (res) => {
@@ -53,6 +62,7 @@ function request(p, { method = "GET", path = "/api/config", headers = {} } = {},
 function startServer(setupScript = "") {
   return new Promise((resolve, reject) => {
     const p = port();
+    const home = tempHomeDir();
     const script = `
       (async () => {
         process.env.PORT=${p};
@@ -66,22 +76,37 @@ function startServer(setupScript = "") {
         process.exitCode = 1;
       });
     `;
-    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
     let out = "";
     let err = "";
     const timer = setTimeout(() => { child.kill(); reject(new Error(`server did not start\nstdout:${out}\nstderr:${err}`)); }, 10000);
     child.stdout.on("data", (d) => {
       out += d.toString();
       const m = out.match(/READY:([^\r\n]+)/);
-      if (m) { clearTimeout(timer); resolve({ child, port: p, cookie: m[1].trim() }); }
+      if (m) { clearTimeout(timer); resolve({ child, home, port: p, cookie: m[1].trim() }); }
     });
     child.stderr.on("data", (d) => { err += d.toString(); });
     child.on("error", reject);
   });
 }
 
-function stopServer(srv) {
-  if (srv && srv.child) srv.child.kill();
+// Attend la sortie REELLE de l'enfant AVANT de supprimer son home temporaire
+// -- voir test/classicOrchestration.test.js:stopServer, meme motif Windows
+// (EBUSY/EPERM si le process n'a pas encore relache ses handles).
+async function stopServer(srv) {
+  if (!srv || !srv.child) return;
+  if (srv.child.exitCode === null && srv.child.signalCode === null) {
+    await new Promise((resolve) => {
+      srv.child.once("exit", resolve);
+      srv.child.kill();
+    });
+  }
+  if (srv.home) {
+    fs.rmSync(srv.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 const HEADERS = (srv) => ({ Host: `localhost:${srv.port}`, Origin: `http://localhost:${srv.port}`, Cookie: srv.cookie });
@@ -95,7 +120,7 @@ test("1. POST /api/chat rejette un agent inconnu (400), jamais d'appel CLI", asy
     const res = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "gpt5", message: "salut" });
     assert.equal(res.status, 400);
     assert.equal(JSON.parse(res.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("2. POST /api/chat rejette un message vide (400)", async () => {
@@ -104,7 +129,7 @@ test("2. POST /api/chat rejette un message vide (400)", async () => {
     const res = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "claude", message: "   " });
     assert.equal(res.status, 400);
     assert.equal(JSON.parse(res.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 2. Verrou partage busy[agent] : LE MEME verrou que l'orchestration
@@ -127,7 +152,7 @@ test("3. POST /api/chat renvoie 409 si l'agent est deja occupe (busy), jamais d'
     assert.equal(res.status, 409, "le verrou busy doit renvoyer 409 avant meme d'atteindre runOnce");
     const parsed = JSON.parse(res.body);
     assert.equal(parsed.ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 3. Agent en pause -----------------------------------------------------
@@ -140,7 +165,7 @@ test("4. POST /api/chat renvoie 409 si l'agent est en pause (via la vraie route 
     const res = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "salut" });
     assert.equal(res.status, 409);
     assert.equal(JSON.parse(res.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 4. Chemin de succes : runOnce stubbe, jamais de vrai CLI, tour
@@ -174,7 +199,7 @@ test("5. POST /api/chat (succes) : seule la reponse stdout devient le tour agent
     assert.equal(history[1].role, "agent");
     assert.equal(history[1].text, "Reponse stubbee, jamais un vrai CLI.");
     assert.equal(history[1].text.includes("Preambule technique"), false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 5. Chemin d'erreur provider : sortie stubbee contenant un motif
@@ -200,7 +225,7 @@ test("6. POST /api/chat (erreur provider) : une sortie stubbee 'not logged in' p
     assert.ok(history, "l'historique doit contenir le tour d'erreur sous 5s");
     assert.match(history[1].text, /deconnecte ou son jeton a expire/);
     assert.doesNotMatch(history[1].text, /Please run codex login/, "la sortie brute ne doit jamais remonter telle quelle sur une erreur d'auth reconnue");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("7. POST /api/chat (erreur CLI generique) : un diagnostic present uniquement sur stderr est conserve", async () => {
@@ -222,7 +247,7 @@ test("7. POST /api/chat (erreur CLI generique) : un diagnostic present uniquemen
     assert.ok(history, "l'historique doit contenir le tour d'erreur sous 5s");
     assert.equal(history[1].text, "GENERIC_STDERR_ONLY: executable introuvable");
     assert.notEqual(history[1].text, "(pas de reponse)");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("8. Mode Equipe : une erreur CLI generique uniquement sur stderr conserve son diagnostic", async () => {

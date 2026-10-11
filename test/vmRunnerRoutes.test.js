@@ -19,6 +19,15 @@ function createExchange() {
   return dir;
 }
 
+// Isolation : jamais le vrai ~/.agent-dashboard/orchestrator-state.json de
+// la machine qui execute ces tests (voir test/vmExecutionRoutes.test.js,
+// meme modele). server.js ne passe jamais stateFile a createTeamService —
+// sans ceci, n'importe quelle ecriture d'etat du process enfant spawne
+// ci-dessous atteindrait le vrai profil utilisateur.
+function tempHomeDir() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vm-runner-routes-home-")));
+}
+
 function request(p, { method = "GET", path: reqPath, headers = {} } = {}, body) {
   return new Promise((resolve, reject) => {
     const req = http.request({
@@ -50,6 +59,7 @@ function request(p, { method = "GET", path: reqPath, headers = {} } = {}, body) 
 function startServer(exchangeDir) {
   return new Promise((resolve, reject) => {
     const p = port();
+    const home = tempHomeDir();
 
     const script = `
       (async () => {
@@ -72,6 +82,7 @@ function startServer(exchangeDir) {
 
     const child = spawn(process.execPath, ["-e", script], {
       stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home },
     });
 
     let out = "";
@@ -92,6 +103,7 @@ function startServer(exchangeDir) {
         clearTimeout(timer);
         resolve({
           child,
+          home,
           port: p,
           cookie: match[1].trim(),
         });
@@ -106,8 +118,20 @@ function startServer(exchangeDir) {
   });
 }
 
-function stopServer(srv) {
-  if (srv && srv.child) srv.child.kill();
+// Attend la sortie REELLE de l'enfant AVANT de supprimer son home temporaire
+// -- voir test/classicOrchestration.test.js:stopServer, meme motif Windows
+// (EBUSY/EPERM si le process n'a pas encore relache ses handles).
+async function stopServer(srv) {
+  if (!srv || !srv.child) return;
+  if (srv.child.exitCode === null && srv.child.signalCode === null) {
+    await new Promise((resolve) => {
+      srv.child.once("exit", resolve);
+      srv.child.kill();
+    });
+  }
+  if (srv.home) {
+    fs.rmSync(srv.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 function headers(srv) {
@@ -142,7 +166,7 @@ test("POST /api/vm/jobs renvoie 503 si le runner VM n'est pas configure", async 
       code: "VM_RUNNER_NOT_CONFIGURED",
     });
   } finally {
-    stopServer(srv);
+    await stopServer(srv);
   }
 });
 
@@ -184,7 +208,7 @@ test("POST /api/vm/jobs cree un job sans exposer le chemin Exchange", async () =
     assert.equal(res.body.includes(exchangeDir), false);
     assert.equal(Object.hasOwn(parsed, "jobPath"), false);
   } finally {
-    stopServer(srv);
+    await stopServer(srv);
     fs.rmSync(exchangeDir, { recursive: true, force: true });
   }
 });
@@ -214,7 +238,7 @@ test("POST /api/vm/jobs rejette un jobId de traversal", async () => {
       code: "INVALID_JOB_ID",
     });
   } finally {
-    stopServer(srv);
+    await stopServer(srv);
     fs.rmSync(exchangeDir, { recursive: true, force: true });
   }
 });
@@ -240,7 +264,7 @@ test("GET /api/vm/jobs/:jobId/result renvoie 404 avant le resultat", async () =>
       code: "RESULT_NOT_FOUND",
     });
   } finally {
-    stopServer(srv);
+    await stopServer(srv);
     fs.rmSync(exchangeDir, { recursive: true, force: true });
   }
 });
@@ -279,7 +303,7 @@ test("GET /api/vm/jobs/:jobId/result renvoie le resultat sans exposer son chemin
     assert.equal(res.body.includes(exchangeDir), false);
     assert.equal(Object.hasOwn(parsed, "resultPath"), false);
   } finally {
-    stopServer(srv);
+    await stopServer(srv);
     fs.rmSync(exchangeDir, { recursive: true, force: true });
   }
 });

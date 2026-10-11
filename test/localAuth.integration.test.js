@@ -3,14 +3,27 @@ const assert = require("node:assert/strict");
 const http = require("http");
 const { spawn } = require("child_process");
 const WebSocket = require("ws");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
 const PORT = 47000 + (process.pid % 1000);
 const HOST = `localhost:${PORT}`;
 const ORIGIN = `http://${HOST}`;
 
 let child;
+let home;
 let cookie;
 let bootstrap;
+
+// Isolation : jamais le vrai ~/.agent-dashboard/orchestrator-state.json de
+// la machine qui execute ces tests (voir test/vmExecutionRoutes.test.js,
+// meme modele). server.js ne passe jamais stateFile a createTeamService —
+// sans ceci, n'importe quelle ecriture d'etat du process enfant spawne
+// ci-dessous atteindrait le vrai profil utilisateur.
+function tempHomeDir() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "local-auth-integ-home-")));
+}
 
 function request({ method = "GET", path = "/api/config", headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -40,8 +53,12 @@ function startServer() {
     // deja utilise par main.js) est la correction minimale : le signal
     // "READY" ne doit avoir jamais eu un sens different de "le port ecoute
     // reellement".
+    home = tempHomeDir();
     const script = `process.env.PORT=${PORT}; const m=require(${JSON.stringify(require.resolve("../server"))}); m.serverReady.then(() => { console.log("READY:"+m.createElectronSession().cookie); console.log("BOOTSTRAP:"+m.localAuth.createBootstrap()); }).catch((e) => { console.error(e); process.exit(1); });`;
-    child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
     let output = "";
     const timer = setTimeout(() => reject(new Error("server did not start")), 10000);
     child.stdout.on("data", (chunk) => {
@@ -55,7 +72,20 @@ function startServer() {
 }
 
 test.before(async () => { await startServer(); });
-test.after(() => { if (child) child.kill(); });
+// Attend la sortie REELLE de l'enfant AVANT de supprimer son home temporaire
+// -- voir test/classicOrchestration.test.js:stopServer, meme motif Windows
+// (EBUSY/EPERM si le process n'a pas encore relache ses handles).
+test.after(async () => {
+  if (child) {
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise((resolve) => {
+        child.once("exit", resolve);
+        child.kill();
+      });
+    }
+  }
+  if (home) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
 
 test("HTTP middleware enforces session, Host, and Origin on a privileged POST", async () => {
   const accepted = await request({ method: "POST", path: "/api/usage/reset", headers: { Host: HOST, Origin: ORIGIN, Cookie: cookie } });

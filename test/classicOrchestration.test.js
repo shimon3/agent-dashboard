@@ -21,8 +21,20 @@ const assert = require("node:assert/strict");
 const http = require("http");
 const { spawn } = require("child_process");
 const WebSocket = require("ws");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 
 const SERVER_PATH = require.resolve("../server");
+
+// Isolation : jamais le vrai ~/.agent-dashboard/orchestrator-state.json de
+// la machine qui execute ces tests (voir test/vmExecutionRoutes.test.js,
+// meme modele). server.js ne passe jamais stateFile a createTeamService —
+// sans ceci, n'importe quelle ecriture d'etat du process enfant spawne
+// ci-dessous atteindrait le vrai profil utilisateur.
+function tempHomeDir() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "classic-orch-home-")));
+}
 
 // Windows reserve dynamiquement des plages de ports TCP entieres (Hyper-V/
 // WSL/Docker NAT — voir `netsh interface ipv4 show excludedportrange
@@ -60,6 +72,7 @@ function request(p, { method = "GET", path = "/api/config", headers = {} } = {},
 
 function startServerOnce(p, setupScript) {
   return new Promise((resolve, reject) => {
+    const home = tempHomeDir();
     const script = `
       (async () => {
         process.env.PORT=${p};
@@ -73,7 +86,10 @@ function startServerOnce(p, setupScript) {
         process.exitCode = 1;
       });
     `;
-    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
     let out = "";
     let err = "";
     const timer = setTimeout(() => {
@@ -85,7 +101,7 @@ function startServerOnce(p, setupScript) {
     child.stdout.on("data", (d) => {
       out += d.toString();
       const m = out.match(/READY:([^\r\n]+)/);
-      if (m) { clearTimeout(timer); resolve({ child, port: p, cookie: m[1].trim() }); }
+      if (m) { clearTimeout(timer); resolve({ child, home, port: p, cookie: m[1].trim() }); }
     });
     child.stderr.on("data", (d) => { err += d.toString(); });
     child.on("error", reject);
@@ -109,8 +125,22 @@ async function startServer(setupScript = "", attempt = 0) {
   }
 }
 
-function stopServer(srv) {
-  if (srv && srv.child) srv.child.kill();
+// Attend la sortie REELLE de l'enfant AVANT de supprimer son home temporaire
+// -- sur Windows, un rmSync immediatement apres kill() peut echouer
+// (EBUSY/EPERM) si le process n'a pas encore relache ses handles de
+// fichiers sous ce dossier. maxRetries/retryDelay restent un filet de
+// securite supplementaire pour le meme motif, jamais le mecanisme principal.
+async function stopServer(srv) {
+  if (!srv || !srv.child) return;
+  if (srv.child.exitCode === null && srv.child.signalCode === null) {
+    await new Promise((resolve) => {
+      srv.child.once("exit", resolve);
+      srv.child.kill();
+    });
+  }
+  if (srv.home) {
+    fs.rmSync(srv.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 const HEADERS = (srv) => ({ Host: `localhost:${srv.port}`, Origin: `http://localhost:${srv.port}`, Cookie: srv.cookie });
@@ -156,7 +186,7 @@ test("1. POST /api/orchestrate rejette un objectif vide (400)", async () => {
     const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "   ", master: "claude" });
     assert.equal(res.status, 400);
     assert.equal(JSON.parse(res.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("2. POST /api/orchestrate rejette un master invalide (400)", async () => {
@@ -165,7 +195,7 @@ test("2. POST /api/orchestrate rejette un master invalide (400)", async () => {
     const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "objectif reel", master: "gpt5" });
     assert.equal(res.status, 400);
     assert.equal(JSON.parse(res.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 2. Verrou "une seule orchestration classique a la fois" : invariant
@@ -195,7 +225,7 @@ test("3. POST /api/orchestrate renvoie 409 si une orchestration est deja en cour
     }, { timeoutMs: 3000, intervalMs: 100 });
     assert.ok(second, "une seconde orchestration doit etre refusee (409) tant que la premiere n'est pas terminee");
     assert.equal(JSON.parse(second.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 3. Agent en pause : verifie AVANT tout appel a checkClaudeAuth/
@@ -214,7 +244,7 @@ test("4. POST /api/orchestrate renvoie 409 si l'agent esclave est en pause, sans
     const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "objectif reel", master: "claude" });
     assert.equal(res.status, 409);
     assert.equal(JSON.parse(res.body).ok, false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 4. Orchestration reussie de bout en bout : plan valide au premier
@@ -247,7 +277,7 @@ test("5. orchestration reussie : le plan, l'execution parallele et le statut fin
     // Le verrou doit etre libere une fois le run reellement termine.
     const after = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "un autre objectif", master: "codex" });
     assert.equal(after.status, 200, "une nouvelle orchestration doit pouvoir demarrer une fois la precedente terminee");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- 5. Echec de planification (sortie du maitre non exploitable) : statut
@@ -269,7 +299,7 @@ test("6. echec de planification : statut 'error' diffuse et le verrou est libere
 
     const after = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "un autre objectif", master: "claude" });
     assert.equal(after.status, 200, "le verrou 'orchestration en cours' doit etre libere apres un echec de planification, jamais bloque indefiniment");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("7. helper_unknown_error Codex : une seule relance bornee permet a l'orchestration de terminer", async () => {
@@ -306,7 +336,7 @@ test("7. helper_unknown_error Codex : une seule relance bornee permet a l'orches
     const review = messages.find((m) => m.type === "review");
     assert.equal(review && review.text, "CODEX_SUBTASK_CALLS=2", "la relance reussie doit effectuer exactement deux appels Codex");
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "error"), false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("8. helper_unknown_error Codex persistant : echec explicite apres exactement une relance, jamais de fallback non sandboxe", async () => {
@@ -340,7 +370,7 @@ test("8. helper_unknown_error Codex persistant : echec explicite apres exactemen
     assert.match(failed.error, /CODEX_ATTEMPT_2/i, "le diagnostic doit provenir du second et dernier appel Codex");
     assert.doesNotMatch(failed.error, /CODEX_ATTEMPT_3/i);
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("9. planification Codex : helper_unknown_error puis succes, exactement deux appels", async () => {
@@ -372,7 +402,7 @@ test("9. planification Codex : helper_unknown_error puis succes, exactement deux
     const review = messages.find((m) => m.type === "review");
     assert.equal(review && review.text, "PLANNING_CODEX_CALLS=2");
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "failed"), false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("10. Codex maitre, revue finale : helper_unknown_error puis succes au second appel", async () => {
@@ -406,7 +436,7 @@ test("10. Codex maitre, revue finale : helper_unknown_error puis succes au secon
     const review = messages.find((m) => m.type === "review");
     assert.equal(review && review.text, "REVIEW_CODEX_CALLS=2", "la revue reussie doit effectuer exactement deux appels Codex");
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "failed"), false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("11. Codex maitre, revue finale persistante : failed, jamais done, exactement deux appels", async () => {
@@ -440,7 +470,7 @@ test("11. Codex maitre, revue finale persistante : failed, jamais done, exacteme
     assert.doesNotMatch(failed.error, /REVIEW_ATTEMPT_3/);
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
     assert.equal(messages.some((m) => m.type === "review"), false, "une revue en echec ne doit pas etre presentee comme une revue fonctionnelle reussie");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 // --- Semantique d'etat Stop-All (correctif : les cartes Claude/Codex
@@ -483,7 +513,7 @@ test("12. arret manuel (Stop-All/Stop) pendant une sous-tache : statut 'stopped'
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
     const stoppedSubtask = messages.find((m) => m.type === "subtask-status" && m.status === "stopped");
     assert.ok(stoppedSubtask, "la sous-tache arretee doit porter le statut 'stopped', jamais 'error' (voir public/app.js:setSubtaskStatus)");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("13. vraie erreur technique (jamais stoppedByUser) pendant une sous-tache : statut 'error' inchange, jamais 'stopped'", async () => {
@@ -510,7 +540,7 @@ test("13. vraie erreur technique (jamais stoppedByUser) pendant une sous-tache :
     assert.ok(errorMsg, `une vraie erreur technique doit toujours produire 'error', messages recus:\n${JSON.stringify(messages)}`);
     assert.match(errorMsg.error, /GENUINE_CLI_CRASH/);
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "stopped"), false, "une vraie erreur ne doit jamais etre presentee comme un arret volontaire");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("14. arret partiel : Claude arrete manuellement, Codex en vraie erreur -> statut global 'error' (fail-closed), jamais 'stopped'", async () => {
@@ -540,7 +570,7 @@ test("14. arret partiel : Claude arrete manuellement, Codex en vraie erreur -> s
       "une vraie erreur sur UN SEUL des deux agents doit l'emporter sur l'arret volontaire de l'autre -- jamais un faux 'stopped' global (meme principe fail-closed que teamService.stopAll)"
     );
     assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
 
 test("15. etat final de l'orchestration apres un arret manuel pendant la revue finale : 'stopped', jamais 'failed' ni 'done', verrou libere", async () => {
@@ -573,5 +603,5 @@ test("15. etat final de l'orchestration apres un arret manuel pendant la revue f
     // Le verrou doit etre libere : une nouvelle orchestration peut demarrer.
     const after = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "un autre objectif", master: "codex" });
     assert.equal(after.status, 200, "le verrou 'orchestration en cours' doit etre libere apres un arret manuel, jamais bloque indefiniment");
-  } finally { stopServer(srv); }
+  } finally { await stopServer(srv); }
 });
