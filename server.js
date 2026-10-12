@@ -2049,6 +2049,11 @@ const TEAM_ERROR_STATUS = {
   // requete (jamais 4xx "malforme"), juste pas le bon moment -- meme
   // famille que PROVIDER_UNAVAILABLE/TEAM_ALREADY_RUNNING ci-dessous.
   ANALYSIS_STOPPED: 409,
+  // Une analyse est deja en cours pour ce projet (verrou serveur par
+  // projectId, voir orchestrator/teamService.js:analyze()) -- meme famille
+  // que PROVIDER_UNAVAILABLE/TEAM_ALREADY_RUNNING ci-dessous, jamais un
+  // 4xx "requete malformee".
+  TEAM_ANALYSIS_IN_PROGRESS: 409,
   INVALID_PLAN: 422,
   PROPOSAL_NOT_FOUND: 409,
   TEAM_ALREADY_RUNNING: 409,

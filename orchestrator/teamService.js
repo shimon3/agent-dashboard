@@ -310,6 +310,14 @@ function createTeamService(deps) {
   // qui appartiennent au projet COURANT parmi l'historique persiste.
   let state = persistence.defaultState();
   const proposalsByProject = new Map(); // projectId -> { proposalId, projectId, goal, createdAt, value }
+  // Verrou autoritaire par projet (cote serveur, donc valable entre
+  // plusieurs onglets/fenetres du meme serveur -- un verrou uniquement
+  // cote navigateur ne protege qu'un seul onglet) : analyze() n'a sinon
+  // aucune protection contre deux appels concurrents qui ecraseraient
+  // silencieusement proposalsByProject.set(projectId, ...) l'un apres
+  // l'autre (voir diagnostic Correctif 2). Ephemere comme
+  // proposalsByProject, jamais persiste.
+  const analysisInProgressByProject = new Set();
 
   // HIST-V1B2B : active la retention par bucket en continu AVANT que init()
   // ne puisse jamais s'executer (voir HIST-V1B2 FINAL DESIGN section 4) — il
@@ -894,60 +902,80 @@ function createTeamService(deps) {
     }
 
     const projectId = projectIdFor(dir);
-    const goalTrimmed = goal.trim();
-    const prompt = buildAnalyzePrompt(goalTrimmed, maxAgents);
 
-    const res = await dispatcher.schedule(plannerProvider, "team-planner", () => runOnce(plannerProvider, prompt, "Read", false, { cwd: captured.context.root }), {
-      priority: "NORMAL",
-    });
-
-    // Un arret volontaire (Stop-All/Stop) n'est JAMAIS un plan invalide —
-    // meme principe que runOrchestration() (voir server.js, correctif
-    // Stop-All). Fail-closed : seul res.stoppedByUser === true (strict)
-    // declenche cette branche ; absent, false ou ambigu retombe INCHANGE
-    // sur la classification existante (authError puis validateTeamProposal)
-    // juste en dessous. dispatcher.schedule a deja libere son slot avant de
-    // resoudre cette promesse (voir pump() dans dispatcher.js) : rien a
-    // nettoyer ici, exactement comme pour les autres throw de cette fonction.
-    if (res.stoppedByUser === true) {
-      decisions.logEvent(null, "analysis_stopped", { requestId, projectId });
-      throw apiError("ANALYSIS_STOPPED", "Analyse interrompue : arret demande par l'utilisateur.");
+    // Verrou autoritaire par projet (voir analysisInProgressByProject plus
+    // haut) : verification puis acquisition STRICTEMENT synchrones, aucun
+    // await entre les deux -- sinon deux appels concurrents pourraient
+    // tous les deux lire "libre" avant que l'un des deux ne pose le
+    // verrou (TOCTOU). Englobe tout le reste (dispatcher.schedule,
+    // validation, stockage de la proposition, broadcast) dans un
+    // try/finally : le verrou est leve dans TOUS les cas (succes,
+    // INVALID_PLAN, PROVIDER_UNAVAILABLE, ANALYSIS_STOPPED, ou toute
+    // exception imprevue), jamais seulement sur le chemin de succes --
+    // une analyse suivante (meme projet) doit toujours pouvoir demarrer
+    // immediatement apres, quelle que soit l'issue de celle-ci.
+    if (analysisInProgressByProject.has(projectId)) {
+      throw apiError("TEAM_ANALYSIS_IN_PROGRESS", "Une analyse est deja en cours pour ce projet.");
     }
+    analysisInProgressByProject.add(projectId);
+    try {
+      const goalTrimmed = goal.trim();
+      const prompt = buildAnalyzePrompt(goalTrimmed, maxAgents);
 
-    const authError = detectAuthError(plannerProvider, providerResultText(res));
-    if (authError) throw apiError("PROVIDER_UNAVAILABLE", authError);
+      const res = await dispatcher.schedule(plannerProvider, "team-planner", () => runOnce(plannerProvider, prompt, "Read", false, { cwd: captured.context.root }), {
+        priority: "NORMAL",
+      });
 
-    const validated = planValidator.validateTeamProposal(res.output, { maxAgents });
-    if (!validated.ok) {
-      // HIST-V1B1 : aucun run n'existe encore a ce stade (start() n'a pas
-      // ete appele) — projectId est deja connu (calcule ci-dessus), donc
-      // journalise explicitement dans le payload plutot que perdu (voir
+      // Un arret volontaire (Stop-All/Stop) n'est JAMAIS un plan invalide —
+      // meme principe que runOrchestration() (voir server.js, correctif
+      // Stop-All). Fail-closed : seul res.stoppedByUser === true (strict)
+      // declenche cette branche ; absent, false ou ambigu retombe INCHANGE
+      // sur la classification existante (authError puis validateTeamProposal)
+      // juste en dessous. dispatcher.schedule a deja libere son slot avant de
+      // resoudre cette promesse (voir pump() dans dispatcher.js) : rien a
+      // nettoyer ici, exactement comme pour les autres throw de cette fonction.
+      if (res.stoppedByUser === true) {
+        decisions.logEvent(null, "analysis_stopped", { requestId, projectId });
+        throw apiError("ANALYSIS_STOPPED", "Analyse interrompue : arret demande par l'utilisateur.");
+      }
+
+      const authError = detectAuthError(plannerProvider, providerResultText(res));
+      if (authError) throw apiError("PROVIDER_UNAVAILABLE", authError);
+
+      const validated = planValidator.validateTeamProposal(res.output, { maxAgents });
+      if (!validated.ok) {
+        // HIST-V1B1 : aucun run n'existe encore a ce stade (start() n'a pas
+        // ete appele) — projectId est deja connu (calcule ci-dessus), donc
+        // journalise explicitement dans le payload plutot que perdu (voir
+        // orchestrator/eventAttribution.js, PROJECT_SCOPED_WITHOUT_RUN).
+        decisions.logEvent(null, "plan_rejected", { requestId, reason: validated.error, projectId });
+        throw apiError("INVALID_PLAN", validated.error);
+      }
+
+      const proposalId = crypto.randomUUID();
+      proposalsByProject.set(projectId, {
+        proposalId,
+        projectId,
+        goal: goalTrimmed,
+        createdAt: new Date().toISOString(),
+        value: validated.value,
+      });
+
+      // HIST-V1B1 : aucun run n'existe encore (analyze() ne fait que produire
+      // une proposition) — projectId deja connu, transmis explicitement (voir
       // orchestrator/eventAttribution.js, PROJECT_SCOPED_WITHOUT_RUN).
-      decisions.logEvent(null, "plan_rejected", { requestId, reason: validated.error, projectId });
-      throw apiError("INVALID_PLAN", validated.error);
+      decisions.logDecision(
+        null,
+        `Analyse terminee : complexite=${validated.value.complexity}, ${validated.value.agents.length} agent(s) propose(s), ${validated.value.tasks.length} tache(s).`,
+        "team_analysis",
+        { projectId }
+      );
+      broadcast({ type: "team-proposal", proposalId, proposal: validated.value, requestId });
+
+      return { proposalId, projectId, requestId, proposal: validated.value };
+    } finally {
+      analysisInProgressByProject.delete(projectId);
     }
-
-    const proposalId = crypto.randomUUID();
-    proposalsByProject.set(projectId, {
-      proposalId,
-      projectId,
-      goal: goalTrimmed,
-      createdAt: new Date().toISOString(),
-      value: validated.value,
-    });
-
-    // HIST-V1B1 : aucun run n'existe encore (analyze() ne fait que produire
-    // une proposition) — projectId deja connu, transmis explicitement (voir
-    // orchestrator/eventAttribution.js, PROJECT_SCOPED_WITHOUT_RUN).
-    decisions.logDecision(
-      null,
-      `Analyse terminee : complexite=${validated.value.complexity}, ${validated.value.agents.length} agent(s) propose(s), ${validated.value.tasks.length} tache(s).`,
-      "team_analysis",
-      { projectId }
-    );
-    broadcast({ type: "team-proposal", proposalId, proposal: validated.value, requestId });
-
-    return { proposalId, projectId, requestId, proposal: validated.value };
   }
 
   // --- Edition d'une proposition avant lancement (retirer un agent, changer

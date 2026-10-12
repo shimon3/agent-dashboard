@@ -1991,6 +1991,17 @@ let teamConfig = { roles: [], providers: ["claude", "codex"] };
 // scroll une fois le marquage fait (dedup HTTP+WS, et pas de re-scroll
 // sur une simple edition de la meme proposition).
 let lastRenderedProposalId = null;
+// Vrai pendant toute la duree de l'appel /api/team/analyze lance par CET
+// onglet (voir le handler de clic de teamAnalyzeBtn). Comble le trou de
+// renderTeamState() : celle-ci ne desactive teamAnalyzeBtn que via
+// run.status (planning/executing), or analyze() ne cree aucun run tant que
+// /api/team/start n'a pas ete appele -- sans ce flag, tout rafraichissement
+// (navigation, evenement WS team-status/task-update/agent-update/decision/
+// stop-all) reactiverait prematurement le bouton pendant que l'analyse de
+// CET onglet tourne encore. Ne protege que cet onglet : la protection
+// reelle entre onglets/fenetres est le verrou serveur (voir
+// orchestrator/teamService.js, TEAM_ANALYSIS_IN_PROGRESS).
+let teamAnalysisInFlight = false;
 
 async function loadTeamConfig() {
   try {
@@ -2244,6 +2255,7 @@ teamAnalyzeBtn.addEventListener("click", async () => {
   const goal = teamGoalInputEl.value.trim();
   if (!goal) return;
   teamAnalyzeBtn.disabled = true;
+  teamAnalysisInFlight = true;
   teamProposalSection.hidden = true;
   try {
     const res = await fetch("/api/team/analyze", {
@@ -2270,6 +2282,7 @@ teamAnalyzeBtn.addEventListener("click", async () => {
   } catch (err) {
     showError(t("errors.serverConnection"));
   } finally {
+    teamAnalysisInFlight = false;
     // Ne reactive jamais un envoi qui doit rester bloque (run devenu actif
     // entre-temps) — voir isComposerLocked().
     teamAnalyzeBtn.disabled = isComposerLocked();
@@ -3070,7 +3083,12 @@ function renderTeamState(state) {
   // qu'on ne pourrait de toute facon pas lancer. Memes statuts EXACTS que
   // ACTIVE_RUN_STATUSES cote serveur — jamais une regle inventee ici.
   const runLocksComposer = hasRun && ["planning", "executing"].includes(run.status);
-  teamAnalyzeBtn.disabled = runLocksComposer;
+  // teamAnalysisInFlight (voir sa declaration) : analyze() ne cree aucun
+  // run, donc runLocksComposer seul ne protege pas une analyse de CET
+  // onglet encore en vol au moment d'un rafraichissement (navigation,
+  // evenement WS) -- jamais une reactivation prematuree du bouton pendant
+  // que l'envoi en cours n'est pas termine.
+  teamAnalyzeBtn.disabled = runLocksComposer || teamAnalysisInFlight;
   composerLockedHint.hidden = !runLocksComposer;
 
   renderTeamMetrics(state);
