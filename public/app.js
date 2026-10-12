@@ -1983,6 +1983,14 @@ function normalizeProjectPathClient(dir) {
 let plannerProvider = "claude";
 let currentProposal = null; // { proposalId, proposal }
 let teamConfig = { roles: [], providers: ["claude", "codex"] };
+// Auto-scroll vers la proposition (voir renderTeamProposal) : marque
+// UNIQUEMENT quand un scroll a reellement eu lieu (jamais sur un
+// simple changement de page) -- une notification restante (HTTP ou
+// WS) pour ce meme proposalId peut donc encore scroller plus tard si
+// l'utilisateur revient sur Equipe entre-temps, sans jamais doubler le
+// scroll une fois le marquage fait (dedup HTTP+WS, et pas de re-scroll
+// sur une simple edition de la meme proposition).
+let lastRenderedProposalId = null;
 
 async function loadTeamConfig() {
   try {
@@ -2352,6 +2360,18 @@ function renderTeamProposal(proposalId, proposal) {
     teamProposalAgents.appendChild(row);
   });
   teamProposalSection.hidden = false;
+
+  // Scroll auto vers la proposition (voir diagnostic : elle apparait
+  // structurellement sous "Activite recente", hors zone visible sur la
+  // plupart des resolutions). Ne scroll QUE si la page Equipe est
+  // reellement affichee (jamais pendant que l'utilisateur consulte une
+  // autre page) ET seulement une fois par proposalId (dedup HTTP+WS +
+  // pas de re-scroll a chaque edition de la meme proposition) -- voir
+  // lastRenderedProposalId ci-dessus.
+  if (proposalId !== lastRenderedProposalId && !modeViews.team.hidden) {
+    teamProposalSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    lastRenderedProposalId = proposalId;
+  }
 }
 
 async function editProposalRequest(agentId, patch) {
