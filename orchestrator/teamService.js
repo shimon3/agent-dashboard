@@ -434,6 +434,33 @@ function createTeamService(deps) {
     );
 
     const reconciled = taskManager.reconcileAfterRestart(state.tasks);
+    // P1.5D (sous-etape 4) : reconcileAfterRestart (pur, ne recoit jamais
+    // les agents) force la TACHE en "failed" mais ne peut structurellement
+    // pas toucher l'agent qui l'executait -- sans ce rattrapage, cet agent
+    // reste affiche "working" avec currentTaskId pointant vers une tache
+    // desormais terminale (fantome), y compris quand le run ne conclut/
+    // n'escalade pas immediatement (une AUTRE tache du run encore non
+    // terminee, voir l'audit). Seul l'agent qui avait REELLEMENT cette
+    // tache en cours est touche (currentTaskId === taskId, jamais un agent
+    // deja reassigne ou dont le pointeur ne correspond plus) -- jamais
+    // task.assignedAgentId, qui reste l'historique d'affectation, jamais
+    // reecrit ici. "error" (pas "stopped", reserve a un arret delibere,
+    // voir agentModel.disableAgent) : meme convention que CHAQUE autre site
+    // du code ou une tache bascule "failed" pendant l'execution normale
+    // (executeTask/blockTaskForReason/handleCherryPickFailure posent tous
+    // agent.status="error" au meme moment). Avant toute
+    // finalisation/escalade (voir finalizeStartupReconciliation plus bas),
+    // et identique que deferFinalization soit vrai ou faux : cette
+    // correction est synchrone, sans dependance Git, jamais a differer
+    // comme le recovery P1.5D-3.
+    for (const taskId of reconciled) {
+      const task = findTask(taskId);
+      const agent = task && findAgent(task.assignedAgentId);
+      if (agent && agent.currentTaskId === taskId) {
+        agent.status = "error";
+        agent.currentTaskId = null;
+      }
+    }
     // P1.5C2 — section 15 : une integration retrouvee "integrating" au
     // demarrage n'a JAMAIS son cherry-pick repris aveuglement ici (l'etat
     // reel du depot principal a l'instant du crash n'est pas verifie a CE
