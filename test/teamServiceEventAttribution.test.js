@@ -95,6 +95,12 @@ function baseDeps(overrides = {}) {
     logDebug: () => {},
     stateFile: tempStateFile(),
     dispatcherRetryIntervalMs: 10,
+    // Isole createWorktree/removeWorktree/... du VRAI ~/.agent-dashboard :
+    // sans ca, worktreeService.js retombe sur defaultWorktreesRoot()
+    // (os.homedir()/.agent-dashboard/worktrees) des que le vrai module est
+    // injecte (voir hangingWorktreeService ci-dessous, qui spread le vrai
+    // worktreeService) — meme convention que les autres fichiers de test.
+    worktreesRoot: tempDir("hist-v1b1-worktrees-"),
     worktreeService: makeFakeWorktreeService(),
     ...overrides,
   };
