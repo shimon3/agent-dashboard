@@ -34,6 +34,7 @@ const processTree = require("./orchestrator/processTree");
 const { createExecutionOwnershipController } = require("./orchestrator/executionOwnership");
 const vmRunnerBridge = require("./orchestrator/vmRunnerBridge");
 const { createExecutionBackend } = require("./orchestrator/executionBackend");
+const shutdownDiagnostics = require("./orchestrator/shutdownDiagnostics");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -2594,6 +2595,10 @@ function wireWebShutdownSignals() {
     quit: () => process.exit(fatalObserved ? 1 : 0),
     deadlineMs: 5000,
     logDebug,
+    // SHUTDOWN-P1 : meme marqueur que le coordinateur Electron (main.js) —
+    // consomme et affiche en console au PROCHAIN demarrage de ce mode
+    // web/CLI, voir plus bas juste avant wireWebShutdownSignals().
+    persistShutdownDiagnostic: (payload) => shutdownDiagnostics.recordUnresolvedShutdown(payload),
   });
   const onShutdownSignal = (signal) => {
     logDebug("info", `SEC-P0.7C: signal ${signal} recu (mode web/CLI) — arret verifie en cours.`);
@@ -2668,6 +2673,35 @@ function wireWebShutdownSignals() {
 }
 if (require.main === module) {
   wireWebShutdownSignals();
+  // SHUTDOWN-P1 (correctif revue, defaut non bloquant #2) : consomme
+  // SEULEMENT une fois que CE process a reellement reussi a demarrer
+  // (serverReady resolu) — jamais avant, et JAMAIS si serverReady echoue
+  // (ex: EADDRINUSE, une autre instance detient deja le port). Dans ce
+  // dernier cas, ce process n'est pas la "vraie" instance utilisateur : le
+  // marqueur doit rester intact pour une instance qui demarrera reellement
+  // ensuite — consommer ici, avant meme de savoir si .listen() va reussir,
+  // privait a tort cette instance (vouee a l'echec) de l'avertissement
+  // destine a la bonne. L'echec lui-meme reste journalise par le .catch()
+  // deja pose sur serverReady plus haut dans ce fichier ; rien de plus a
+  // faire ici dans ce cas.
+  serverReady
+    .then(() => {
+      const pendingShutdownWarning = shutdownDiagnostics.consumePendingShutdownWarning({ logDebug });
+      if (pendingShutdownWarning) {
+        const providers = pendingShutdownWarning.unresolvedProviders.length
+          ? pendingShutdownWarning.unresolvedProviders.join(", ")
+          : null;
+        console.warn(
+          providers
+            ? `Agent Dashboard : la derniere fermeture n'a pas pu confirmer l'arret de : ${providers}. Verifiez le Gestionnaire des taches si necessaire.`
+            : `Agent Dashboard : la derniere fermeture n'a pas pu confirmer l'arret complet des agents (${pendingShutdownWarning.reasonCode}). Verifiez le Gestionnaire des taches si necessaire.`
+        );
+      }
+    })
+    .catch(() => {
+      // Deja journalise par le .catch() existant sur serverReady — ne
+      // JAMAIS consommer le marqueur ici.
+    });
 }
 
 // BETA TRUST PASS D : `busy` exporte tel quel (meme reference d'objet, zero

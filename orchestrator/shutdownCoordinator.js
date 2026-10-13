@@ -42,6 +42,14 @@ function createShutdownCoordinator({
   deadlineMs = 5000,
   serverCloseFallbackMs = 2000,
   logDebug = () => {},
+  // SHUTDOWN-P1 : callback optionnel, appele UNIQUEMENT sur une branche non
+  // confirmee (delai atteint, erreur de stopAllChildren, ou ownership
+  // restee non resolue) — jamais sur le chemin propre. Par defaut un no-op
+  // (comportement strictement inchange pour tout appelant qui ne le fournit
+  // pas, y compris les tests existants). N'elargit jamais l'autorite de
+  // terminaison ni ne change le delai : un simple enregistrement, voir
+  // orchestrator/shutdownDiagnostics.js.
+  persistShutdownDiagnostic = () => {},
   now = Date.now,
 }) {
   let isQuitting = false;
@@ -74,13 +82,32 @@ function createShutdownCoordinator({
     }
     const elapsedMs = now() - startedAt;
 
+    // SHUTDOWN-P1 : la persistance du marqueur est volontairement protegee
+    // par son propre try/catch, separe de la logique d'arret elle-meme — un
+    // disque plein/en lecture seule ne doit jamais faire echouer ni
+    // retarder la fermeture reelle de l'application, seulement priver
+    // l'utilisateur de l'avertissement au prochain lancement.
+    function safePersist(payload) {
+      try {
+        persistShutdownDiagnostic(payload);
+      } catch (err) {
+        logDebug("error", `SHUTDOWN-P1: echec de l'enregistrement du diagnostic de fermeture (${err.message}) — n'affecte pas l'arret en cours.`);
+      }
+    }
+
     if (stopAllError) {
       logDebug("error", `SEC-P0.7C: arret Electron — Stop-All verifie a echoue (${stopAllError.message}) apres ${elapsedMs}ms. Fermeture poursuivie sans elargir l'autorite de terminaison (jamais de repli PID/nom).`);
+      safePersist({ reasonCode: "stopAllChildren_error", unresolvedProviders: [], deadlineMs, elapsedMs });
     } else if (deadlineHit) {
       logDebug(
         "error",
         `SEC-P0.7C: arret Electron — delai borne (${deadlineMs}ms) atteint avant la fin du Stop-All verifie. Fermeture poursuivie SANS elargir l'autorite de terminaison (jamais taskkill/Stop-Process/WMIC/PID/nom) ; toute ownership encore non resolue reste diagnostiquement visible via l'etat de l'application (executionOwnership), pas via un mecanisme de secours.`
       );
+      // Ni stopAllChildren() ni ce coordinateur ne savent encore, a cet
+      // instant precis, lesquels des providers etaient en cause — jamais
+      // invente : la liste reste vide, seul le fait du depassement est
+      // enregistre.
+      safePersist({ reasonCode: "deadline_exceeded", unresolvedProviders: [], deadlineMs, elapsedMs });
     } else {
       const unresolved = summarizeUnresolved(result);
       if (unresolved.length) {
@@ -88,6 +115,12 @@ function createShutdownCoordinator({
           "error",
           `SEC-P0.7C: arret Electron — Stop-All verifie termine en ${elapsedMs}ms, mais ownership non resolue pour : ${unresolved.join(", ")}. Le(s) processus peuvent rester actifs ; aucun repli PID/nom n'est jamais tente. Une verification manuelle peut etre necessaire.`
         );
+        const unresolvedProviders = [
+          ...(result?.ownershipLost || []),
+          ...(result?.unconfirmed || []),
+          ...(result?.pending || []),
+        ];
+        safePersist({ reasonCode: "unresolved_ownership", unresolvedProviders, deadlineMs, elapsedMs });
       } else {
         logDebug("info", `SEC-P0.7C: arret Electron — Stop-All verifie termine en ${elapsedMs}ms, toutes les executions trackees confirmees arretees.`);
       }

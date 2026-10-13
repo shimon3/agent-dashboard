@@ -6,6 +6,7 @@
 const { app, BrowserWindow, shell, dialog, ipcMain } = require("electron");
 const path = require("path");
 const { createShutdownCoordinator } = require("./orchestrator/shutdownCoordinator");
+const shutdownDiagnostics = require("./orchestrator/shutdownDiagnostics");
 
 // SEC-P1.6 : empeche plusieurs instances concurrentes d'Agent Dashboard —
 // sans ca, un second double-clic sur l'EXE pendant que l'app tourne deja
@@ -63,6 +64,12 @@ if (!gotSingleInstanceLock) {
         console.error(message);
       }
     },
+    // SHUTDOWN-P1 : enregistre un marqueur local non sensible UNIQUEMENT
+    // quand l'arret n'a pas pu etre confirme (voir shutdownCoordinator.js) —
+    // consomme et affiche au PROCHAIN lancement, voir app.whenReady()
+    // ci-dessous. N'elargit jamais l'autorite de terminaison, ne change pas
+    // le delai.
+    persistShutdownDiagnostic: (payload) => shutdownDiagnostics.recordUnresolvedShutdown(payload),
   });
 
   // BETA TRUST PASS B : filet de securite pour toute exception/rejet non
@@ -180,6 +187,27 @@ if (!gotSingleInstanceLock) {
     return result.filePaths[0];
   });
 
+  // SHUTDOWN-P1 : traduit le marqueur minimal (voir shutdownDiagnostics.js)
+  // en une phrase comprehensible, sans jamais exposer les tags internes
+  // (reasonCode) ni inventer un detail qu'on ne connait pas reellement
+  // (unresolvedProviders reste vide pour deadline_exceeded/
+  // stopAllChildren_error — voir shutdownCoordinator.js). Texte simple
+  // codee en dur, meme precedent que dialog.showErrorBox plus bas dans ce
+  // fichier (aucun dialogue natif de cette app ne passe par public/i18n.js,
+  // qui ne sert que l'UI web dans le renderer).
+  function formatShutdownWarningMessage(marker) {
+    const providers = marker.unresolvedProviders.length ? marker.unresolvedProviders.join(", ") : null;
+    let lead;
+    if (marker.reasonCode === "unresolved_ownership" && providers) {
+      lead = `La dernière fermeture n'a pas pu confirmer l'arrêt de : ${providers}.`;
+    } else if (marker.reasonCode === "stopAllChildren_error") {
+      lead = "La dernière fermeture a rencontré une erreur avant de pouvoir confirmer l'arrêt complet des agents.";
+    } else {
+      lead = "La dernière fermeture a dépassé son délai de sécurité avant de pouvoir confirmer l'arrêt complet des agents.";
+    }
+    return `${lead}\n\nSi un processus Claude ou Codex semble toujours actif, vérifiez le Gestionnaire des tâches Windows.`;
+  }
+
   app.whenReady().then(() => {
     localServer = require("./server"); // demarre le serveur local (voir server.js)
     localServer.serverReady.then(async () => {
@@ -196,6 +224,32 @@ if (!gotSingleInstanceLock) {
         secure: false,
         expirationDate: authority.expiresAt / 1000,
       });
+      // SHUTDOWN-P1 (correctif revue, defaut non bloquant #2) : consomme
+      // SEULEMENT maintenant que CETTE instance Electron a reellement
+      // reussi a demarrer son serveur local (serverReady resolu) — jamais
+      // avant require("./server"), jamais si serverReady echoue (voir le
+      // .catch() ci-dessous, ex: port deja detenu par une autre instance ou
+      // le mode web/CLI). Dans ce dernier cas, cette instance n'est pas la
+      // "vraie" instance utilisateur : le marqueur doit rester intact pour
+      // une instance qui demarrera reellement ensuite. Affiche AVANT
+      // l'ouverture de la fenetre, pour rester visible au tout debut du
+      // lancement reussi.
+      const pendingShutdownWarning = shutdownDiagnostics.consumePendingShutdownWarning({
+        logDebug: (level, message) => {
+          try {
+            localServer.logDebug(level, message);
+          } catch {
+            console.error(message);
+          }
+        },
+      });
+      if (pendingShutdownWarning) {
+        dialog.showMessageBoxSync(null, {
+          type: "warning",
+          title: "Agent Dashboard",
+          message: formatShutdownWarningMessage(pendingShutdownWarning),
+        });
+      }
       await createWindow(port);
     }).catch(() => {
       dialog.showErrorBox("Agent Dashboard", "Impossible de démarrer la session locale sécurisée.");

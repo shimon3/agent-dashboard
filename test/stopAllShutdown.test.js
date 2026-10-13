@@ -606,12 +606,14 @@ test(
     const logs = [];
     const { quit, calls: quitCalls } = makeFakeQuit();
     const { closeServer, calls: closeCalls } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
     const coordinator = createShutdownCoordinator({
       stopAllChildren: () => service.stopAll({ requestId: "electron-quit-K" }),
       closeServer,
       quit,
       deadlineMs: 5000,
       logDebug: (level, msg) => logs.push({ level, msg }),
+      persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
     });
 
     let prevented = false;
@@ -623,6 +625,9 @@ test(
     assert.equal(quitCalls.length, 1, "quit() doit etre appele exactement une fois");
     assert.equal(closeCalls.length, 1, "le serveur doit etre ferme exactement une fois, APRES le Stop-All verifie");
     assert.ok(logs.some((l) => /confirmees arretees/.test(l.msg)), "doit journaliser un succes verifie");
+    // SHUTDOWN-P1 : chemin propre -> jamais de marqueur de diagnostic ecrit
+    // (non-regression du comportement de fermeture rapide deja valide).
+    assert.deepEqual(shutdownDiagnosticCalls, [], "le chemin propre ne doit jamais ecrire de marqueur de fermeture non confirmee");
     await p;
   }
 );
@@ -685,12 +690,14 @@ test(
     const logs = [];
     const { quit, calls: quitCalls } = makeFakeQuit();
     const { closeServer } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
     const coordinator = createShutdownCoordinator({
       stopAllChildren: () => service.stopAll({ requestId: "electron-quit-M" }),
       closeServer,
       quit,
       deadlineMs: 300, // volontairement plus court que la sequence de retry forcee
       logDebug: (level, msg) => logs.push({ level, msg }),
+      persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
     });
     const t0 = Date.now();
     coordinator.handleBeforeQuit({ preventDefault: () => {} });
@@ -702,10 +709,84 @@ test(
     assert.ok(elapsed < 3000, `le delai borne doit empecher un blocage prolonge (elapsed=${elapsed}ms)`);
     assert.ok(logs.some((l) => /delai borne/.test(l.msg)), "doit journaliser que le delai a ete atteint, jamais un faux succes");
     assert.ok(!logs.some((l) => /confirmees arretees/.test(l.msg)), "jamais de confirmation de terminaison alors que le delai a coupe court");
+    // SHUTDOWN-P1 : le marqueur doit etre ecrit exactement une fois, avec le
+    // reasonCode du delai — jamais de providers inventes (on ne sait pas
+    // encore lesquels a cet instant, voir shutdownCoordinator.js).
+    assert.equal(shutdownDiagnosticCalls.length, 1, "le marqueur doit etre ecrit exactement une fois sur la branche delai atteint");
+    assert.equal(shutdownDiagnosticCalls[0].reasonCode, "deadline_exceeded");
+    assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, []);
+    assert.equal(shutdownDiagnosticCalls[0].deadlineMs, 300);
 
     await Promise.race([p, sleep(500)]);
   }
 );
+
+test(
+  "M2. Electron shutdown : ownership non resolue mais resolue AVANT le delai global (pas deadlineHit) -> marqueur avec les providers reels",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { service, ctrl } = makeStopAllHarness({ retryDelaysMs: [30, 30, 30] });
+    const p = ctrl.startExecution("claude", process.execPath, DIRECT_LONG_RUNNING_ARGS);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootPid = ctrl.getExecution("claude").rootPid;
+    const ownershipId = ctrl.getExecution("claude").ownershipId;
+    trackExactFixture(rootPid, { ownershipId, label: "test M2 racine STOP_TIMEOUT force (resolu avant le delai)" });
+
+    const original = processTree.stopTracked;
+    processTree.stopTracked = async (id) => ({ ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId: id, message: "reviewer-forced-slow" });
+
+    const logs = [];
+    const { quit, calls: quitCalls } = makeFakeQuit();
+    const { closeServer } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
+    const coordinator = createShutdownCoordinator({
+      stopAllChildren: () => service.stopAll({ requestId: "electron-quit-M2" }),
+      closeServer,
+      quit,
+      // Delai global LARGE (reel) : la sequence de retry forcee (3 x 30ms +
+      // 4 appels stopTracked quasi instantanes car mockes) se termine bien
+      // avant lui -> cette branche n'est JAMAIS deadlineHit, c'est bien
+      // "unresolved_ownership" qui doit se declencher.
+      deadlineMs: 5000,
+      logDebug: (level, msg) => logs.push({ level, msg }),
+      persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+    });
+    coordinator.handleBeforeQuit({ preventDefault: () => {} });
+    await coordinator.waitForShutdown();
+
+    processTree.stopTracked = original;
+    assert.equal(quitCalls.length, 1);
+    assert.ok(!logs.some((l) => /delai borne/.test(l.msg)), "ne doit jamais etre confondu avec la branche deadlineHit");
+    assert.ok(logs.some((l) => /ownership non resolue/.test(l.msg)));
+    assert.equal(shutdownDiagnosticCalls.length, 1);
+    assert.equal(shutdownDiagnosticCalls[0].reasonCode, "unresolved_ownership");
+    assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, ["claude"], "les providers reellement connus doivent apparaitre, jamais une liste vide par defaut ici");
+
+    await Promise.race([p, sleep(500)]);
+  }
+);
+
+test("M3. Electron shutdown : stopAllChildren() rejette -> marqueur reasonCode stopAllChildren_error, jamais de providers inventes", async () => {
+  const logs = [];
+  const { quit, calls: quitCalls } = makeFakeQuit();
+  const { closeServer } = makeFakeCloseServer();
+  const shutdownDiagnosticCalls = [];
+  const coordinator = createShutdownCoordinator({
+    stopAllChildren: () => Promise.reject(new Error("boom-test-only")),
+    closeServer,
+    quit,
+    deadlineMs: 5000,
+    logDebug: (level, msg) => logs.push({ level, msg }),
+    persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+  });
+  coordinator.handleBeforeQuit({ preventDefault: () => {} });
+  await coordinator.waitForShutdown();
+
+  assert.equal(quitCalls.length, 1, "la fermeture doit quand meme aboutir malgre l'erreur");
+  assert.equal(shutdownDiagnosticCalls.length, 1);
+  assert.equal(shutdownDiagnosticCalls[0].reasonCode, "stopAllChildren_error");
+  assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, []);
+});
 
 test("N. Electron before-quit reentrant : aucune boucle recursive, une seule sequence d'arret reellement executee", async () => {
   let stopAllCalls = 0;
