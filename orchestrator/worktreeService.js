@@ -292,9 +292,34 @@ function ensureRoot(root) {
 //     segment intermediaire qui aurait ete remplace par un symlink/jonction
 //     Windows pointant hors de la racine, meme si la partie qui n'existe pas
 //     encore semble textuellement correcte.
-function isPathContained(realRoot, targetPath) {
+//
+// `root` (forme BRUTE recue par ensureRoot) est fourni en plus de `realRoot`
+// (sa forme REELLE, deja verifiee identique par l'OS via realpathOrSelf()
+// dans ensureRoot) uniquement pour neutraliser un alias Windows 8.3 (ex.
+// "RUNNER~1" vs "runneradmin") qui peut diverger entre la racine et un
+// chemin cible construit sur cette meme racine avant resolution. La
+// substitution ci-dessous ne remplace JAMAIS un prefixe suppose : elle ne
+// s'applique que si `targetPath`, une fois resolu, correspond EXACTEMENT
+// (caractere pour caractere, avant tout `..`) au `root` BRUT deja prouve
+// equivalent a `realRoot` par ensureRoot() — jamais a une simple ressemblance
+// de prefixe. Tout chemin qui ne matche pas ce prefixe exact (traversal via
+// '..', chemin reellement exterieur, prefixe partiellement ressemblant)
+// continue d'etre compare tel quel contre `resolvedRoot`, sans aucune
+// substitution, donc sans aucun relachement du controle PATH_OUTSIDE_ROOT.
+// Le controle anti-jonction (deuxieme passe) n'est JAMAIS modifie : il
+// continue de s'executer sur le chemin (eventuellement retraduit) et
+// detecte toujours une jonction/symlink intermediaire pointant hors racine.
+function isPathContained(root, realRoot, targetPath) {
   const resolvedRoot = path.resolve(realRoot);
-  const resolvedTarget = path.resolve(targetPath);
+  const resolvedRawRoot = path.resolve(root);
+  let resolvedTarget = path.resolve(targetPath);
+
+  if (resolvedTarget === resolvedRawRoot) {
+    resolvedTarget = resolvedRoot;
+  } else if (resolvedTarget.startsWith(resolvedRawRoot + path.sep)) {
+    resolvedTarget = resolvedRoot + resolvedTarget.slice(resolvedRawRoot.length);
+  }
+
   if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
     return { ok: false, code: "PATH_OUTSIDE_ROOT" };
   }
@@ -317,7 +342,7 @@ function buildWorktreePath({ worktreesRoot, projectId, runId, taskId }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
   const target = path.join(root, projectId, shortId(runId), shortId(taskId));
-  return isPathContained(realRoot, target);
+  return isPathContained(root, realRoot, target);
 }
 
 // --- Creation ----------------------------------------------------------------
@@ -477,7 +502,7 @@ async function inspectWorktree({ projectDir, worktreePath }) {
 async function removeWorktree({ projectDir, worktreePath, worktreesRoot }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
-  const containment = isPathContained(realRoot, worktreePath);
+  const containment = isPathContained(root, realRoot, worktreePath);
   if (!containment.ok) return containment;
   const resolvedTarget = containment.path;
 
@@ -569,7 +594,7 @@ function isValidCommitSha(sha) {
 async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot, skipStatus = false }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
-  const containment = isPathContained(realRoot, worktreePath);
+  const containment = isPathContained(root, realRoot, worktreePath);
   if (!containment.ok) return { ok: false, code: containment.code };
   const resolvedWorktreePath = containment.path;
 
