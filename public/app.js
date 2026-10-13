@@ -806,6 +806,29 @@ function setAuthStatus(agent, status, error, email) {
   const el = document.getElementById(`authStatus-${agent}`);
   const btn = document.getElementById(`authBtn-${agent}`);
   if (!el) return;
+
+  // Le serveur (evenements WebSocket "auth-status", voir
+  // orchestrator/localAuth.js::safeAuthEvent) parle "authenticated"/
+  // "failed"/"timeout"/"started"/"waiting-for-user" ; cette fonction ne
+  // connaissait que "connecting"/"connected"/"error" (vocabulaire du
+  // polling HTTP demarre au clic). Sans cette normalisation,
+  // "authenticated" ET "failed" tombaient dans le "else" generique
+  // ci-dessous : le bouton restait desactive indefiniment, succes comme
+  // echec.
+  if (status === "authenticated") status = "connected";
+  else if (status === "failed" || status === "timeout") status = "error";
+
+  // Garde anti-regression : un evenement non terminal en retard (ex:
+  // "waiting-for-user" d'une tentative deja close) ne doit jamais effacer
+  // un resultat terminal deja affiche. Seul un nouveau clic ("connecting",
+  // voir plus bas) peut faire quitter un etat terminal.
+  if (
+    (status === "started" || status === "waiting-for-user") &&
+    (authState[agent] === "connected" || authState[agent] === "error")
+  ) {
+    return;
+  }
+
   el.classList.remove("connecting", "connected", "error");
   if (status === "connecting") {
     el.textContent = t("providers.connectingHint");
