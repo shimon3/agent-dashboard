@@ -316,7 +316,10 @@ test("7. helper_unknown_error Codex : une seule relance bornee permet a l'orches
       if (provider === "codex") {
         codexAttempts += 1;
         if (codexAttempts === 1) {
-          return { code: 0, output: "Impossible de lancer la commande.", diagnostics: "Failed to create unified exec process: helper_unknown_error: setup refresh had errors" };
+          // SANDBOX-P1 : runOnce calcule desormais lui-meme ce booleen (sur la
+          // sortie du processus, voir server.js) ; le stub doit le fournir
+          // explicitement puisqu'il remplace runOnce entierement.
+          return { code: 0, output: "Impossible de lancer la commande.", diagnostics: "Failed to create unified exec process: helper_unknown_error: setup refresh had errors", sandboxNotWritable: true };
         }
         return { code: 0, output: "Codex a termine apres la relance.", diagnostics: "" };
       }
@@ -352,7 +355,7 @@ test("8. helper_unknown_error Codex persistant : echec explicite apres exactemen
       }
       if (provider === "codex") {
         codexAttempts += 1;
-        return { code: 0, output: "Impossible de lancer la commande.", diagnostics: "CODEX_ATTEMPT_" + codexAttempts + ": helper_unknown_error: setup refresh had errors" };
+        return { code: 0, output: "Impossible de lancer la commande.", diagnostics: "CODEX_ATTEMPT_" + codexAttempts + ": helper_unknown_error: setup refresh had errors", sandboxNotWritable: true };
       }
       return { code: 0, output: "Claude a termine.", diagnostics: "" };
     };
@@ -382,7 +385,7 @@ test("9. planification Codex : helper_unknown_error puis succes, exactement deux
       if (provider === "codex" && prompt.includes("Tu es l'agent MAITRE")) {
         planningAttempts += 1;
         if (planningAttempts === 1) {
-          return { code: 0, output: "Impossible de planifier.", diagnostics: "helper_unknown_error: setup refresh had errors" };
+          return { code: 0, output: "Impossible de planifier.", diagnostics: "helper_unknown_error: setup refresh had errors", sandboxNotWritable: true };
         }
         return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
       }
@@ -419,7 +422,7 @@ test("10. Codex maitre, revue finale : helper_unknown_error puis succes au secon
       if (provider === "codex" && prompt.includes("Inspecte rapidement le dossier")) {
         reviewAttempts += 1;
         if (reviewAttempts === 1) {
-          return { code: 0, output: "Impossible de revoir.", diagnostics: "helper_unknown_error: setup refresh had errors" };
+          return { code: 0, output: "Impossible de revoir.", diagnostics: "helper_unknown_error: setup refresh had errors", sandboxNotWritable: true };
         }
         return { code: 0, output: "REVIEW_CODEX_CALLS=" + reviewAttempts, diagnostics: "" };
       }
@@ -452,7 +455,7 @@ test("11. Codex maitre, revue finale persistante : failed, jamais done, exacteme
       }
       if (provider === "codex" && prompt.includes("Inspecte rapidement le dossier")) {
         reviewAttempts += 1;
-        return { code: 0, output: "Impossible de revoir.", diagnostics: "REVIEW_ATTEMPT_" + reviewAttempts + ": helper_unknown_error: setup refresh had errors" };
+        return { code: 0, output: "Impossible de revoir.", diagnostics: "REVIEW_ATTEMPT_" + reviewAttempts + ": helper_unknown_error: setup refresh had errors", sandboxNotWritable: true };
       }
       return { code: 0, output: "Sous-tache terminee.", diagnostics: "" };
     };

@@ -1136,14 +1136,30 @@ app.post("/api/chat", async (req, res) => {
   // permet a POST .../turns (ci-dessous) de re-sauvegarder ce MEME tour sans
   // jamais creer de doublon (voir teamService.appendConversationTurn).
   const successfulFunctionalOutput = (result.output || "").trim() || "(pas de reponse)";
+  // SANDBOX-P1 : code 0 + pas d'erreur ne suffit plus seul a prouver un
+  // succes quand runOnce a lui-meme signale son repli (result.sandboxNotWritable,
+  // detecte sur la sortie du processus, jamais sur un fichier partage — voir
+  // runOnce). Le texte reel de l'agent reste affiche integralement (jamais
+  // masque), un avertissement explicite s'y ajoute plutot que de le
+  // remplacer. Si le processus a au contraire echoue bruyamment pour la
+  // meme cause (code != 0), le diagnostic existant continue de s'afficher
+  // tel quel ; seul le marqueur `reason` ci-dessous est ajoute, pour que
+  // l'UI puisse le distinguer sans changer le texte deja affiche.
+  const apparentSuccessButSandboxNotWritable =
+    result.sandboxNotWritable && result.code === 0 && !result.error && !result.stoppedByUser && !authError;
   const agentTurn = {
     id: crypto.randomUUID(),
     role: "agent",
     text: result.stoppedByUser
       ? "(arrete par l'utilisateur)"
-      : authError || (result.code === 0 && !result.error ? successfulFunctionalOutput : providerFailureDiagnostic(result)),
+      : authError
+        ? authError
+        : apparentSuccessButSandboxNotWritable
+          ? `${successfulFunctionalOutput}\n\n[sandbox Windows non confirme en ecriture] Codex a repondu normalement, mais son sandbox n'a pas pu confirmer l'ecriture demandee (workspace-write) — verifie les fichiers avant de t'y fier.`
+          : (result.code === 0 && !result.error ? successfulFunctionalOutput : providerFailureDiagnostic(result)),
     time: Date.now(),
   };
+  if (result.sandboxNotWritable) agentTurn.reason = "SANDBOX_NOT_WRITABLE";
   // Le tour est toujours montre a l'utilisateur immediatement (broadcast
   // "chat"), QUE sa sauvegarde reussisse ou non ci-dessous — c'est
   // precisement pour ca qu'un echec de sauvegarde doit rester VISIBLE
@@ -1254,6 +1270,38 @@ function writePromptFile(content, executionDir) {
   return file;
 }
 
+// SANDBOX-P1 : motif texte imprime par Codex (helper_unknown_error) quand le
+// rafraichissement ACL du sandbox Windows "elevated" echoue — observe aussi
+// bien en sortie de `codex exec` qu'en sortie de `codex sandbox`/`codex
+// doctor` lors de l'investigation. Deplace ici (au lieu de pres de
+// isCodexSetupRefreshFailure plus bas) pour que runOnce soit l'UNIQUE site de
+// detection : tous les appelants (chat, orchestration, equipe, VM/Exchange)
+// recoivent le resultat deja calcule via le champ sandboxNotWritable
+// ci-dessous, jamais une seconde analyse du texte ailleurs dans le fichier.
+// Applique UNIQUEMENT a la sortie du PROCESSUS que ce runOnce vient de
+// lancer (stdoutOutput/stderrOutput/result.error, tous accumules par les
+// callbacks onStdout/onStderr et executionOwnership ci-dessus) — jamais
+// setup_error.json ni un journal partage : ce fichier est reecrit par
+// n'importe quelle instance Codex utilisant le MEME CODEX_HOME (verifie
+// reellement : l'app ChatGPT Desktop et l'installation npm y ecrivent toutes
+// les deux) et n'est jamais nettoye par un succes ulterieur — une
+// comparaison avant/apres sur ce fichier attribuerait a tort l'echec (ou le
+// succes) d'un AUTRE processus a cette invocation.
+const CODEX_SETUP_REFRESH_PATTERN = /helper_unknown_error\s*:\s*setup refresh had errors/i;
+
+// SANDBOX-P1 : fonction PURE, exportee pour etre testee directement (voir
+// test/sandboxNotWritable.test.js) sans avoir a simuler tout un processus
+// Codex/executionOwnership. `processText` doit TOUJOURS provenir de la
+// sortie du processus deja lance par CET appel de runOnce (stdout+stderr+
+// error accumules localement) — jamais d'un fichier ou journal partage
+// entre plusieurs instances Codex (voir le commentaire plus haut sur
+// CODEX_SETUP_REFRESH_PATTERN). Gate explicite sur sandboxMode : si le
+// sandbox demande etait deja "read-only", aucune ecriture n'etait promise,
+// donc aucun "faux succes" possible a signaler ici.
+function detectSandboxNotWritable(cliAgent, sandboxMode, processText) {
+  return cliAgent === "codex" && sandboxMode === "workspace-write" && CODEX_SETUP_REFRESH_PATTERN.test(processText || "");
+}
+
 // options.cwd (P1.5A, voir orchestrator/worktreeService.js) : absent -> le
 // comportement EXACT d'avant (projectDir global) ; present -> DOIT etre un
 // dossier absolu existant deja valide par l'appelant (ex: un worktree cree
@@ -1265,7 +1313,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
   return new Promise((resolve) => {
     const executionDir = worktreeService.resolveExecutionDir(options.cwd, projectDir);
     if (options.cwd !== undefined && !worktreeService.isValidExecutionDir(executionDir)) {
-      resolve({ code: -1, output: "", error: `Dossier d'execution invalide: ${executionDir}` });
+      resolve({ code: -1, output: "", error: `Dossier d'execution invalide: ${executionDir}`, sandboxNotWritable: false });
       return;
     }
 
@@ -1305,7 +1353,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       try {
         promptFile = writePromptFile(promptContent, executionDir);
       } catch (err) {
-        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
+        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}`, sandboxNotWritable: false });
         return;
       }
       effectivePrompt = `Lis le fichier ${promptFile} (encodage utf-8) : il contient ta tache ou le message a traiter. Traite-le comme si on te l'avait ecrit directement, et reponds en consequence, sans recopier le contenu du fichier.`;
@@ -1313,7 +1361,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       try {
         stdinFilePath = writePromptFile(promptContent, executionDir);
       } catch (err) {
-        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
+        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}`, sandboxNotWritable: false });
         return;
       }
     }
@@ -1325,7 +1373,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     if (capabilities.compatible === false || (cliAgent === "codex" && !capabilities.sandboxMode)) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
-      resolve({ code: -1, output: "", error: `Permissions incompatibles avec le provider ${cliAgent}.` });
+      resolve({ code: -1, output: "", error: `Permissions incompatibles avec le provider ${cliAgent}.`, sandboxNotWritable: false });
       return;
     }
     const toolsWithRead = capabilities.effective.includes("Read")
@@ -1352,7 +1400,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     if (!resolvedPath) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
-      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
+      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).`, sandboxNotWritable: false });
       return;
     }
     // SEC-P0.7B-FIX1 : tout le cycle de vie trackee (reservation
@@ -1421,6 +1469,21 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
           agentSessionStarted[cliAgent] = true;
           persistSessionState();
         }
+        // SANDBOX-P1 : detecte UNIQUEMENT sur la sortie du processus qu'on
+        // vient nous-memes de lancer (stdoutOutput/stderrOutput accumules
+        // par onStdout/onStderr ci-dessus, + result.error propre a CETTE
+        // execution) — jamais setup_error.json ni un journal partage avec
+        // d'autres instances Codex (voir le commentaire sur
+        // CODEX_SETUP_REFRESH_PATTERN plus haut). S'applique que le process
+        // ait reussi (code 0 : c'est precisement le "faux succes" a
+        // empecher) ou echoue bruyamment (code != 0 : meme cause, juste
+        // remontee differemment) — jamais pour Claude, jamais si le sandbox
+        // demande etait deja read-only (rien n'etait promis a ecrire).
+        const sandboxNotWritable = detectSandboxNotWritable(
+          cliAgent,
+          capabilities.sandboxMode,
+          `${stdoutOutput}\n${stderrOutput}\n${result.error || ""}`
+        );
         cleanup();
         resolve({
           code: result.code,
@@ -1428,11 +1491,12 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
           diagnostics: stderrOutput,
           error: result.error,
           stoppedByUser: result.stoppedByUser,
+          sandboxNotWritable,
         });
       })
       .catch((err) => {
         cleanup();
-        resolve({ code: -1, output: "", diagnostics: stderrOutput, error: err.message });
+        resolve({ code: -1, output: "", diagnostics: stderrOutput, error: err.message, sandboxNotWritable: false });
       });
     currentChild[cliAgent] = executionOwnership.getExecution(cliAgent);
   });
@@ -1470,10 +1534,15 @@ function providerFailureDiagnostic(result, fallback = "Le CLI a echoue sans four
   return (diagnostic || fallback).slice(-2000);
 }
 
-const CODEX_SETUP_REFRESH_PATTERN = /helper_unknown_error\s*:\s*setup refresh had errors/i;
-
+// SANDBOX-P1 : ne refait plus sa propre analyse de texte (CODEX_SETUP_REFRESH_PATTERN
+// a migre dans runOnce, seul site de detection desormais) — lit simplement le
+// champ deja calcule sur le resultat. Signature et comportement EXTERNE
+// inchanges : les 3 appelants existants (runWithCodexSetupRefreshRetry via
+// la planification/sous-tache/revue de l'Orchestration) continuent de
+// recevoir exactement le meme booleen qu'avant, sans modification de leur
+// nombre de tentatives ni de leur perimetre.
 function isCodexSetupRefreshFailure(cliAgent, result) {
-  return cliAgent === "codex" && CODEX_SETUP_REFRESH_PATTERN.test(providerResultText(result));
+  return cliAgent === "codex" && !!(result && result.sandboxNotWritable);
 }
 
 const CODEX_SETUP_REFRESH_MESSAGE =
@@ -2618,4 +2687,4 @@ if (require.main === module) {
 // jamais spawner un vrai CLI/processus ni toucher au reseau. En usage reel
 // c'est TOUJOURS la meme fonction de production (module.exports.fn === fn
 // par defaut) : comportement strictement inchange hors tests.
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService };
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService, detectSandboxNotWritable };

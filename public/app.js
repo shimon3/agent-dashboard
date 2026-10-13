@@ -1323,6 +1323,24 @@ function buildBubble(turn) {
     warn.appendChild(retryBtn);
     div.appendChild(warn);
   }
+  // SANDBOX-P1 : meme esprit que msg-save-failed ci-dessus — le texte de
+  // l'agent (deja construit cote serveur, voir server.js:POST /api/chat)
+  // reste affiche integralement au-dessus, jamais masque ; ce badge ajoute
+  // seulement un signal visuel distinct. Pas de bouton de reessai : rien a
+  // reessayer automatiquement (voir server.js, jamais de bascule vers un
+  // mode moins securise).
+  if (turn.reason === "SANDBOX_NOT_WRITABLE") {
+    const warn = document.createElement("div");
+    warn.className = "msg-sandbox-warning";
+    const icon = document.createElement("span");
+    icon.className = "icon icon-sm";
+    icon.dataset.icon = "alert-triangle";
+    const label = document.createElement("span");
+    label.textContent = t("chat.sandboxNotWritable");
+    warn.appendChild(icon);
+    warn.appendChild(label);
+    div.appendChild(warn);
+  }
   return div;
 }
 

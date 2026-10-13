@@ -321,6 +321,7 @@ const TRANSLATIONS = {
     "chat.conversations.readonly": "Discussion archivée, lecture seule. Cliquez « Reprendre » pour continuer avec le contexte de l'agent (si la session est toujours vérifiable), ou « Nouvelle discussion » pour repartir à zéro.",
     "chat.turnSaveFailed": "Non enregistré",
     "chat.turnSaveRetry": "Réessayer",
+    "chat.sandboxNotWritable": "Écriture non confirmée : le sandbox Windows de Codex n'a pas pu garantir l'écriture demandée.",
 
     "activity.subtitle": "Tout ce qui s'est réellement passé, en un coup d'œil",
     "activity.teamEvents": "Événements de l'équipe",
@@ -795,6 +796,7 @@ const TRANSLATIONS = {
     "chat.conversations.readonly": "Archived conversation, read-only. Click \"Resume\" to continue with the agent's context (if the session is still verifiable), or \"New conversation\" to start over.",
     "chat.turnSaveFailed": "Not saved",
     "chat.turnSaveRetry": "Retry",
+    "chat.sandboxNotWritable": "Write not confirmed: Codex's Windows sandbox could not guarantee the requested write.",
 
     "activity.subtitle": "Everything that actually happened, at a glance",
     "activity.teamEvents": "Team events",
@@ -1269,6 +1271,7 @@ const TRANSLATIONS = {
     "chat.conversations.readonly": "שיחה בארכיון, לקריאה בלבד. לחץ על \"המשך\" כדי להמשיך עם הקשר הסוכן (אם הסשן עדיין ניתן לאימות), או על \"שיחה חדשה\" כדי להתחיל מחדש.",
     "chat.turnSaveFailed": "לא נשמר",
     "chat.turnSaveRetry": "נסה שוב",
+    "chat.sandboxNotWritable": "כתיבה לא מאושרת: ה-sandbox של Windows ב-Codex לא הצליח להבטיח את הכתיבה המבוקשת.",
 
     "activity.subtitle": "כל מה שקרה בפועל, במבט אחד",
     "activity.teamEvents": "אירועי הצוות",

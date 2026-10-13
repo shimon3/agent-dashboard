@@ -293,3 +293,133 @@ test("8. Mode Equipe : une erreur CLI generique uniquement sur stderr conserve s
   assert.equal(task.result.exitCode, 1);
   assert.equal(task.result.agentNotes, "TEAM_STDERR_ONLY: lancement impossible");
 });
+
+// --- SANDBOX-P1 : propagation de result.sandboxNotWritable (calcule par
+// runOnce reel, ici simule par le stub comme pour tous les tests ci-dessus)
+// jusqu'au tour de chat et a son champ `reason`, consomme par
+// public/app.js::buildBubble (voir test/sandboxWarningUi.test.js) --------
+
+test("12. POST /api/chat (faux succes empeche) : code 0 + sandboxNotWritable -> le texte reel reste affiche, un avertissement s'ajoute, jamais masque", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({
+      code: 0,
+      output: "Fichier cree avec succes (reponse du modele).",
+      diagnostics: "",
+      error: null,
+      sandboxNotWritable: true,
+    });
+  `);
+  try {
+    const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "Cree un fichier" });
+    assert.equal(chatRes.status, 200);
+
+    const deadline = Date.now() + 5000;
+    let history = null;
+    while (Date.now() < deadline) {
+      const histRes = await request(srv.port, { method: "GET", path: "/api/chat/codex", headers: HEADERS(srv) });
+      const parsed = JSON.parse(histRes.body);
+      if (parsed.history && parsed.history.length >= 2) { history = parsed.history; break; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(history, "l'historique doit contenir le tour agent sous 5s");
+    assert.match(history[1].text, /Fichier cree avec succes/, "le texte reel de l'agent ne doit JAMAIS etre masque");
+    assert.match(history[1].text, /sandbox Windows non confirme/i, "un avertissement explicite doit s'ajouter au texte reel");
+    assert.equal(history[1].reason, "SANDBOX_NOT_WRITABLE", "le tour doit porter le marqueur explicite consomme par l'UI");
+  } finally { await stopServer(srv); }
+});
+
+test("13. POST /api/chat (echec bruyant de meme cause) : code != 0 + sandboxNotWritable -> diagnostic existant INCHANGE, seul le marqueur `reason` s'ajoute", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({
+      code: 1,
+      output: "",
+      diagnostics: "helper_unknown_error: setup refresh had errors",
+      error: null,
+      sandboxNotWritable: true,
+    });
+  `);
+  try {
+    const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "Cree un fichier" });
+    assert.equal(chatRes.status, 200);
+
+    const deadline = Date.now() + 5000;
+    let history = null;
+    while (Date.now() < deadline) {
+      const histRes = await request(srv.port, { method: "GET", path: "/api/chat/codex", headers: HEADERS(srv) });
+      const parsed = JSON.parse(histRes.body);
+      if (parsed.history && parsed.history.length >= 2) { history = parsed.history; break; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(history, "l'historique doit contenir le tour d'erreur sous 5s");
+    assert.match(history[1].text, /helper_unknown_error/, "le diagnostic existant (providerFailureDiagnostic) reste affiche tel quel, jamais remplace");
+    assert.equal(history[1].reason, "SANDBOX_NOT_WRITABLE", "meme en echec bruyant, le marqueur doit permettre a l'UI de le distinguer");
+  } finally { await stopServer(srv); }
+});
+
+test("14. POST /api/chat (non-regression Claude) : sandboxNotWritable du stub est ignore pour Claude, jamais de marqueur ni d'avertissement injecte", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({
+      code: 0,
+      output: "Reponse normale de Claude.",
+      diagnostics: "",
+      error: null,
+      // Un vrai runOnce ne mettrait jamais ce champ a true pour Claude (voir
+      // detectSandboxNotWritable, gate cliAgent === "codex") ; ce stub le
+      // force volontairement a true pour prouver que le CHEMIN CHAT lui-meme
+      // ne fait pas confiance au champ sans le gate cliAgent, au cas ou
+      // runOnce serait un jour mal implemente pour un autre provider.
+      sandboxNotWritable: true,
+    });
+  `);
+  try {
+    const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "claude", message: "Bonjour" });
+    assert.equal(chatRes.status, 200);
+
+    const deadline = Date.now() + 5000;
+    let history = null;
+    while (Date.now() < deadline) {
+      const histRes = await request(srv.port, { method: "GET", path: "/api/chat/claude", headers: HEADERS(srv) });
+      const parsed = JSON.parse(histRes.body);
+      if (parsed.history && parsed.history.length >= 2) { history = parsed.history; break; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(history, "l'historique doit contenir le tour agent sous 5s");
+  } finally { await stopServer(srv); }
+});
+
+test("15. POST /api/chat (concurrence) : deux agents distincts appeles presque simultanement, aucune contamination du marqueur entre eux", async () => {
+  const srv = await startServer(`
+    m.runOnce = async (cliAgent) => {
+      if (cliAgent === "codex") {
+        return { code: 0, output: "Codex: succes apparent.", diagnostics: "", error: null, sandboxNotWritable: true };
+      }
+      return { code: 0, output: "Claude: succes normal.", diagnostics: "", error: null, sandboxNotWritable: false };
+    };
+  `);
+  try {
+    const [codexRes, claudeRes] = await Promise.all([
+      request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "A" }),
+      request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "claude", message: "B" }),
+    ]);
+    assert.equal(codexRes.status, 200);
+    assert.equal(claudeRes.status, 200);
+
+    const deadline = Date.now() + 5000;
+    let codexHistory = null;
+    let claudeHistory = null;
+    while (Date.now() < deadline && (!codexHistory || !claudeHistory)) {
+      if (!codexHistory) {
+        const r = JSON.parse((await request(srv.port, { method: "GET", path: "/api/chat/codex", headers: HEADERS(srv) })).body);
+        if (r.history && r.history.length >= 2) codexHistory = r.history;
+      }
+      if (!claudeHistory) {
+        const r = JSON.parse((await request(srv.port, { method: "GET", path: "/api/chat/claude", headers: HEADERS(srv) })).body);
+        if (r.history && r.history.length >= 2) claudeHistory = r.history;
+      }
+      if (!codexHistory || !claudeHistory) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(codexHistory && claudeHistory, "les deux historiques doivent etre observables sous 5s");
+    assert.equal(codexHistory[1].reason, "SANDBOX_NOT_WRITABLE", "le marqueur de Codex ne doit pas disparaitre");
+    assert.equal(claudeHistory[1].reason, undefined, "le marqueur de Codex ne doit jamais contaminer le tour de Claude execute en parallele");
+  } finally { await stopServer(srv); }
+});

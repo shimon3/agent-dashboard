@@ -2035,6 +2035,20 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .msg-save-failed .icon { flex-shrink: 0; }
 .msg-save-failed .btn-small { margin-inline-start: auto; }
 
+/* SANDBOX-P1 : meme traitement visuel que .msg-save-failed ci-dessus (texte
+   de l'agent deja affiche au-dessus, jamais masque), sans bouton de reessai. */
+.msg-sandbox-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--warning);
+  font-size: 0.72rem;
+  color: var(--warning);
+}
+.msg-sandbox-warning .icon { flex-shrink: 0; }
+
 .chat-input-row { display: flex; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--border-legacy); }
 .chat-input-row textarea {
   flex: 1;
