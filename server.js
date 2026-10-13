@@ -2546,6 +2546,19 @@ function stopAllChildren() {
   return teamService.stopAll({ requestId: crypto.randomUUID() });
 }
 
+// SHUTDOWN-P2 : lecture SEULE de l'etat brut executionOwnership pour
+// chaque provider trackee — jamais une decision, jamais une terminaison,
+// uniquement ce qui est deja connu a l'instant de l'appel (voir
+// orchestrator/shutdownCoordinator.js::captureProviderSnapshot, interroge
+// UNIQUEMENT quand le delai global de fermeture est atteint). Reutilise
+// executionOwnership.getExecution — jamais une deuxieme source de verite.
+function getProviderStatesSnapshot() {
+  return {
+    claude: executionOwnership.getExecution("claude")?.state ?? null,
+    codex: executionOwnership.getExecution("codex")?.state ?? null,
+  };
+}
+
 // SEC-P0.7C : arret verifie egalement pour le mode web/CLI (`npm start` /
 // `node server.js`), qui n'a aucun evenement "before-quit" Electron pour
 // declencher orchestrator/shutdownCoordinator.js. Reutilise EXACTEMENT le
@@ -2599,6 +2612,9 @@ function wireWebShutdownSignals() {
     // consomme et affiche en console au PROCHAIN demarrage de ce mode
     // web/CLI, voir plus bas juste avant wireWebShutdownSignals().
     persistShutdownDiagnostic: (payload) => shutdownDiagnostics.recordUnresolvedShutdown(payload),
+    // SHUTDOWN-P2 : meme instantane en lecture seule que le coordinateur
+    // Electron (main.js, via localServer.getProviderStatesSnapshot).
+    captureProviderSnapshot: getProviderStatesSnapshot,
   });
   const onShutdownSignal = (signal) => {
     logDebug("info", `SEC-P0.7C: signal ${signal} recu (mode web/CLI) — arret verifie en cours.`);
@@ -2721,4 +2737,4 @@ if (require.main === module) {
 // jamais spawner un vrai CLI/processus ni toucher au reseau. En usage reel
 // c'est TOUJOURS la meme fonction de production (module.exports.fn === fn
 // par defaut) : comportement strictement inchange hors tests.
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService, detectSandboxNotWritable };
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, getProviderStatesSnapshot, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService, detectSandboxNotWritable };

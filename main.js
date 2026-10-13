@@ -70,6 +70,11 @@ if (!gotSingleInstanceLock) {
     // ci-dessous. N'elargit jamais l'autorite de terminaison, ne change pas
     // le delai.
     persistShutdownDiagnostic: (payload) => shutdownDiagnostics.recordUnresolvedShutdown(payload),
+    // SHUTDOWN-P2 : meme instantane en lecture seule que le coordinateur
+    // web/CLI (server.js). Invoque UNIQUEMENT si le delai global est
+    // atteint, a un moment ou localServer est deja assigne (app.whenReady
+    // a deja tourne) — jamais avant.
+    captureProviderSnapshot: () => localServer.getProviderStatesSnapshot(),
   });
 
   // BETA TRUST PASS B : filet de securite pour toute exception/rejet non
