@@ -72,7 +72,7 @@ test.beforeEach((t) => {
 // --- 1. Racine sous forme "8.3"/alias, cible sous cette meme racine --------
 
 test("buildWorktreePath : worktreesRoot fourni sous une forme alias (8.3-like) reste contenu -> ok", () => {
-  const { alias } = aliasedRoot("wt-alias-root-");
+  const { real, alias } = aliasedRoot("wt-alias-root-");
   const result = worktreeService.buildWorktreePath({
     worktreesRoot: alias,
     projectId: randomProjectId(),
@@ -81,6 +81,7 @@ test("buildWorktreePath : worktreesRoot fourni sous une forme alias (8.3-like) r
   });
   assert.equal(result.ok, true, `attendu ok:true, recu: ${JSON.stringify(result)}`);
   assert.ok(result.code !== "PATH_OUTSIDE_ROOT");
+  assert.ok(result.path.startsWith(fs.realpathSync.native(real) + path.sep));
 });
 
 test("createWorktree : worktreesRoot sous forme alias -> creation reelle reussie (non-regression PATH_OUTSIDE_ROOT)", async (t) => {
@@ -160,6 +161,25 @@ test("buildWorktreePath (via removeWorktree) : traversee via '..' a partir d'une
   assert.equal(result.ok, false);
   assert.equal(result.code, "PATH_OUTSIDE_ROOT");
 });
+
+test(
+  "buildWorktreePath (via removeWorktree) : un chemin sur un autre volume Windows reste PATH_OUTSIDE_ROOT",
+  { skip: process.platform === "win32" ? false : "test specifique aux volumes Windows" },
+  async (t) => {
+    const { alias } = aliasedRoot("wt-alias-root-");
+    const rootDrive = path.parse(alias).root.slice(0, 1).toUpperCase();
+    const otherDrive = rootDrive === "Z" ? "Y" : "Z";
+    const outside = path.win32.join(`${otherDrive}:\\`, "agent-dashboard-outside", "aaaaaaaa", "11111111", "22222222");
+
+    const result = await worktreeService.removeWorktree({
+      projectDir: t.projectDir,
+      worktreePath: outside,
+      worktreesRoot: alias,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PATH_OUTSIDE_ROOT");
+  }
+);
 
 // --- 5. Jonction sortant de la racine, racine elle-meme sous forme alias ---
 
@@ -242,4 +262,22 @@ test("inspectTaskWorktreeGitState : worktree reellement enregistre, racine fourn
     skipStatus: true,
   });
   assert.equal(state.ok, true, `attendu ok:true, recu: ${JSON.stringify(state)}`);
+});
+
+test("inspectTaskWorktreeGitState : chemin sous la racine alias mais jamais enregistre -> NOT_A_REGISTERED_WORKTREE", async (t) => {
+  const { real, alias } = aliasedRoot("wt-alias-root-");
+  const fakePath = path.join(real, "aaaaaaaaaaaaaaaa", "11111111", "22222222");
+  fs.mkdirSync(fakePath, { recursive: true });
+
+  const state = await worktreeService.inspectTaskWorktreeGitState({
+    projectDir: t.projectDir,
+    worktreePath: fakePath,
+    branchName: "agent-dashboard/11111111/22222222",
+    baseCommit: git(["rev-parse", "HEAD"], t.projectDir).stdout,
+    worktreesRoot: alias,
+    skipStatus: true,
+  });
+  assert.equal(state.ok, false);
+  assert.equal(state.code, "NOT_A_REGISTERED_WORKTREE");
+  assert.ok(fs.existsSync(fakePath), "un chemin non reconnu par git ne doit jamais etre supprime");
 });

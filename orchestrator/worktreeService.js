@@ -297,29 +297,42 @@ function ensureRoot(root) {
 // (sa forme REELLE, deja verifiee identique par l'OS via realpathOrSelf()
 // dans ensureRoot) uniquement pour neutraliser un alias Windows 8.3 (ex.
 // "RUNNER~1" vs "runneradmin") qui peut diverger entre la racine et un
-// chemin cible construit sur cette meme racine avant resolution. La
-// substitution ci-dessous ne remplace JAMAIS un prefixe suppose : elle ne
-// s'applique que si `targetPath`, une fois resolu, correspond EXACTEMENT
-// (caractere pour caractere, avant tout `..`) au `root` BRUT deja prouve
-// equivalent a `realRoot` par ensureRoot() — jamais a une simple ressemblance
-// de prefixe. Tout chemin qui ne matche pas ce prefixe exact (traversal via
-// '..', chemin reellement exterieur, prefixe partiellement ressemblant)
-// continue d'etre compare tel quel contre `resolvedRoot`, sans aucune
-// substitution, donc sans aucun relachement du controle PATH_OUTSIDE_ROOT.
+// chemin cible construit sur cette meme racine avant resolution.
+//
+// path.relative() conserve la semantique native de la plateforme : les
+// variantes de casse d'un meme prefixe sont equivalentes sous Windows mais
+// restent distinctes sous Linux. Un chemin absolu, egal a ".." ou commencant
+// par "..<sep>" est toujours hors racine. Toute cible acceptee est ensuite
+// reconstruite sous `realRoot` : les operations Git recoivent donc la forme
+// canonique reelle de la racine, jamais son alias brut.
 // Le controle anti-jonction (deuxieme passe) n'est JAMAIS modifie : il
 // continue de s'executer sur le chemin (eventuellement retraduit) et
 // detecte toujours une jonction/symlink intermediaire pointant hors racine.
+function relativeIfContained(root, target) {
+  const relative = path.relative(root, target);
+  if (relative === "") return "";
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+    return null;
+  }
+  return relative;
+}
+
 function isPathContained(root, realRoot, targetPath) {
   const resolvedRoot = path.resolve(realRoot);
   const resolvedRawRoot = path.resolve(root);
   let resolvedTarget = path.resolve(targetPath);
 
-  if (resolvedTarget === resolvedRawRoot) {
-    resolvedTarget = resolvedRoot;
-  } else if (resolvedTarget.startsWith(resolvedRawRoot + path.sep)) {
-    resolvedTarget = resolvedRoot + resolvedTarget.slice(resolvedRawRoot.length);
+  let relative = relativeIfContained(resolvedRawRoot, resolvedTarget);
+  if (relative === null) {
+    relative = relativeIfContained(resolvedRoot, resolvedTarget);
+  }
+  if (relative === null) {
+    return { ok: false, code: "PATH_OUTSIDE_ROOT" };
   }
 
+  // Reconstruit toujours sous la racine canonique. Le controle textuel qui
+  // suit reste volontairement present comme defense en profondeur.
+  resolvedTarget = path.resolve(resolvedRoot, relative);
   if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
     return { ok: false, code: "PATH_OUTSIDE_ROOT" };
   }
