@@ -422,10 +422,37 @@ async function listWorktrees(projectDir) {
 
 // Windows : comparaison de chemins insensible a la casse (NTFS), toujours
 // via la forme REELLE (realpath) quand elle existe encore sur disque.
+//
+// DIAGNOSTIC TEMPORAIRE A RETIRER (P1 - CI Windows : NOT_A_REGISTERED_WORKTREE,
+// voir .github/workflows/test-windows.yml) -- le calcul de `ra`/`rb`/`match`
+// ci-dessous reproduit EXACTEMENT la logique d'origine (meme ordre, memes
+// deux appels a realpathOrSelf(), jamais un troisieme). Seul le bloc de log
+// recalcule path.resolve(a)/path.resolve(b) pour les besoins du diagnostic
+// (resolved_a/resolved_b), jamais pour la comparaison elle-meme. Actif
+// uniquement si AGENT_DASHBOARD_WORKTREE_PATH_DEBUG=1 (jamais positionne en
+// production, voir le step CI dedie) et seulement sur un DESACCORD reel,
+// avec un plafond pour ne jamais noyer les logs.
+let samePathDiagCount = 0;
+const SAME_PATH_DIAG_MAX = 20;
 function samePath(a, b) {
-  const ra = realpathOrSelf(a) || path.resolve(a);
-  const rb = realpathOrSelf(b) || path.resolve(b);
-  return ra.toLowerCase() === rb.toLowerCase();
+  const realA = realpathOrSelf(a);
+  const ra = realA || path.resolve(a);
+  const realB = realpathOrSelf(b);
+  const rb = realB || path.resolve(b);
+  const match = ra.toLowerCase() === rb.toLowerCase();
+  if (!match && process.env.AGENT_DASHBOARD_WORKTREE_PATH_DEBUG === "1" && samePathDiagCount < SAME_PATH_DIAG_MAX) {
+    samePathDiagCount += 1;
+    console.error(JSON.stringify({
+      diag: "samePath_mismatch",
+      raw_a: a,
+      raw_b: b,
+      resolved_a: path.resolve(a),
+      resolved_b: path.resolve(b),
+      realpath_a: realA,
+      realpath_b: realB,
+    }));
+  }
+  return match;
 }
 
 async function inspectWorktree({ projectDir, worktreePath }) {

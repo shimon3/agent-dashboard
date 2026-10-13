@@ -39,6 +39,12 @@ jobs:
       - name: Run test:ordinary
         shell: bash
         timeout-minutes: 10
+        env:
+          # DIAGNOSTIC TEMPORAIRE A RETIRER (P1 - CI Windows : cause de
+          # NOT_A_REGISTERED_WORKTREE) -- active uniquement le log d'ecart
+          # de orchestrator/worktreeService.js:samePath(), jamais une autre
+          # etape, jamais test:real-process.
+          AGENT_DASHBOARD_WORKTREE_PATH_DEBUG: "1"
         run: |
           set -o pipefail
           npm run test:ordinary 2>&1 | tee test-logs/test-ordinary.log
