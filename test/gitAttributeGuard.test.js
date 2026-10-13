@@ -635,79 +635,127 @@ test("abort checks the pre-pick HEAD attributes even when conflict attributes lo
 });
 
 test("Team keeps a refused real abort in human review across restart", async (t) => {
-  decisions.clearAll();
-  fileLocks.clearAll();
-  const repo = fixture(t);
-  const worktreesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "attribute-team-worktrees-"));
-  t.after(() => {
-    if (path.resolve(worktreesRoot).startsWith(path.resolve(os.tmpdir()) + path.sep)) {
-      fs.rmSync(worktreesRoot, { recursive: true, force: true });
-    }
-    decisions.clearAll();
-    fileLocks.clearAll();
-  });
-  const stateFile = path.join(repo.root, ".git", "team-state.json");
-  const proposal = JSON.stringify({ complexity: "complex",
-    agents: [{ id: "a1", role: "backend", provider: "codex" }, { id: "a2", role: "frontend", provider: "claude" }],
-    tasks: [
-      { id: "t1", title: "First", assignedAgentId: "a1", dependencies: [], files: ["payload.txt"], taskType: "modify" },
-      { id: "t2", title: "Second", assignedAgentId: "a1", dependencies: [], files: ["payload.txt"], taskType: "modify" },
-      { id: "t3", title: "Downstream", assignedAgentId: "a2", dependencies: ["t2"], files: ["downstream.txt"], taskType: "create" },
-    ] });
-  const handlers = [
-    async () => ({ code: 0, output: proposal }),
-    async (_p, _prompt, _tools, _session, options) => {
-      fs.writeFileSync(path.join(options.cwd, "payload.txt"), "first\n");
-      return { code: 0, output: "ok" };
-    },
-    async (_p, _prompt, _tools, _session, options) => {
-      fs.writeFileSync(path.join(options.cwd, "payload.txt"), "second\n");
-      return { code: 0, output: "ok" };
-    },
-  ];
-  let runCalls = 0;
-  const runOnce = async (...args) => {
-    const handler = handlers[runCalls++];
-    if (!handler) throw new Error("Unexpected provider call");
-    return handler(...args);
-  };
-  let commitCalls = 0;
-  let cherryPickCalls = 0;
-  const instrumented = {
-    ...worktrees,
-    commitWorktreeChanges: async (args) => { commitCalls++; return worktrees.commitWorktreeChanges(args); },
-    cherryPickIntoMain: async (args) => { cherryPickCalls++; return worktrees.cherryPickIntoMain(args); },
-    abortCherryPick: async (args) => {
-      fs.writeFileSync(path.join(repo.root, ".gitattributes"), "payload.txt filter=evil\n");
-      git(repo.root, "config", "filter.evil.clean", repo.command);
-      return worktrees.abortCherryPick(args);
-    },
-  };
-  const deps = teamDeps(repo.root, worktreesRoot, stateFile, runOnce, instrumented);
-  const service = createTeamService(deps);
-  const analyzed = await service.analyze({ goal: "conflict review" });
-  service.start({ proposalId: analyzed.proposalId });
-  assert.equal(await waitForTeam(() => service.getState().run.status === "needs_human_review"), true);
-  const state = service.getState();
-  const byTitle = (source, title) => source.tasks.find((task) => task.title === title);
-  assert.equal(byTitle(state, "First").integrationStatus, "integrated");
-  assert.equal(byTitle(state, "Second").integrationError.code, "UNSUPPORTED_EXECUTABLE_ATTRIBUTE");
-  assert.equal(byTitle(state, "Second").integrationError.critical, true);
-  assert.ok(["blocked", "pending"].includes(byTitle(state, "Downstream").status));
-  assert.equal(runCalls, 3);
-  assert.equal(cherryPickCalls, 2);
-  assert.equal(fs.existsSync(path.join(repo.root, ".git", "CHERRY_PICK_HEAD")), true);
-  assert.equal(fs.existsSync(repo.marker), false);
-  const before = { commitCalls, cherryPickCalls };
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.deepEqual({ commitCalls, cherryPickCalls }, before);
-  assert.notEqual(byTitle(service.getState(), "Downstream").status, "completed");
-  const restarted = createTeamService({ ...deps, runOnce: async () => { throw new Error("Unexpected provider call"); } });
-  restarted.init();
-  assert.equal(restarted.getState().run.status, "needs_human_review");
-  assert.equal(byTitle(restarted.getState(), "Second").integrationError.code, "UNSUPPORTED_EXECUTABLE_ATTRIBUTE");
-  assert.equal(fs.existsSync(path.join(repo.root, ".git", "CHERRY_PICK_HEAD")), true);
-  assert.equal(fs.existsSync(repo.marker), false);
+  for (const firstToArrive of ["First", "Second"]) {
+    await t.test(`${firstToArrive} arrive en premier a l'integration`, async (t) => {
+      decisions.clearAll();
+      fileLocks.clearAll();
+      const repo = fixture(t);
+      const worktreesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "attribute-team-worktrees-"));
+      const gates = new Map();
+      const tasksKnown = {};
+      tasksKnown.promise = new Promise((resolve) => { tasksKnown.resolve = resolve; });
+      let taskIdByTitle = null;
+
+      function gateFor(taskId) {
+        if (!gates.has(taskId)) {
+          const gate = {};
+          gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+          gates.set(taskId, gate);
+        }
+        return gates.get(taskId);
+      }
+
+      t.after(() => {
+        for (const gate of gates.values()) gate.resolve();
+        tasksKnown.resolve();
+        if (path.resolve(worktreesRoot).startsWith(path.resolve(os.tmpdir()) + path.sep)) {
+          fs.rmSync(worktreesRoot, { recursive: true, force: true });
+        }
+        decisions.clearAll();
+        fileLocks.clearAll();
+      });
+
+      const stateFile = path.join(repo.root, ".git", "team-state.json");
+      const refusedProposalTaskId = firstToArrive === "First" ? "t2" : "t1";
+      const proposal = JSON.stringify({ complexity: "complex",
+        agents: [{ id: "a1", role: "backend", provider: "codex" }, { id: "a2", role: "frontend", provider: "claude" }],
+        tasks: [
+          { id: "t1", title: "First", assignedAgentId: "a1", dependencies: [], files: ["payload.txt"], taskType: "modify" },
+          { id: "t2", title: "Second", assignedAgentId: "a1", dependencies: [], files: ["payload.txt"], taskType: "modify" },
+          { id: "t3", title: "Downstream", assignedAgentId: "a2", dependencies: [refusedProposalTaskId], files: ["downstream.txt"], taskType: "create" },
+        ] });
+      let runCalls = 0;
+      const runOnce = async (_provider, _prompt, _tools, _session, options) => {
+        const callIndex = runCalls++;
+        if (callIndex === 0) return { code: 0, output: proposal };
+        if (callIndex === 1) {
+          const secondToArrive = firstToArrive === "First" ? "Second" : "First";
+          gateFor(taskIdByTitle.get(secondToArrive)).resolve();
+          fs.writeFileSync(path.join(options.cwd, "payload.txt"), "first\n");
+          return { code: 0, output: "ok" };
+        }
+        if (callIndex === 2) {
+          fs.writeFileSync(path.join(options.cwd, "payload.txt"), "second\n");
+          return { code: 0, output: "ok" };
+        }
+        throw new Error("Unexpected provider call");
+      };
+
+      let commitCalls = 0;
+      let cherryPickCalls = 0;
+      const createdTaskIds = new Set();
+      const instrumented = {
+        ...worktrees,
+        createWorktree: async (args) => {
+          const created = await worktrees.createWorktree(args);
+          await tasksKnown.promise;
+          createdTaskIds.add(args.taskId);
+          if (createdTaskIds.size === 2) gateFor(taskIdByTitle.get(firstToArrive)).resolve();
+          await gateFor(args.taskId).promise;
+          return created;
+        },
+        commitWorktreeChanges: async (args) => { commitCalls++; return worktrees.commitWorktreeChanges(args); },
+        cherryPickIntoMain: async (args) => { cherryPickCalls++; return worktrees.cherryPickIntoMain(args); },
+        abortCherryPick: async (args) => {
+          fs.writeFileSync(path.join(repo.root, ".gitattributes"), "payload.txt filter=evil\n");
+          git(repo.root, "config", "filter.evil.clean", repo.command);
+          return worktrees.abortCherryPick(args);
+        },
+      };
+      const deps = teamDeps(repo.root, worktreesRoot, stateFile, runOnce, instrumented);
+      const service = createTeamService(deps);
+      const analyzed = await service.analyze({ goal: "conflict review" });
+      const started = service.start({ proposalId: analyzed.proposalId });
+      taskIdByTitle = new Map(started.tasks.map((task) => [task.title, task.id]));
+      tasksKnown.resolve();
+
+      assert.equal(await waitForTeam(() => service.getState().run.status === "needs_human_review"), true);
+      const state = service.getState();
+      const byTitle = (source, title) => source.tasks.find((task) => task.title === title);
+      const competing = [byTitle(state, "First"), byTitle(state, "Second")];
+      const integrated = competing.filter((task) => task.integrationStatus === "integrated");
+      const refused = competing.filter((task) => task.integrationStatus === "failed");
+      assert.equal(integrated.length, 1);
+      assert.equal(refused.length, 1);
+      assert.equal(integrated[0].title, firstToArrive);
+      assert.equal(refused[0].integrationError.code, "UNSUPPORTED_EXECUTABLE_ATTRIBUTE");
+      assert.equal(refused[0].integrationError.critical, true);
+      const refusedTaskId = refused[0].id;
+      assert.ok(["blocked", "pending"].includes(byTitle(state, "Downstream").status));
+      assert.equal(runCalls, 3);
+      assert.equal(cherryPickCalls, 2);
+      assert.equal(fs.existsSync(path.join(repo.root, ".git", "CHERRY_PICK_HEAD")), true);
+      assert.equal(fs.existsSync(repo.marker), false);
+
+      const before = { commitCalls, cherryPickCalls };
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.deepEqual({ commitCalls, cherryPickCalls }, before);
+      assert.notEqual(byTitle(service.getState(), "Downstream").status, "completed");
+
+      const restarted = createTeamService({ ...deps, runOnce: async () => { throw new Error("Unexpected provider call"); } });
+      restarted.init();
+      const restartedState = restarted.getState();
+      const restartedRefused = restartedState.tasks.find((task) => task.id === refusedTaskId);
+      assert.equal(restartedState.run.status, "needs_human_review");
+      assert.equal(restartedRefused.title, refused[0].title);
+      assert.equal(restartedRefused.integrationStatus, "failed");
+      assert.equal(restartedRefused.integrationError.code, "UNSUPPORTED_EXECUTABLE_ATTRIBUTE");
+      assert.equal(restartedRefused.integrationError.critical, true);
+      assert.notEqual(byTitle(restartedState, "Downstream").status, "completed");
+      assert.equal(fs.existsSync(path.join(repo.root, ".git", "CHERRY_PICK_HEAD")), true);
+      assert.equal(fs.existsSync(repo.marker), false);
+    });
+  }
 });
 
 test("Team preserves all three attribute refusal codes without provider fallback", async (t) => {
