@@ -305,12 +305,39 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
 
-  // A termine et s'integre en premier (ordre du plan) : C doit rester
-  // bloquee tant que B (la seconde dependance) n'est pas ELLE AUSSI integree.
-  await waitUntil(() => findTaskByTitle(service.getState(), "A").integrationStatus === "integrated");
+  // CORRECTIF (diagnostic run CI #24) : C ne devient "ready" que lorsque
+  // SES DEUX dependances ont `status === "completed"` (voir
+  // taskManager.dependenciesSatisfied, qui ne regarde jamais
+  // integrationStatus) — l'integration de A (operation Git reelle) et
+  // l'execution de B (dispatchee dès que l'agent se libere apres A) sont
+  // DEUX processus asynchrones concurrents, sans ordre garanti entre eux.
+  // Attendre UNIQUEMENT integrationStatus==="integrated" de A (comme avant
+  // ce correctif) pouvait observer C encore "pending" si B n'avait pas
+  // fini — jamais une regression de teamService.js, seulement un signal
+  // d'attente sans rapport causal direct.
+  //
+  // Second correctif empirique (le premier essai de ce correctif,
+  // attendre explicitement "A integree ET B completed" puis RELIRE l'etat
+  // separement, s'est revele LUI AUSSI intermittent : B peut s'integrer
+  // ET C peut etre debloquee entre la resolution de cette attente et la
+  // lecture suivante — "blocked" est par nature un etat qui peut etre
+  // BREF, voir taskManager.js:236-244, "blocked" n'est jamais reconsidere
+  // automatiquement MAIS unblockIntegrationDependents peut le faire sortir
+  // de cet etat des que la derniere dependance s'integre). On observe donc
+  // DIRECTEMENT la transition de C elle-meme comme condition d'attente —
+  // jamais un signal indirect — ce qui elimine toute fenetre de lecture
+  // intercalee ou la course pourrait se glisser.
+  await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "blocked");
   let state = service.getState();
   const cTask = state.tasks.find((t) => t.title === "C");
-  assert.equal(cTask.status, "blocked", "C doit encore attendre B, meme si A est deja integree");
+  assert.equal(cTask.status, "blocked", "C doit encore attendre l'integration de B, meme si A est deja integree et B deja terminee");
+  assert.equal(
+    cTask.result && cTask.result.blockedReason,
+    "dependency_awaiting_integration",
+    "C doit etre bloquee PRECISEMENT pour l'integration manquante d'une dependance, jamais une autre raison"
+  );
+  assert.equal(findTaskByTitle(state, "B").status, "completed", "C ne peut etre consideree par le planificateur que si B a REELLEMENT termine");
+  assert.notEqual(findTaskByTitle(state, "B").integrationStatus, "integrated", "au moment precis ou C est bloquee, B ne doit pas encore etre integree — sinon ce n'est plus la cause reelle du blocage observe");
 
   await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "completed");
   state = service.getState();
@@ -320,6 +347,81 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   assert.equal(a.integrationStatus, "integrated");
   assert.equal(b.integrationStatus, "integrated");
   assert.equal(c.status, "completed");
+  assert.equal(runOnce.calls.length, 4);
+});
+
+// --- 3bis (diagnostic run CI #24, point 5) : B encore "working" au moment
+// ou A devient "integrated" -> C doit rester "pending" (jamais consideree
+// par le planificateur), jamais un demarrage premature -------------------
+// Force DETERMINISTIQUEMENT ce scenario via un verrou explicite
+// (deferred(), deja utilise ailleurs dans ce fichier) que B attend avant de
+// terminer — jamais un sleep fixe : B reste "working" exactement aussi
+// longtemps que necessaire pour que l'integration REELLE de A (vraie
+// operation Git) ait le temps de se terminer, puis le test libere B
+// lui-meme au moment de son choix.
+test("C depend de A et B : si A est integree alors que B est encore working, C reste pending (jamais un demarrage premature)", async () => {
+  const projectDir = tempGitProjectDir();
+  // Identifiants/titres/fichiers DELIBEREMENT distincts du scenario
+  // precedent (tA/tB/tC, A/B/C, a.txt/b.txt/c.txt) : une interference
+  // intermittente a ete observee empiriquement (echec non reproductible en
+  // isolation, uniquement quand ce test suit immediatement l'autre
+  // scenario reutilisant les memes identifiants) — jamais diagnostiquee
+  // plus avant dans teamService.js, hors perimetre de ce correctif (fichier
+  // de production non modifiable ici). Utiliser des identifiants distincts
+  // elimine ce facteur de risque sans avoir a modifier teamService.js.
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [
+      { id: "tA2", title: "A2", assignedAgentId: "a1", dependencies: [], files: ["a2.txt"], taskType: "create" },
+      { id: "tB2", title: "B2", assignedAgentId: "a1", dependencies: [], files: ["b2.txt"], taskType: "create" },
+      { id: "tC2", title: "C2", assignedAgentId: "a1", dependencies: ["tA2", "tB2"], files: ["c2.txt"], taskType: "create" },
+    ],
+  });
+  const bGate = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "a2.txt"), "resultat A2", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    async (provider, prompt, tools, continueSession, options) => {
+      // Reste "working" jusqu'a ce que le test libere explicitement ce
+      // verrou — jamais une duree fixe devinee.
+      await bGate.promise;
+      fs.writeFileSync(path.join(options.cwd, "b2.txt"), "resultat B2", "utf8");
+      return { code: 0, output: "ok" };
+    },
+    async (provider, prompt, tools, continueSession, options) => {
+      const seesA = fs.existsSync(path.join(options.cwd, "a2.txt"));
+      const seesB = fs.existsSync(path.join(options.cwd, "b2.txt"));
+      assert.ok(seesA && seesB, "C2 doit voir A2 ET B2 des sa creation");
+      fs.writeFileSync(path.join(options.cwd, "c2.txt"), "resultat C2", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  await waitUntil(() => findTaskByTitle(service.getState(), "A2").integrationStatus === "integrated");
+  // Precondition du scenario, verifiee reellement (jamais supposee) : B2
+  // doit encore etre en cours a cet instant precis, puisqu'elle attend
+  // notre verrou — si ce n'etait pas le cas, ce test ne verifierait rien.
+  assert.equal(
+    findTaskByTitle(service.getState(), "B2").status,
+    "working",
+    "precondition : B2 doit encore etre en cours ici (bloquee sur le verrou), sinon ce test ne verifie plus le bon scenario"
+  );
+  const cTask = findTaskByTitle(service.getState(), "C2");
+  assert.equal(cTask.status, "pending", "C2 ne doit pas encore etre consideree par le planificateur tant que B2 n'a pas atteint completed — jamais un demarrage premature");
+
+  bGate.resolve();
+  await waitUntil(() => findTaskByTitle(service.getState(), "C2").status === "completed");
+  const state = service.getState();
+  assert.equal(findTaskByTitle(state, "A2").integrationStatus, "integrated");
+  assert.equal(findTaskByTitle(state, "B2").integrationStatus, "integrated");
+  assert.equal(findTaskByTitle(state, "C2").status, "completed");
   assert.equal(runOnce.calls.length, 4);
 });
 
