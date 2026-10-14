@@ -111,12 +111,39 @@ test.beforeEach(() => {
   exactFixturesThisTest = [];
 });
 
-test.afterEach(async () => {
-  for (const fixture of exactFixturesThisTest) {
+// CORRECTIF (diagnostic P2-3) : chaque tentative de nettoyage est desormais
+// encadree INDIVIDUELLEMENT -- l'echec de terminateExactFixture pour une
+// fixture (assertion d'ownership qui echoue AVANT tout process.kill, comme
+// observe reellement en CI) ne doit jamais empecher la TENTATIVE de
+// nettoyage des fixtures suivantes de la meme liste. Les erreurs sont
+// accumulees puis rapportees ensemble a la fin -- jamais masquees, jamais
+// transformees en succes : s'il y a eu au moins un echec, cette fonction
+// rejette toujours, listant precisement quelle(s) fixture(s) peuvent etre
+// restees actives. Cette boucle ne garantit PAS l'absence de processus
+// residuel (voir le message d'erreur) -- elle garantit seulement qu'un
+// echec sur une fixture ne prive plus les autres de leur propre tentative.
+async function cleanupTrackedFixtures(fixtures) {
+  const failures = [];
+  for (const fixture of fixtures) {
     // eslint-disable-next-line no-await-in-loop
-    await terminateExactFixture(fixture);
+    try {
+      await terminateExactFixture(fixture);
+    } catch (err) {
+      failures.push({ label: fixture.label, pid: fixture.pid, error: err });
+    }
   }
+  if (failures.length > 0) {
+    const details = failures.map((f) => `${f.label} (PID ${f.pid}) : ${f.error && f.error.message}`).join("\n");
+    throw new Error(
+      `${failures.length} fixture(s) non confirmee(s) terminee(s) par le nettoyage -- PEUT/PEUVENT rester active(s) :\n${details}`
+    );
+  }
+}
+
+test.afterEach(async () => {
+  const fixtures = exactFixturesThisTest;
   exactFixturesThisTest = [];
+  await cleanupTrackedFixtures(fixtures);
 });
 
 // Meme remarque que test/processTreeServerIntegration.test.js : "start /b"
@@ -372,6 +399,65 @@ test(
     // succes ou echec) peut encore le recuperer.
     assert.equal(isAlive(rootClaude), true, "precondition : encore vivant ici, pour prouver que c'est bien afterEach qui le termine, jamais une ligne de ce corps de test");
     void pClaude; // jamais attendue ici, volontairement -- c'est le point teste
+  }
+);
+
+// --- afterEach-regression. isolation du nettoyage par fixture (diagnostic
+// P2-3) --------------------------------------------------------------------
+// Reproduit le point d'echec reel observe en CI : une PREMIERE fixture dont
+// le nettoyage echoue (assertion d'ownership de terminateExactFixture, pas
+// un booleen simule) ne doit JAMAIS empecher la TENTATIVE de nettoyage de
+// la fixture SUIVANTE. Appelle cleanupTrackedFixtures directement (jamais
+// via le tableau partage exactFixturesThisTest) pour isoler ce test de
+// l'afterEach automatique et verifier precisement son comportement.
+test(
+  "afterEach-regression. l'echec de nettoyage d'une PREMIERE fixture n'empeche jamais la tentative de nettoyage de la fixture SUIVANTE",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { ctrl } = makeStopAllHarness();
+
+    // Fixture 1 : echec REEL et deterministe de terminateExactFixture --
+    // ownershipId volontairement absent de tout suivi processTree, donc
+    // assert.ok(state, ...) echoue AVANT tout process.kill (voir le
+    // mecanisme exact qui a laisse une racine orpheline en CI). Le PID nu
+    // (999999) n'est jamais interroge ni tue : l'assertion jette avant
+    // d'atteindre isAlive/process.kill dans terminateExactFixture.
+    const brokenFixture = {
+      pid: 999999,
+      ownershipId: `afterEach-regression-bogus-ownership-${Date.now()}`,
+      label: "fixture 1 (echec volontaire et reel)",
+    };
+
+    // Fixture 2 : un VRAI processus trackee par un VRAI ownershipId --
+    // doit malgre tout etre reellement termine par le nettoyage, meme si
+    // la fixture 1 (traitee avant elle dans la meme liste) a echoue.
+    const pReal = ctrl.startExecution("claude", CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"]);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootReal = ctrl.getExecution("claude").rootPid;
+    const realOwnershipId = ctrl.getExecution("claude").ownershipId;
+    const realFixture = {
+      pid: rootReal,
+      ownershipId: realOwnershipId,
+      label: "fixture 2 (reelle, doit survivre a l'echec de la fixture 1)",
+    };
+    assert.equal(isAlive(rootReal), true, "precondition : la fixture 2 doit etre reellement vivante avant le nettoyage");
+
+    let thrown = null;
+    try {
+      await cleanupTrackedFixtures([brokenFixture, realFixture]);
+    } catch (err) {
+      thrown = err;
+    }
+
+    assert.ok(thrown, "l'echec de la fixture 1 doit etre rapporte, jamais masque en succes");
+    assert.match(thrown.message, /fixture 1/, "le rapport d'echec doit identifier precisement la fixture fautive");
+    assert.equal(
+      isAlive(rootReal),
+      false,
+      "la fixture 2 (reelle) doit malgre tout avoir ete terminee, meme si la fixture 1 (traitee avant elle) a echoue"
+    );
+
+    await Promise.race([pReal, sleep(500)]);
   }
 );
 
