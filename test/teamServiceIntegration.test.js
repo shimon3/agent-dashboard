@@ -273,6 +273,54 @@ test("QA verdict failed : la tache mutative n'est JAMAIS integree", async () => 
 // --- 3 : A + B -> C, attend les DEUX integrations -----------------------------
 
 test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant que les DEUX ne sont pas integrees, puis demarre en voyant les deux resultats", async () => {
+  // --- Instrumentation TEMPORAIRE (diagnostic chronometre CI #26) ---------
+  // performance.now() horodate chaque transition REELLEMENT observee (via
+  // broadcast, deja injectable sans toucher au code de production) ainsi
+  // que le debut/fin de chaque execution simulee (runOnce). Jamais de
+  // chemin ni de secret journalise -- uniquement titre de tache + champs
+  // d'etat + decalage de temps relatif. Sert a produire un diagnostic
+  // riche en cas de timeout ; n'affecte jamais les assertions existantes
+  // du chemin normal (succes).
+  const t0 = performance.now();
+  const timeline = [];
+  function mark(label) {
+    timeline.push({ t: Math.round(performance.now() - t0), label });
+  }
+  function formatTimeline() {
+    return timeline.map((e) => `  [+${e.t}ms] ${e.label}`).join("\n");
+  }
+  const lastSeenSignature = new Map(); // titre -> signature deja journalisee (dedoublonnage)
+  function onBroadcast(msg) {
+    if (!msg || msg.type !== "task-update" || !msg.task) return;
+    const { title, status, worktreeStatus, integrationStatus, result } = msg.task;
+    if (title !== "A" && title !== "B" && title !== "C") return;
+    const sig = `${status}|${worktreeStatus}|${integrationStatus}`;
+    if (lastSeenSignature.get(title) === sig) return;
+    lastSeenSignature.set(title, sig);
+    const blockedReason = result && result.blockedReason ? ` blockedReason=${result.blockedReason}` : "";
+    mark(`${title}: status=${status} worktreeStatus=${worktreeStatus} integrationStatus=${integrationStatus}${blockedReason}`);
+  }
+  function snapshotLine(state, title) {
+    const t = findTaskByTitle(state, title);
+    return t
+      ? `${title}: status=${t.status} worktreeStatus=${t.worktreeStatus} integrationStatus=${t.integrationStatus}`
+      : `${title}: introuvable`;
+  }
+  function timeoutDiagnostic(label) {
+    const finalState = service.getState();
+    const last = timeline[timeline.length - 1];
+    return (
+      `DIAGNOSTIC TIMEOUT (30000ms, inchange) -- ${label}\n` +
+      `Etats exacts au moment du timeout :\n` +
+      `  ${snapshotLine(finalState, "A")}\n` +
+      `  ${snapshotLine(finalState, "B")}\n` +
+      `  ${snapshotLine(finalState, "C")}\n` +
+      `Derniere operation connue : ${last ? `[+${last.t}ms] ${last.label}` : "aucune (timeline vide)"}\n` +
+      `Chronologie complete depuis le debut du scenario :\n${formatTimeline()}`
+    );
+  }
+  // --- fin instrumentation (declaration) -----------------------------------
+
   const projectDir = tempGitProjectDir();
   const proposal = JSON.stringify({
     complexity: "complex",
@@ -286,23 +334,31 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   const runOnce = makeQueuedRunOnce([
     async () => ({ code: 0, output: proposal }),
     async (provider, prompt, tools, continueSession, options) => {
+      mark("exec_A_start (runOnce simule)");
       fs.writeFileSync(path.join(options.cwd, "a.txt"), "resultat A", "utf8");
+      mark("exec_A_end (runOnce simule)");
       return { code: 0, output: "ok" };
     },
     async (provider, prompt, tools, continueSession, options) => {
+      mark("exec_B_start (runOnce simule)");
       fs.writeFileSync(path.join(options.cwd, "b.txt"), "resultat B", "utf8");
+      mark("exec_B_end (runOnce simule)");
       return { code: 0, output: "ok" };
     },
     async (provider, prompt, tools, continueSession, options) => {
+      mark("exec_C_start (runOnce simule)");
       const seesA = fs.existsSync(path.join(options.cwd, "a.txt"));
       const seesB = fs.existsSync(path.join(options.cwd, "b.txt"));
       assert.ok(seesA && seesB, "C doit voir A ET B des sa creation");
       fs.writeFileSync(path.join(options.cwd, "c.txt"), "resultat C", "utf8");
+      mark("exec_C_end (runOnce simule)");
       return { code: 0, output: "ok" };
     },
   ]);
-  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const service = createTeamService(baseDeps({ projectDir, runOnce, broadcast: onBroadcast }));
+  mark("scenario_start (avant analyze)");
   const p = await service.analyze({ goal: "objectif" });
+  mark("analyze_done (avant start)");
   service.start({ proposalId: p.proposalId });
 
   // CORRECTIF (diagnostic run CI #24) : C ne devient "ready" que lorsque
@@ -327,7 +383,10 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   // DIRECTEMENT la transition de C elle-meme comme condition d'attente —
   // jamais un signal indirect — ce qui elimine toute fenetre de lecture
   // intercalee ou la course pourrait se glisser.
-  await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "blocked");
+  const becameBlocked = await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "blocked");
+  if (!becameBlocked) {
+    throw new Error(timeoutDiagnostic('C n\'a jamais atteint "blocked" dans le delai attendu.'));
+  }
   let state = service.getState();
   const cTask = state.tasks.find((t) => t.title === "C");
   assert.equal(cTask.status, "blocked", "C doit encore attendre l'integration de B, meme si A est deja integree et B deja terminee");
@@ -339,7 +398,10 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   assert.equal(findTaskByTitle(state, "B").status, "completed", "C ne peut etre consideree par le planificateur que si B a REELLEMENT termine");
   assert.notEqual(findTaskByTitle(state, "B").integrationStatus, "integrated", "au moment precis ou C est bloquee, B ne doit pas encore etre integree — sinon ce n'est plus la cause reelle du blocage observe");
 
-  await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "completed");
+  const becameCompleted = await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "completed");
+  if (!becameCompleted) {
+    throw new Error(timeoutDiagnostic('C n\'a jamais atteint "completed" apres son blocage.'));
+  }
   state = service.getState();
   const a = findTaskByTitle(state, "A");
   const b = findTaskByTitle(state, "B");
@@ -348,6 +410,11 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   assert.equal(b.integrationStatus, "integrated");
   assert.equal(c.status, "completed");
   assert.equal(runOnce.calls.length, 4);
+
+  // Chemin normal (succes) : jamais d'echec ici -- visibilite uniquement,
+  // pour comparer les durees reelles d'un scenario sain a un diagnostic de
+  // timeout eventuel. Aucun chemin, aucun secret.
+  console.log(`[diagnostic chronometre A/B/C -- succes]\n${formatTimeline()}`);
 });
 
 // --- 3bis (diagnostic run CI #24, point 5) : B encore "working" au moment
