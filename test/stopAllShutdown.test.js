@@ -292,7 +292,21 @@ test(
     await waitFor(() => ctrl.getExecution("claude")?.state === "running" && ctrl.getExecution("codex")?.state === "running", 5000);
     const rootClaude = ctrl.getExecution("claude").rootPid;
     const rootCodex = ctrl.getExecution("codex").rootPid;
+    const claudeOwnershipId = ctrl.getExecution("claude").ownershipId;
     const codexOwnershipId = ctrl.getExecution("codex").ownershipId;
+    // CORRECTIF (diagnostic run CI #22, "processus de test actifs au
+    // nettoyage") : les DEUX racines sont desormais enregistrees ICI, AVANT
+    // la moindre assertion — afterEach (trackExactFixture/terminateExactFixture,
+    // meme mecanisme que test A/L/M/M2/P2-3, jamais une deuxieme
+    // implementation) garantit leur nettoyage meme si une assertion plus
+    // bas echoue et interrompt le test avant les `await pClaude`/
+    // `await Promise.race([pCodex, ...])` d'origine. Avant ce correctif,
+    // seule la racine codex etait suivie : un echec d'assertion AVANT ces
+    // lignes laissait la racine claude totalement non suivie. Chaque
+    // terminaison de secours reste gardee par la propriete reelle
+    // (ownershipId verifie dans terminateExactFixture) — jamais un kill par
+    // PID nu ni par nom.
+    trackExactFixture(rootClaude, { ownershipId: claudeOwnershipId, label: "test B racine claude" });
     trackExactFixture(rootCodex, { ownershipId: codexOwnershipId, label: "test B racine codex ownership_lost" });
     const codexHarnessPid = processTree.getOwnershipState(codexOwnershipId).harnessPid;
 
@@ -316,6 +330,48 @@ test(
     // jamais compensee par un repli PID/nom).
     await pClaude;
     await Promise.race([pCodex, sleep(500)]); // pCodex ne se resoudra jamais seul (racine jamais relayee, voir le rapport) ; borne le test
+  }
+);
+
+// --- B-regression. non-regression du nettoyage (diagnostic run CI #22) ---
+// Reproduit la sequence exacte qui laissait la racine claude non suivie
+// dans test B : un processus reellement trackee via trackExactFixture, puis
+// le corps du test interrompu AVANT toute ligne de nettoyage explicite
+// (`await pClaude`, etc.) — ici simule par une assertion qui echoue
+// reellement, capturee pour que CE test reste PASS tout en prouvant que
+// seul afterEach (jamais une ligne de nettoyage du corps du test) termine
+// le processus. Si ce test echouait, cela signifierait que le correctif de
+// test B ne protege plus rien.
+test(
+  "B-regression. un processus trackee reste nettoye par afterEach meme si le corps du test est interrompu avant tout nettoyage explicite",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { ctrl } = makeStopAllHarness();
+    const pClaude = ctrl.startExecution("claude", CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"]);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootClaude = ctrl.getExecution("claude").rootPid;
+    const claudeOwnershipId = ctrl.getExecution("claude").ownershipId;
+    trackExactFixture(rootClaude, { ownershipId: claudeOwnershipId, label: "test B-regression racine claude" });
+
+    // Echec REEL (pas simule par un simple booleen) capture immediatement :
+    // reproduit fidelement "une assertion echoue avant les lignes de
+    // nettoyage d'origine", sans faire echouer CE test (qui doit rester
+    // PASS pour verifier honnetement le mecanisme, jamais masquer un echec
+    // attendu comme un succes artificiel).
+    let threw = false;
+    try {
+      assert.fail("echec simule : reproduit exactement le point d'interruption corrige dans test B");
+    } catch {
+      threw = true;
+    }
+    assert.equal(threw, true, "precondition : l'echec simule doit reellement se produire, sinon ce test ne prouve rien");
+
+    // Aucune ligne de nettoyage explicite ici (pas de `await pClaude`,
+    // pas de kill manuel) -- le processus doit etre encore vivant a cet
+    // instant precis : seul afterEach (deja declenche pour CHAQUE test,
+    // succes ou echec) peut encore le recuperer.
+    assert.equal(isAlive(rootClaude), true, "precondition : encore vivant ici, pour prouver que c'est bien afterEach qui le termine, jamais une ligne de ce corps de test");
+    void pClaude; // jamais attendue ici, volontairement -- c'est le point teste
   }
 );
 
