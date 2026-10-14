@@ -39,8 +39,10 @@ function createDispatcher({ maxConcurrent, isProviderBusy, retryIntervalMs = 250
     codex: { HIGH: [], NORMAL: [], LOW: [] },
   };
   const retryTimers = { claude: null, codex: null };
-  // agentId -> { provider, priority } ; permet a stop-all (M3) de savoir
-  // quoi est reellement en cours, pas juste combien.
+  // agentId -> { provider, priority, executionContext } ; permet a stop-all
+  // (M3) de savoir quoi est reellement en cours, pas juste combien. Le
+  // contexte est une identite interne opaque creee par teamService ; le
+  // dispatcher ne l'interprete et ne le modifie jamais.
   const runningJobs = new Map();
 
   function assertKnownProvider(provider) {
@@ -100,7 +102,11 @@ function createDispatcher({ maxConcurrent, isProviderBusy, retryIntervalMs = 250
       const job = dequeueNext(provider);
       if (!job) break;
       active[provider]++;
-      runningJobs.set(job.agentId, { provider, priority: job.priority });
+      runningJobs.set(job.agentId, {
+        provider,
+        priority: job.priority,
+        executionContext: job.executionContext,
+      });
       Promise.resolve()
         .then(() => job.run())
         .then(
@@ -122,11 +128,11 @@ function createDispatcher({ maxConcurrent, isProviderBusy, retryIntervalMs = 250
 
   // `run` doit renvoyer une Promise (l'appel CLI reel, ou un mock dans les
   // tests). Le dispatcher ne connait jamais claude/codex directement.
-  function schedule(provider, agentId, run, { priority = "NORMAL" } = {}) {
+  function schedule(provider, agentId, run, { priority = "NORMAL", executionContext = null } = {}) {
     assertKnownProvider(provider);
     if (!PRIORITIES.includes(priority)) throw new Error(`Priorite inconnue: ${priority}`);
     return new Promise((resolve, reject) => {
-      queues[provider][priority].push({ agentId, run, resolve, reject, priority });
+      queues[provider][priority].push({ agentId, run, resolve, reject, priority, executionContext });
       pump(provider);
     });
   }

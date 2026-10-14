@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createDispatcher } = require("../orchestrator/dispatcher");
+const { createTeamExecutionContext } = require("../orchestrator/executionContext");
 
 function deferred() {
   let resolve;
@@ -232,4 +233,34 @@ test("stats() reflete limites, actifs et file d'attente en temps reel", async ()
   assert.equal(stats.running[0].agentId, "a1");
 
   d1.resolve();
+});
+
+test("le dispatcher propage l'identite Team immuable sans l'interpreter ni la modifier", async () => {
+  const dispatcher = createDispatcher();
+  const blocker = deferred();
+  const executionContext = createTeamExecutionContext({
+    projectId: "project-1",
+    runId: "run-1",
+    taskId: "task-1",
+    agentId: "agent-1",
+  });
+
+  const running = dispatcher.schedule("codex", "agent-1", async () => blocker.promise, {
+    executionContext,
+  });
+  await tick();
+
+  const [job] = dispatcher.stats().running;
+  assert.equal(job.executionContext, executionContext);
+  assert.equal(Object.isFrozen(job.executionContext), true);
+  assert.deepEqual(job.executionContext, {
+    kind: "team-task",
+    projectId: "project-1",
+    runId: "run-1",
+    taskId: "task-1",
+    agentId: "agent-1",
+  });
+
+  blocker.resolve();
+  await running;
 });

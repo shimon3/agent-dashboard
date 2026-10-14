@@ -40,6 +40,7 @@
 // SEC-P0.7B, defaut MEDIUM "stopRequested leak").
 
 const crypto = require("crypto");
+const { copyTrustedExecutionContext } = require("./executionContext");
 
 const TERMINAL_RECORD_STATES = new Set(["terminated", "ownership_lost"]);
 
@@ -247,6 +248,13 @@ function createExecutionOwnershipController({
       return Promise.reject(err);
     }
 
+    let executionContext;
+    try {
+      executionContext = copyTrustedExecutionContext(options.executionContext);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
     const executionId = crypto.randomUUID();
     const record = {
       executionId,
@@ -263,6 +271,15 @@ function createExecutionOwnershipController({
       stopInFlightPromise: null,
       settleRootExit: null,
     };
+    // Le record reste mutable pour sa machine d'etats, mais son identite
+    // metier ne peut ni etre remplacee ni supprimee par un consommateur qui
+    // obtient la reference historique exposee par getExecution().
+    Object.defineProperty(record, "executionContext", {
+      value: executionContext,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
     activeExecutions[provider] = record;
     busy[provider] = true;
 
@@ -380,15 +397,27 @@ function createExecutionOwnershipController({
 
   // stopExecution(provider) -> { outcome, executionId?, result? }
   //
-  // outcome ∈ "not_running" | "pending" | "stopped" | "ownership_lost" |
-  //           "timeout_exhausted"
+  // outcome ∈ "not_running" | "execution_mismatch" | "pending" |
+  //           "stopped" | "ownership_lost" | "timeout_exhausted"
   //
   // JAMAIS "not_running" tant qu'une execution reste enregistree pour ce
   // provider — y compris pendant la reconciliation post-sortie-naturelle,
   // y compris en etat ownership_lost (defaut HIGH SEC-P0.7B corrige ici).
-  async function stopExecution(provider) {
+  async function stopExecution(provider, { expectedExecutionId } = {}) {
     const record = reconcileWithProcessTree(activeExecutions[provider]);
     if (!record) return { outcome: "not_running" };
+
+    // Arret cible fail-closed : un appelant qui a selectionne une execution
+    // precise ne doit JAMAIS arreter celle qui l'aurait remplacee entre sa
+    // lecture et cet appel. Les appels historiques sans expectedExecutionId
+    // gardent exactement leur comportement global par provider.
+    if (expectedExecutionId !== undefined && record.executionId !== expectedExecutionId) {
+      return {
+        outcome: "execution_mismatch",
+        expectedExecutionId,
+        executionId: record.executionId,
+      };
+    }
 
     // Intention d'arret portee PAR L'EXECUTION elle-meme, jamais un
     // drapeau partage par provider (defaut MEDIUM SEC-P0.7B corrige ici) —

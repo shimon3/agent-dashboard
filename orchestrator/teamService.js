@@ -30,6 +30,7 @@ const projectMilestonesModule = require("./projectMilestones");
 const conversationsModule = require("./conversations");
 const conversationStore = require("./conversationStore");
 const sessionIdsModule = require("./sessionIds");
+const { createTeamExecutionContext } = require("./executionContext");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -1508,7 +1509,16 @@ function createTeamService(deps) {
       }
     }
 
-    dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent), { priority: "NORMAL" }).catch((err) => {
+    const teamExecutionContext = createTeamExecutionContext({
+      projectId: run.projectId,
+      runId: run.id,
+      taskId: task.id,
+      agentId: agent.id,
+    });
+    dispatcher.schedule(agent.provider, agent.id, () => executeTask(run, task, agent, teamExecutionContext), {
+      priority: "NORMAL",
+      executionContext: teamExecutionContext,
+    }).catch((err) => {
       // SEC-P0.7C / SEC-P0.7 Blocker #4 : une exception BRUTE (non structuree
       // en {ok:false}) qui echappe entierement a executeTask ne doit JAMAIS se
       // contenter d'etre journalisee — sans ceci, la tache reste "working" et
@@ -2115,7 +2125,7 @@ function createTeamService(deps) {
     return true;
   }
 
-  async function executeTask(run, task, agent) {
+  async function executeTask(run, task, agent, teamExecutionContext) {
     // SEC-P0.2 : l'etat de permission persiste est revalide au dernier point
     // avant dispatch, afin qu'aucun planner/failover/retry ne puisse elargir
     // les droits au-dela du plafond statique du role.
@@ -2274,7 +2284,10 @@ function createTeamService(deps) {
         } catch (err) {
           logDebug("info", `[Equipe] Lecture usage (avant) impossible pour la tache ${task.id} : ${err.message}`);
         }
-        res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false, { cwd: dir });
+        res = await runOnce(agent.provider, retryNotice + buildTaskPrompt(task, agent, dependencyTasks), agent.permissions.join(","), false, {
+          cwd: dir,
+          executionContext: teamExecutionContext,
+        });
         try {
           scanUsage();
           const usageAfter = getUsageSnapshot(agent.provider);

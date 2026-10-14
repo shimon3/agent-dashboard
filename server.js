@@ -1438,6 +1438,10 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       .startExecution(cliAgent, resolvedPath, args, {
         cwd: executionDir,
         stdinFilePath,
+        // Identite opaque creee uniquement par teamService. Jamais lue dans
+        // req.body ni reconstruite ici ; executionOwnership refuse tout
+        // objet ressemblant mais non marque par la fabrique interne.
+        executionContext: options.executionContext,
         onStdout: (line) => {
           const text = `${line}\n`;
           stdoutOutput += text;

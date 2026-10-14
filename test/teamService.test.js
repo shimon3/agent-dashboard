@@ -1324,6 +1324,37 @@ test("getState renvoie null run pour un projet sans historique", () => {
 
 // --- stopRun / stopAll ------------------------------------------------------
 
+test("SEC-P1A : une tache Team propage la meme identite immuable au dispatcher et a runOnce", async () => {
+  const calls = [];
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    calls.push({ provider, prompt, tools, continueSession, options });
+    if (calls.length === 1) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const service = createTeamService(baseDeps({ runOnce }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  const started = service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].options.executionContext, undefined, "le planner n'est pas une execution de tache Team rattachee a un run");
+
+  const context = calls[1].options.executionContext;
+  const state = service.getState();
+  assert.equal(Object.isFrozen(context), true);
+  assert.deepEqual(context, {
+    kind: "team-task",
+    projectId: state.run.projectId,
+    runId: state.run.id,
+    taskId: state.tasks[0].id,
+    agentId: started.agents[0].id,
+  });
+
+  const running = service._dispatcher.stats().running;
+  assert.equal(running.length, 0, "precondition finale : la tache simulee est terminee");
+});
+
 test("stopRun sans run actif est un no-op idempotent", () => {
   const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
   const result = service.stopRun({ requestId: "r1" });
