@@ -264,3 +264,41 @@ test("le dispatcher propage l'identite Team immuable sans l'interpreter ni la mo
   blocker.resolve();
   await running;
 });
+
+test("SEC-P1B : clearQueuedForRun retire uniquement les jobs en attente du couple projectId/runId", async () => {
+  const dispatcher = createDispatcher();
+  const blocker = deferred();
+  const ctx = (projectId, runId, taskId) => createTeamExecutionContext({ projectId, runId, taskId, agentId: `agent-${taskId}` });
+  const runningCtx = ctx("p1", "r1", "t-running");
+
+  const running = dispatcher.schedule("codex", "agent-running", async () => blocker.promise, { executionContext: runningCtx });
+  await tick();
+  const order = [];
+  const settled = (label, promise) => promise.then(() => order.push(`${label}:ok`), (err) => order.push(`${label}:${err.message}`));
+  const targetA = settled("A", dispatcher.schedule("codex", "a", async () => "A", { executionContext: ctx("p1", "r1", "ta") }));
+  const otherRun = settled("B", dispatcher.schedule("codex", "b", async () => order.push("B:run"), { executionContext: ctx("p1", "r2", "tb") }));
+  const noContext = settled("C", dispatcher.schedule("codex", "c", async () => order.push("C:run")));
+  const otherProject = settled("D", dispatcher.schedule("claude", "d", async () => order.push("D:run"), { executionContext: ctx("p2", "r1", "td") }));
+  const targetE = settled("E", dispatcher.schedule("codex", "e", async () => "E", { executionContext: ctx("p1", "r1", "te"), priority: "HIGH" }));
+  await tick();
+
+  const cleared = dispatcher.clearQueuedForRun({ projectId: "p1", runId: "r1" }, "arret cible");
+  assert.equal(cleared, 2);
+  await Promise.all([targetA, targetE]);
+  assert.deepEqual(order.filter((o) => o.startsWith("A") || o.startsWith("E")).sort(), ["A:arret cible", "E:arret cible"]);
+  assert.deepEqual(dispatcher.stats().running.map((j) => j.agentId), ["agent-running"], "un job deja en cours n'est jamais touche");
+
+  blocker.resolve();
+  await running;
+  await Promise.all([otherRun, noContext, otherProject]);
+  assert.ok(order.includes("D:run"), "autre projet (autre provider) jamais touche");
+  assert.ok(order.includes("B:run") && order.includes("C:run"), "autre run et job hors Team toujours executes");
+  assert.ok(order.indexOf("B:run") < order.indexOf("C:run"), "ordre FIFO preserve sur codex");
+});
+
+test("SEC-P1B : clearQueuedForRun exige un projectId et un runId non vides", () => {
+  const dispatcher = createDispatcher();
+  for (const bad of [{}, { projectId: "p1" }, { runId: "r1" }, { projectId: "", runId: "r1" }, { projectId: "p1", runId: 7 }]) {
+    assert.throws(() => dispatcher.clearQueuedForRun(bad), /projectId et un runId/);
+  }
+});

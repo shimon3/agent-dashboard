@@ -1355,9 +1355,9 @@ test("SEC-P1A : une tache Team propage la meme identite immuable au dispatcher e
   assert.equal(running.length, 0, "precondition finale : la tache simulee est terminee");
 });
 
-test("stopRun sans run actif est un no-op idempotent", () => {
+test("stopRun sans run actif est un no-op idempotent", async () => {
   const service = createTeamService(baseDeps({ runOnce: makeQueuedRunOnce([]) }));
-  const result = service.stopRun({ requestId: "r1" });
+  const result = await service.stopRun({ requestId: "r1" });
   assert.equal(result.stopped, false);
   assert.equal(result.alreadyStopped, true);
 });
@@ -1374,7 +1374,7 @@ test("stopRun pendant une tache en cours la marque failed+interrupted, jamais wo
   await settle();
 
   assert.equal(service.getState().tasks[0].status, "working");
-  const result = service.stopRun({ requestId: "stop-1" });
+  const result = await service.stopRun({ requestId: "stop-1" });
   assert.equal(result.stopped, true);
   assert.equal(result.tasksInterrupted, 1);
 
@@ -1384,7 +1384,7 @@ test("stopRun pendant une tache en cours la marque failed+interrupted, jamais wo
   assert.equal(snap.run.status, "stopped");
 
   // Un second stopRun est idempotent : plus rien n'est actif.
-  const again = service.stopRun({ requestId: "stop-2" });
+  const again = await service.stopRun({ requestId: "stop-2" });
   assert.equal(again.alreadyStopped, true);
 
   blocker.resolve({ code: 0, output: "trop tard" }); // laisse la promesse en cours se terminer proprement
@@ -4350,9 +4350,9 @@ test("SEC-P0.7 Blocker #4 D : la recuperation est un no-op si une AUTRE voie (st
 
   assert.equal(service.getState().tasks[0].status, "ready");
 
-  // Entrypoint DIFFERENT de C (stopRun, arret d'UN SEUL run, synchrone) —
+  // Entrypoint DIFFERENT de C (stopRun, arret d'UN SEUL run) —
   // prouve que le garde-fou d'idempotence n'est pas specifique a stopAll.
-  const stopResult = service.stopRun({ requestId: "cancel-2" });
+  const stopResult = await service.stopRun({ requestId: "cancel-2" });
   assert.equal(stopResult.stopped, true);
 
   const stateAfterStop = service.getState();
@@ -4555,4 +4555,958 @@ test("SEC-P0.7 Blocker #4 H : la recuperation elle-meme n'effectue jamais d'inte
   // supprime jamais de fichier de son propre chef.
   const after = fs.readdirSync(projectDir).sort();
   assert.deepEqual(after, before, "la recuperation ne doit jamais muter le contenu du repertoire projet");
+});
+
+// --- SEC-P1B : arret cible et verifie d'un run Equipe ------------------------
+// Ces tests traversent le VRAI controleur executionOwnership (processTree
+// simule) avec un runOnce de meme forme que server.js:runOnce (synchrone
+// jusqu'a startExecution) : TeamService -> runOnce -> record d'ownership ->
+// stopRun -> stopExecution(provider, { expectedExecutionId }). Aucun
+// processus reel n'est lance ni arrete.
+
+const { createExecutionOwnershipController } = require("../orchestrator/executionOwnership");
+const { createTeamExecutionContext } = require("../orchestrator/executionContext");
+
+function makeOwnershipHarness({ stopTracked, getOwnershipState, spawnGate } = {}) {
+  const busy = { claude: false, codex: false };
+  const spawned = [];
+  const stopCalls = [];
+  let seq = 0;
+  const processTree = {
+    spawnTracked: async (command, args, opts) => {
+      const ownershipId = `ownership-${++seq}`;
+      spawned.push({ ownershipId, opts });
+      if (spawnGate) await spawnGate(ownershipId);
+      return { ownershipId, rootPid: 4000 + seq, spawnState: "owned_running" };
+    },
+    getOwnershipState: (ownershipId) => (getOwnershipState ? getOwnershipState(ownershipId) : { state: "owned_running" }),
+    reconcileSpawn: async () => ({ state: "owned_running" }),
+    stopTracked: async (ownershipId) => {
+      stopCalls.push(ownershipId);
+      return stopTracked ? stopTracked(ownershipId) : { ok: true, ownershipId, pidsBefore: [1], pidsAfter: [] };
+    },
+  };
+  const controller = createExecutionOwnershipController({ processTree, busy, retryDelaysMs: [1, 1, 1] });
+  const startForTeam = (provider, options = {}) =>
+    controller
+      .startExecution(provider, "C:\\fake-agent.exe", [], { executionContext: options.executionContext })
+      .then((r) => ({ code: r.code, output: r.output || "", stoppedByUser: r.stoppedByUser, executionId: r.executionId }));
+  // Planner (aucun contexte Team) servi directement, taches Team via le
+  // controleur d'ownership reel.
+  const makeRunOnce = (plan = SIMPLE_PROPOSAL) => {
+    const calls = [];
+    const fn = async (provider, prompt, tools, continueSession, options = {}) => {
+      calls.push({ provider, options });
+      if (!options.executionContext) return { code: 0, output: plan };
+      return startForTeam(provider, options);
+    };
+    fn.calls = calls;
+    return fn;
+  };
+  const deps = {
+    busy,
+    activeExecutions: controller.activeExecutions,
+    getExecution: controller.getExecution,
+    stopExecution: controller.stopExecution,
+  };
+  return { busy, controller, spawned, stopCalls, makeRunOnce, deps };
+}
+
+function eventsOfType(runId, type) {
+  return decisions.getEvents(runId).filter((e) => e.type === type);
+}
+
+test("SEC-P1B A : stopRun arrete reellement l'execution Team active par son identite et attend la confirmation", async () => {
+  const h = makeOwnershipHarness();
+  const runOnce = h.makeRunOnce();
+  const service = createTeamService(baseDeps({ runOnce, ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  const record = h.controller.getExecution("codex");
+  assert.ok(record, "precondition : execution Team enregistree");
+  assert.equal(record.state, "running");
+  const runId = service.getState().run.id;
+  assert.equal(record.executionContext.runId, runId);
+
+  const result = await service.stopRun({ requestId: "p1b-a" });
+  assert.equal(result.stopped, true);
+  assert.equal(result.runId, runId);
+  assert.equal(result.verified, true);
+  assert.deepEqual(result.executions.confirmed.map((e) => e.executionId), [record.executionId]);
+  assert.equal(result.executions.confirmed[0].taskId, service.getState().tasks[0].id);
+  for (const k of ["pending", "unconfirmed", "ownershipLost", "executionMismatch", "stopErrors"]) {
+    assert.deepEqual(result.executions[k], [], `${k} doit etre vide`);
+  }
+  assert.deepEqual(h.stopCalls, [record.ownershipId], "exactement une terminaison, sur l'ownership de CE run");
+  assert.equal(h.controller.getExecution("codex"), null, "slot provider libere seulement apres confirmation");
+  assert.equal(h.busy.codex, false);
+
+  await settle(8);
+  const snap = service.getState();
+  assert.equal(snap.run.status, "stopped");
+  assert.equal(snap.tasks[0].status, "failed");
+  assert.equal(snap.tasks[0].result.interrupted, true);
+  assert.equal(eventsOfType(runId, "task_completed").length, 0);
+  assert.equal(eventsOfType(runId, "run_stop_verified").length, 1);
+  assert.equal(runOnce.calls.length, 2, "aucune nouvelle tentative apres l'arret");
+});
+
+test("SEC-P1B B : stopRun ne touche jamais une execution hors Team (chat) sur un autre provider ni le drapeau stopRequested partage", async () => {
+  const h = makeOwnershipHarness();
+  const stopRequested = { claude: false, codex: false };
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), stopRequested, ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  // Chat Claude concurrent : execution trackee SANS contexte Team.
+  const chat = h.controller.startExecution("claude", "C:\\fake-claude.exe", [], {});
+  await settle(3);
+  const chatRecord = h.controller.getExecution("claude");
+  const teamRecord = h.controller.getExecution("codex");
+  assert.ok(chatRecord && teamRecord);
+
+  const result = await service.stopRun({ requestId: "p1b-b" });
+  assert.deepEqual(result.executions.confirmed.map((e) => e.provider), ["codex"]);
+  assert.equal(h.controller.getExecution("claude"), chatRecord, "le chat reste enregistre");
+  assert.equal(chatRecord.state, "running");
+  assert.equal(chatRecord.stopRequested, false);
+  assert.equal(h.busy.claude, true);
+  assert.deepEqual(h.stopCalls, [teamRecord.ownershipId]);
+  assert.deepEqual(stopRequested, { claude: false, codex: false }, "le drapeau legacy par provider n'est jamais pose par stopRun");
+
+  await h.controller.stopExecution("claude");
+  await chat;
+});
+
+test("SEC-P1B C : seuls les jobs en file de CE run sont retires ; une execution d'un AUTRE run sur le meme provider n'est jamais arretee", async () => {
+  const h = makeOwnershipHarness();
+  const projectDir = tempProjectDir();
+  const runOnce = h.makeRunOnce();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, ...h.deps }));
+
+  // Execution Team d'un AUTRE run (meme projet) qui occupe deja codex.
+  const foreignContext = createTeamExecutionContext({
+    projectId: projectIdFor(projectDir),
+    runId: "run-etranger",
+    taskId: "task-etrangere",
+    agentId: "agent-etranger",
+  });
+  const foreign = h.controller.startExecution("codex", "C:\\fake-codex.exe", [], { executionContext: foreignContext });
+  await settle(3);
+  const foreignRecord = h.controller.getExecution("codex");
+
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  // Job sans contexte (hors Team) mis en file sur le meme provider.
+  let unrelatedRan = false;
+  const unrelated = service._dispatcher.schedule("codex", "job-hors-team", async () => {
+    unrelatedRan = true;
+    return "ok";
+  });
+  assert.equal(service._dispatcher.stats().queued.codex, 2, "precondition : job Team + job hors Team en attente");
+
+  const result = await service.stopRun({ requestId: "p1b-c" });
+  assert.equal(result.clearedFromQueue, 1, "seul le job de CE run est retire");
+  assert.deepEqual(result.untargeted.map((e) => [e.runId, e.executionId]), [["run-etranger", foreignRecord.executionId]], "rapportee, jamais ciblee");
+  assert.equal(service._dispatcher.stats().queued.codex, 1, "le job hors Team reste en file");
+  for (const k of ["confirmed", "pending", "unconfirmed", "ownershipLost", "executionMismatch", "stopErrors"]) {
+    assert.deepEqual(result.executions[k], [], `${k} doit etre vide`);
+  }
+  assert.equal(h.controller.getExecution("codex"), foreignRecord);
+  assert.equal(foreignRecord.stopRequested, false);
+  assert.deepEqual(h.stopCalls, [], "aucune terminaison envoyee");
+  assert.equal(runOnce.calls.length, 1, "la tache Team n'a jamais ete lancee");
+
+  await h.controller.stopExecution("codex");
+  await foreign;
+  assert.equal(await unrelated, "ok");
+  assert.equal(unrelatedRan, true);
+  await settle(4);
+  assert.equal(runOnce.calls.length, 1, "toujours aucun lancement Team apres liberation du provider");
+});
+
+test("SEC-P1B D : arret pendant le demarrage -> pending, puis arret differe applique des que l'ownership est connue", async () => {
+  const gate = deferred();
+  const h = makeOwnershipHarness({ spawnGate: () => gate.promise });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  const record = h.controller.getExecution("codex");
+  assert.equal(record.state, "starting");
+  const result = await service.stopRun({ requestId: "p1b-d" });
+  assert.equal(result.verified, false, "pending n'est jamais un arret confirme");
+  assert.deepEqual(result.executions.pending.map((e) => e.executionId), [record.executionId]);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.equal(record.stopRequested, true);
+  assert.deepEqual(h.stopCalls, []);
+
+  gate.resolve();
+  await settle(10);
+  assert.deepEqual(h.stopCalls, [record.ownershipId], "arret differe applique sur l'ownership finalement connue");
+  assert.equal(h.controller.getExecution("codex"), null);
+  assert.equal(h.busy.codex, false);
+  const snap = service.getState();
+  assert.equal(snap.tasks[0].status, "failed");
+  assert.equal(snap.tasks[0].result.interrupted, true);
+  assert.equal(eventsOfType(snap.run.id, "task_completed").length, 0);
+});
+
+test("SEC-P1B E : terminaison non confirmee -> unconfirmed, jamais un succes, provider toujours verrouille", async () => {
+  let stopOk = false;
+  const h = makeOwnershipHarness({
+    stopTracked: (ownershipId) => (stopOk ? { ok: true, ownershipId } : { ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId }),
+  });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const record = h.controller.getExecution("codex");
+
+  const result = await service.stopRun({ requestId: "p1b-e" });
+  assert.equal(result.verified, false);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.equal(result.executions.unconfirmed.length, 1);
+  assert.equal(result.executions.unconfirmed[0].executionId, record.executionId);
+  assert.equal(result.executions.unconfirmed[0].reasonCode, "timeout_exhausted");
+  assert.equal(h.stopCalls.length, 4, "politique de retry bornee existante inchangee (1 + 3)");
+  assert.equal(record.state, "stop_unconfirmed");
+  assert.equal(h.busy.codex, true, "jamais de liberation sans preuve");
+
+  stopOk = true;
+  assert.equal((await h.controller.stopExecution("codex")).outcome, "stopped");
+  await settle(6);
+});
+
+test("SEC-P1B F : ownership_lost est rapporte tel quel, sans aucune tentative de terminaison", async () => {
+  let lost = false;
+  const h = makeOwnershipHarness({ getOwnershipState: () => ({ state: lost ? "ownership_lost" : "owned_running" }) });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const record = h.controller.getExecution("codex");
+
+  lost = true;
+  const result = await service.stopRun({ requestId: "p1b-f" });
+  assert.equal(result.verified, false);
+  assert.deepEqual(result.executions.ownershipLost.map((e) => e.executionId), [record.executionId]);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.deepEqual(h.stopCalls, []);
+  assert.equal(h.busy.codex, true, "ownership_lost garde le provider verrouille");
+});
+
+test("SEC-P1B G : execution_mismatch est rapporte distinctement et l'appel transmet toujours expectedExecutionId", async () => {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  let fakeRecord = null;
+  const stopCalls = [];
+  const service = createTeamService(
+    baseDeps({
+      runOnce,
+      getExecution: (provider) => (provider === "codex" ? fakeRecord : null),
+      stopExecution: async (provider, options) => {
+        stopCalls.push({ provider, options });
+        return { outcome: "execution_mismatch", expectedExecutionId: options.expectedExecutionId, executionId: "exec-remplacante" };
+      },
+    })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const snap = service.getState();
+  fakeRecord = {
+    executionId: "exec-du-run",
+    state: "running",
+    executionContext: createTeamExecutionContext({
+      projectId: snap.run.projectId,
+      runId: snap.run.id,
+      taskId: snap.tasks[0].id,
+      agentId: snap.agents[0].id,
+    }),
+  };
+
+  const result = await service.stopRun({ requestId: "p1b-g" });
+  assert.deepEqual(stopCalls, [{ provider: "codex", options: { expectedExecutionId: "exec-du-run" } }]);
+  assert.equal(result.executions.executionMismatch.length, 1);
+  assert.equal(result.executions.executionMismatch[0].executionId, "exec-du-run");
+  assert.equal(result.executions.executionMismatch[0].currentExecutionId, "exec-remplacante");
+  assert.deepEqual(result.executions.confirmed, []);
+
+  blocker.resolve({ code: 0, output: "fin" });
+  await settle(6);
+});
+
+test("SEC-P1B H : une tache en preparation (worktree) au moment de l'arret n'est jamais mise en file ni lancee", async () => {
+  const gate = deferred();
+  const fake = makeFakeWorktreeService();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL })]);
+  const worktreeService = { ...fake, createWorktree: async (args) => { await gate.promise; return fake.createWorktree(args); } };
+  const service = createTeamService(baseDeps({ runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(6);
+  assert.equal(service.getState().tasks[0].status, "ready");
+
+  const result = await service.stopRun({ requestId: "p1b-h" });
+  assert.equal(result.stopped, true);
+  gate.resolve();
+  await settle(10);
+
+  assert.equal(runOnce.calls.length, 1, "aucun lancement apres la barriere");
+  const stats = service._dispatcher.stats();
+  assert.equal(stats.queued.codex + stats.queued.claude, 0);
+  assert.equal(stats.running.length, 0);
+  assert.equal(service.getState().tasks[0].status, "failed");
+});
+
+test("SEC-P1B I : un resultat de succes tardif n'est jamais applique, ni retente, ni integre", async () => {
+  const blocker = deferred();
+  const debugLines = [];
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const service = createTeamService(baseDeps({ runOnce, logDebug: (level, msg) => debugLines.push(msg) }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const runId = service.getState().run.id;
+  assert.equal(service.getState().tasks[0].status, "working");
+
+  await service.stopRun({ requestId: "p1b-i" });
+  // Sortie naturelle concurrente : code 0 SANS stoppedByUser et sans fichier
+  // ecrit — sans la barriere, executeTask relancerait une 2e tentative.
+  blocker.resolve({ code: 0, output: "trop tard" });
+  await settle(10);
+
+  assert.equal(runOnce.calls.length, 2, "aucune tentative supplementaire (makeQueuedRunOnce leverait sinon)");
+  const snap = service.getState();
+  assert.equal(snap.tasks[0].status, "failed");
+  assert.equal(snap.tasks[0].result.interrupted, true);
+  assert.equal(snap.tasks[0].integrationStatus, "none", "jamais marquee awaiting_integration ni integree");
+  assert.equal(eventsOfType(runId, "integration_started").length, 0);
+  assert.equal(eventsOfType(runId, "task_completed").length, 0);
+  assert.equal(eventsOfType(runId, "task_late_result_discarded").length, 1);
+  assert.equal(debugLines.some((l) => /exception inattendue/.test(l)), false, "aucune exception de transition masquee");
+});
+
+test("SEC-P1B J : un echec provider tardif ne declenche jamais de failover", async () => {
+  const blocker = deferred();
+  let authProbes = 0;
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const service = createTeamService(
+    baseDeps({
+      runOnce,
+      checkClaudeAuth: async () => { authProbes++; return { connected: true }; },
+      checkCodexAuth: async () => { authProbes++; return { connected: true }; },
+    })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const runId = service.getState().run.id;
+  const probesBeforeStop = authProbes;
+
+  await service.stopRun({ requestId: "p1b-j" });
+  blocker.resolve({ code: -1, output: "", error: "spawn impossible" });
+  await settle(10);
+
+  const snap = service.getState();
+  assert.equal(eventsOfType(runId, "provider_failover").length, 0);
+  assert.equal(authProbes, probesBeforeStop, "aucune sonde de failover apres l'arret");
+  assert.equal(snap.tasks[0].provider, "codex");
+  assert.equal(snap.agents[0].provider, "codex");
+  assert.equal(snap.tasks[0].status, "failed");
+  assert.equal(snap.tasks[0].result.interrupted, true);
+});
+
+test("SEC-P1B K : une integration Git deja entree dans sa section critique va jusqu'au bout malgre l'arret", async () => {
+  const projectDir = tempProjectDir();
+  const worktreeDir = tempProjectDir();
+  const commitGate = deferred();
+  const commitEntered = deferred();
+  const cherryPicks = [];
+  const fake = makeFakeWorktreeService();
+  const worktreeService = {
+    ...fake,
+    createWorktree: async () => ({
+      ok: true,
+      worktreePath: worktreeDir,
+      branchName: "agent-dashboard/p1b/k",
+      baseCommit: "0".repeat(40),
+    }),
+    commitWorktreeChanges: async () => {
+      commitEntered.resolve();
+      await commitGate.promise;
+      return { ok: true, commitSha: "c".repeat(40) };
+    },
+    inspectMainIntegrationState: async () => ({ ok: true, head: "a".repeat(40) }),
+    cherryPickIntoMain: async (args) => {
+      cherryPicks.push(args.commitSha);
+      return { ok: true, newHead: "b".repeat(40) };
+    },
+  };
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreeService }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  // Synchronisation sur l'entree REELLE dans commitWorktreeChanges, jamais
+  // sur un nombre de ticks.
+  await commitEntered.promise;
+  assert.equal(service.getState().tasks[0].integrationStatus, "integrating", "precondition : section critique d'integration entamee");
+  assert.deepEqual(cherryPicks, [], "precondition : cherry-pick pas encore engage");
+
+  const result = await service.stopRun({ requestId: "p1b-k" });
+  assert.equal(result.stopped, true);
+  assert.equal(result.tasksInterrupted, 0, "une tache deja completed n'est jamais reecrite");
+
+  commitGate.resolve();
+  await settle(12);
+  const snap = service.getState();
+  assert.deepEqual(cherryPicks, ["c".repeat(40)], "le cherry-pick deja engage est mene a son terme, une seule fois");
+  assert.equal(snap.tasks[0].status, "completed");
+  assert.equal(snap.tasks[0].integrationStatus, "integrated");
+  assert.equal(snap.run.status, "stopped");
+});
+
+test("SEC-P1B L : Stop All global reste inchange et arrete toujours toutes les executions trackees, Team ou non", async () => {
+  const h = makeOwnershipHarness();
+  const stopRequested = { claude: false, codex: false };
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), stopRequested, ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const chat = h.controller.startExecution("claude", "C:\\fake-claude.exe", [], {});
+  await settle(3);
+
+  const result = await service.stopAll({ requestId: "p1b-l" });
+  assert.deepEqual([...result.terminated].sort(), ["claude", "codex"]);
+  assert.deepEqual(stopRequested, { claude: true, codex: true }, "comportement global historique conserve");
+  assert.equal(h.stopCalls.length, 2);
+  assert.equal(service.getState().run.status, "stopped");
+  await chat;
+  await settle(6);
+});
+
+// --- SEC-P1B : renforcement (erreurs, concurrence, re-appels, limites) ------
+
+// Run actif avec UNE tache Team bloquee dans un runOnce simule, et un record
+// d'execution factice rattache a CE run sur codex (lu via getExecution).
+async function startRunWithFakeExecution(makeDeps = () => ({})) {
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const holder = { record: null };
+  const service = createTeamService(
+    baseDeps({ runOnce, getExecution: (provider) => (provider === "codex" ? holder.record : null), ...makeDeps(holder) })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const snap = service.getState();
+  holder.record = {
+    executionId: "exec-du-run",
+    state: "running",
+    executionContext: createTeamExecutionContext({
+      projectId: snap.run.projectId,
+      runId: snap.run.id,
+      taskId: snap.tasks[0].id,
+      agentId: snap.agents[0].id,
+    }),
+  };
+  return { service, blocker, holder, runId: snap.run.id };
+}
+
+async function finishBlockedTask(ctx) {
+  ctx.blocker.resolve({ code: 0, output: "fin" });
+  await settle(6);
+}
+
+for (const [label, stopExecution] of [
+  ["exception synchrone", () => { throw new Error("autorite indisponible"); }],
+  ["promesse rejetee", async () => { throw new Error("autorite indisponible"); }],
+]) {
+  test(`SEC-P1B M : stopExecution leve (${label}) -> stopErrors renseigne, verified=false, jamais confirme`, async () => {
+    const ctx = await startRunWithFakeExecution(() => ({ stopExecution }));
+    const result = await ctx.service.stopRun({ requestId: "p1b-m" });
+    assert.equal(result.stopped, true);
+    assert.equal(result.verified, false);
+    assert.deepEqual(result.executions.confirmed, []);
+    assert.equal(result.executions.stopErrors.length, 1);
+    assert.equal(result.executions.stopErrors[0].executionId, "exec-du-run");
+    assert.match(result.executions.stopErrors[0].error, /autorite indisponible/);
+    const event = eventsOfType(ctx.runId, "run_stop_verified")[0];
+    assert.equal(event.payload.verified, false);
+    await finishBlockedTask(ctx);
+  });
+}
+
+test("SEC-P1B N : sans autorite de terminaison injectee, l'execution du run est 'unconfirmed', jamais confirmee", async () => {
+  const ctx = await startRunWithFakeExecution();
+  const result = await ctx.service.stopRun({ requestId: "p1b-n" });
+  assert.equal(result.verified, false);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.deepEqual(result.executions.unconfirmed, [
+    { provider: "codex", executionId: "exec-du-run", taskId: ctx.holder.record.executionContext.taskId, agentId: ctx.holder.record.executionContext.agentId, reasonCode: "NO_VERIFIED_STOP_AUTHORITY" },
+  ]);
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1B O1 : erreur interne AVANT la selection du run -> resultat explicite, aucune rejection, rien d'applique", async () => {
+  let failProjectDir = false;
+  const projectDir = tempProjectDir();
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: 0, output: SIMPLE_PROPOSAL }), async () => blocker.promise]);
+  const service = createTeamService(
+    baseDeps({
+      projectDir,
+      runOnce,
+      getProjectDir: () => {
+        if (failProjectDir) throw new Error("lecture projet impossible");
+        return projectDir;
+      },
+    })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+
+  failProjectDir = true;
+  const promise = service.stopRun({ requestId: "p1b-o1" });
+  await assert.doesNotReject(promise);
+  const result = await promise;
+  assert.equal(result.stopped, false);
+  assert.equal(result.verified, undefined, "jamais de champ verified sur un echec");
+  assert.equal(result.error.code, "STOP_RUN_FAILED");
+  assert.match(result.error.message, /lecture projet impossible/);
+  failProjectDir = false;
+  assert.equal(service.getState().run.status, "executing", "rien n'a ete applique");
+  blocker.resolve({ code: 0, output: "fin" });
+  await settle(6);
+});
+
+test("SEC-P1B O2 : une erreur de lecture sur claude est rapportee dans stopErrors et n'empeche jamais l'arret de l'execution codex du run", async () => {
+  const stopCalls = [];
+  const ctx = await startRunWithFakeExecution((holder) => ({
+    getExecution: (provider) => {
+      if (provider === "claude") throw new Error("lecture ownership impossible");
+      return holder.record;
+    },
+    stopExecution: async (provider, options) => {
+      stopCalls.push({ provider, options });
+      return { outcome: "stopped", executionId: options.expectedExecutionId };
+    },
+  }));
+  const promise = ctx.service.stopRun({ requestId: "p1b-o2" });
+  await assert.doesNotReject(promise);
+  const result = await promise;
+  assert.equal(result.stopped, true);
+  assert.equal(result.runId, ctx.runId);
+  assert.deepEqual(stopCalls, [{ provider: "codex", options: { expectedExecutionId: "exec-du-run" } }]);
+  assert.deepEqual(result.executions.confirmed.map((e) => e.provider), ["codex"]);
+  assert.equal(result.executions.stopErrors.length, 1);
+  assert.equal(result.executions.stopErrors[0].provider, "claude");
+  assert.equal(result.executions.stopErrors[0].phase, "read");
+  assert.match(result.executions.stopErrors[0].error, /lecture ownership impossible/);
+  assert.equal(result.verified, false, "une lecture impossible interdit toute verification complete");
+  assert.equal(ctx.service.getState().run.status, "stopped");
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1B O3 : erreur de lecture sur codex -> claude toujours examine ; jamais verified", async () => {
+  const stopCalls = [];
+  const ctx = await startRunWithFakeExecution(() => ({
+    getExecution: (provider) => {
+      if (provider === "codex") throw new Error("lecture codex impossible");
+      return null;
+    },
+    stopExecution: async (provider) => {
+      stopCalls.push(provider);
+      return { outcome: "stopped" };
+    },
+  }));
+  const result = await ctx.service.stopRun({ requestId: "p1b-o3" });
+  assert.equal(result.stopped, true);
+  assert.deepEqual(stopCalls, [], "aucune execution du run lisible : aucune terminaison inventee");
+  assert.deepEqual(result.executions.stopErrors.map((e) => [e.provider, e.phase]), [["codex", "read"]]);
+  assert.equal(result.verified, false);
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1B O4 : sans run actif, une erreur de lecture interdit de repondre alreadyStopped", async () => {
+  let failRead = false;
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const service = createTeamService(
+    baseDeps({
+      runOnce,
+      getExecution: () => {
+        if (failRead) throw new Error("lecture impossible");
+        return null;
+      },
+    })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+  assert.notEqual(service.getState().run.status, "executing", "precondition : plus aucun run actif");
+
+  failRead = true;
+  const result = await service.stopRun({ requestId: "p1b-o4" });
+  assert.equal(result.stopped, false);
+  assert.notEqual(result.alreadyStopped, true);
+  assert.equal(result.verified, false);
+  assert.equal(result.error.code, "EXECUTION_READ_FAILED");
+  assert.equal(result.readErrors.length, 2);
+});
+
+test("SEC-P1B P : deux stopRun concurrents -> une seule terminaison ; le second voit alreadyStopped pendant que le premier attend la preuve", async () => {
+  const stopGate = deferred();
+  const h = makeOwnershipHarness({ stopTracked: async (ownershipId) => { await stopGate.promise; return { ok: true, ownershipId }; } });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const record = h.controller.getExecution("codex");
+
+  const first = service.stopRun({ requestId: "p1b-p-1" });
+  const second = service.stopRun({ requestId: "p1b-p-2" });
+  const secondResult = await second;
+  assert.equal(secondResult.stopped, false);
+  assert.equal(secondResult.alreadyStopped, true, "comportement actuel : le second appel ne rapporte pas la verification en cours");
+  assert.equal(h.busy.codex, true, "le premier attend encore la preuve");
+
+  stopGate.resolve();
+  const firstResult = await first;
+  assert.equal(firstResult.verified, true);
+  assert.deepEqual(firstResult.executions.confirmed.map((e) => e.executionId), [record.executionId]);
+  assert.deepEqual(h.stopCalls, [record.ownershipId], "une seule terminaison");
+  assert.equal(eventsOfType(firstResult.runId, "run_stop_verified").length, 1);
+  assert.equal(eventsOfType(firstResult.runId, "run_interrupted").length, 1);
+});
+
+test("SEC-P1B Q : stopRun concurrent avec Stop All -> convergence sur la meme tentative, resultats coherents", async () => {
+  const stopGate = deferred();
+  const h = makeOwnershipHarness({ stopTracked: async (ownershipId) => { await stopGate.promise; return { ok: true, ownershipId }; } });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const record = h.controller.getExecution("codex");
+
+  const runStop = service.stopRun({ requestId: "p1b-q-run" });
+  const globalStop = service.stopAll({ requestId: "p1b-q-all" });
+  stopGate.resolve();
+  const [runResult, allResult] = await Promise.all([runStop, globalStop]);
+
+  assert.deepEqual(h.stopCalls, [record.ownershipId], "une seule terminaison pour la meme ownership");
+  assert.equal(runResult.verified, true);
+  assert.deepEqual(runResult.executions.confirmed.map((e) => e.provider), ["codex"]);
+  assert.deepEqual(allResult.terminated, ["codex"]);
+  assert.equal(allResult.runsInterrupted, 0, "le run etait deja arrete par stopRun");
+  assert.equal(h.busy.codex, false);
+});
+
+test("SEC-P1B R1 : pending puis nouvel appel -> alreadyStopped, et l'arret differe est quand meme applique", async () => {
+  const spawnGate = deferred();
+  const h = makeOwnershipHarness({ spawnGate: () => spawnGate.promise });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const record = h.controller.getExecution("codex");
+
+  const first = await service.stopRun({ requestId: "p1b-r1-1" });
+  assert.equal(first.executions.pending.length, 1);
+  const again = await service.stopRun({ requestId: "p1b-r1-2" });
+  assert.equal(again.alreadyStopped, true);
+  assert.deepEqual(h.stopCalls, []);
+
+  spawnGate.resolve();
+  await settle(10);
+  assert.deepEqual(h.stopCalls, [record.ownershipId]);
+  assert.equal(h.busy.codex, false);
+});
+
+test("SEC-P1B R2 : unconfirmed puis nouvel appel stopRun -> aucune nouvelle tentative ; seul Stop All retente la MEME ownership", async () => {
+  let stopOk = false;
+  const h = makeOwnershipHarness({
+    stopTracked: (ownershipId) => (stopOk ? { ok: true, ownershipId } : { ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId }),
+  });
+  const service = createTeamService(baseDeps({ runOnce: h.makeRunOnce(), ...h.deps }));
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(8);
+  const record = h.controller.getExecution("codex");
+
+  const first = await service.stopRun({ requestId: "p1b-r2-1" });
+  assert.equal(first.executions.unconfirmed.length, 1);
+  const attemptsAfterFirst = h.stopCalls.length;
+
+  const again = await service.stopRun({ requestId: "p1b-r2-2" });
+  assert.equal(again.alreadyStopped, true, "comportement actuel : stopRun ne retente pas un arret non confirme");
+  assert.equal(h.stopCalls.length, attemptsAfterFirst);
+  assert.equal(h.busy.codex, true);
+
+  stopOk = true;
+  const all = await service.stopAll({ requestId: "p1b-r2-all" });
+  assert.deepEqual(all.terminated, ["codex"]);
+  assert.ok(h.stopCalls.slice(attemptsAfterFirst).every((id) => id === record.ownershipId), "jamais une autre ownership");
+  assert.equal(h.busy.codex, false);
+});
+
+// Run escalade en needs_human_review (echec d'integration de la tache codex)
+// pendant que la tache claude du MEME run tourne encore sur le controleur
+// d'ownership reel.
+async function startEscalatedRunWithActiveExecution(harnessOptions = {}) {
+  const h = makeOwnershipHarness(harnessOptions);
+  const projectDir = tempProjectDir();
+  const worktreeDirs = new Map();
+  const fake = makeFakeWorktreeService();
+  const worktreeService = {
+    ...fake,
+    createWorktree: async ({ taskId }) => {
+      if (!worktreeDirs.has(taskId)) worktreeDirs.set(taskId, tempProjectDir());
+      return { ok: true, worktreePath: worktreeDirs.get(taskId), branchName: `agent-dashboard/p1b/${taskId}`, baseCommit: "0".repeat(40) };
+    },
+    commitWorktreeChanges: async () => ({ ok: false, code: "AGENT_CREATED_COMMITS", message: "simule" }),
+  };
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: COMPLEX_PROPOSAL };
+    if (provider === "codex") {
+      fs.writeFileSync(path.join(options.cwd, "api.js"), "ok", "utf8");
+      return { code: 0, output: "ok" };
+    }
+    return h.controller
+      .startExecution(provider, "C:\\fake-claude.exe", [], { executionContext: options.executionContext })
+      .then((r) => ({ code: r.code, output: "", stoppedByUser: r.stoppedByUser }));
+  };
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreeService, ...h.deps }));
+  const proposal = await service.analyze({ goal: "api et ui" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(16);
+  const snap = service.getState();
+  const claudeRecord = h.controller.getExecution("claude");
+  assert.equal(snap.run.status, "needs_human_review", "precondition : run escalade");
+  assert.ok(claudeRecord, "precondition : execution Team claude toujours active");
+  assert.equal(claudeRecord.executionContext.runId, snap.run.id);
+  return { h, service, projectDir, runId: snap.run.id, claudeRecord };
+}
+
+test("SEC-P1B S : stopRun retrouve un run needs_human_review qui possede encore une execution et l'arrete de facon verifiee", async () => {
+  const { h, service, runId, claudeRecord } = await startEscalatedRunWithActiveExecution();
+
+  const result = await service.stopRun({ requestId: "p1b-s" });
+  assert.equal(result.stopped, true);
+  assert.notEqual(result.alreadyStopped, true);
+  assert.equal(result.runId, runId);
+  assert.equal(result.previousStatus, "needs_human_review");
+  assert.equal(result.verified, true);
+  assert.deepEqual(result.executions.confirmed.map((e) => [e.provider, e.executionId]), [["claude", claudeRecord.executionId]]);
+  assert.deepEqual(h.stopCalls, [claudeRecord.ownershipId]);
+  assert.equal(h.controller.getExecution("claude"), null);
+  assert.equal(h.busy.claude, false);
+
+  await settle(10);
+  const snap = service.getState();
+  assert.equal(snap.run.status, "stopped", "jamais repris ni relance");
+  const uiTask = snap.tasks.find((t) => t.provider === "claude");
+  assert.equal(uiTask.status, "failed");
+  assert.equal(uiTask.result.interrupted, true);
+  assert.equal(eventsOfType(runId, "task_completed").filter((e) => e.payload.taskId === uiTask.id).length, 0, "aucun resultat tardif applique");
+  const resumed = service.resumeRun({ requestId: "p1b-s-resume" });
+  assert.equal(resumed.resumed, false, "un run arrete ne peut plus etre repris");
+  assert.equal(service.getState().run.status, "stopped");
+});
+
+test("SEC-P1B S-unconfirmed : run needs_human_review, terminaison non prouvee -> unconfirmed, verified=false, provider verrouille", async () => {
+  let stopOk = false;
+  const { h, service, claudeRecord } = await startEscalatedRunWithActiveExecution({
+    stopTracked: (ownershipId) => (stopOk ? { ok: true, ownershipId } : { ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId }),
+  });
+  const result = await service.stopRun({ requestId: "p1b-s-u" });
+  assert.equal(result.stopped, true);
+  assert.equal(result.verified, false);
+  assert.deepEqual(result.executions.unconfirmed.map((e) => [e.executionId, e.reasonCode]), [[claudeRecord.executionId, "timeout_exhausted"]]);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.equal(h.busy.claude, true);
+  stopOk = true;
+  assert.equal((await h.controller.stopExecution("claude")).outcome, "stopped");
+  await settle(6);
+});
+
+test("SEC-P1B S-lost : run needs_human_review avec ownership_lost -> rapporte tel quel, aucune terminaison tentee", async () => {
+  let lost = false;
+  const { h, service, claudeRecord } = await startEscalatedRunWithActiveExecution({
+    getOwnershipState: () => ({ state: lost ? "ownership_lost" : "owned_running" }),
+  });
+  lost = true;
+  const result = await service.stopRun({ requestId: "p1b-s-l" });
+  assert.equal(result.stopped, true);
+  assert.equal(result.verified, false);
+  assert.deepEqual(result.executions.ownershipLost.map((e) => e.executionId), [claudeRecord.executionId]);
+  assert.deepEqual(h.stopCalls, []);
+  assert.equal(h.busy.claude, true);
+});
+
+test("SEC-P1B S-ambigu : deux runs needs_human_review avec executions -> aucun choix arbitraire, rien n'est arrete", async () => {
+  const projectDir = tempProjectDir();
+  const worktreeDirs = new Map();
+  const fake = makeFakeWorktreeService();
+  const worktreeService = {
+    ...fake,
+    createWorktree: async ({ taskId }) => {
+      if (!worktreeDirs.has(taskId)) worktreeDirs.set(taskId, tempProjectDir());
+      return { ok: true, worktreePath: worktreeDirs.get(taskId), branchName: `agent-dashboard/p1b/${taskId}`, baseCommit: "0".repeat(40) };
+    },
+    commitWorktreeChanges: async () => ({ ok: false, code: "AGENT_CREATED_COMMITS", message: "simule" }),
+  };
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const fakeRecords = { claude: null, codex: null };
+  const stopCalls = [];
+  const service = createTeamService(
+    baseDeps({
+      projectDir,
+      runOnce,
+      worktreeService,
+      getExecution: (provider) => fakeRecords[provider],
+      stopExecution: async (provider) => {
+        stopCalls.push(provider);
+        return { outcome: "stopped" };
+      },
+    })
+  );
+  const runIds = [];
+  for (const goal of ["premier objectif", "second objectif"]) {
+    const proposal = await service.analyze({ goal });
+    service.start({ proposalId: proposal.proposalId });
+    await settle(14);
+    const run = service.getState().run;
+    assert.equal(run.status, "needs_human_review", `precondition : ${goal} escalade`);
+    runIds.push(run.id);
+  }
+  const contextFor = (runId, provider) =>
+    createTeamExecutionContext({ projectId: projectIdFor(projectDir), runId, taskId: `t-${provider}`, agentId: `a-${provider}` });
+  fakeRecords.claude = { executionId: "exec-run-1", state: "running", executionContext: contextFor(runIds[0], "claude") };
+  fakeRecords.codex = { executionId: "exec-run-2", state: "running", executionContext: contextFor(runIds[1], "codex") };
+
+  const result = await service.stopRun({ requestId: "p1b-s-ambigu" });
+  assert.equal(result.stopped, false);
+  assert.notEqual(result.alreadyStopped, true);
+  assert.equal(result.verified, false);
+  assert.equal(result.error.code, "AMBIGUOUS_RUN_SELECTION");
+  assert.deepEqual([...result.candidateRunIds].sort(), [...runIds].sort());
+  assert.deepEqual(stopCalls, [], "aucune terminaison sur choix arbitraire");
+  for (const runId of runIds) {
+    assert.equal(eventsOfType(runId, "run_interrupted").length, 0, "aucun run modifie");
+  }
+});
+
+test("SEC-P1B V : sans run actif, une execution d'un run inconnu ou termine n'est jamais ciblee", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const records = { claude: null, codex: null };
+  const stopCalls = [];
+  const service = createTeamService(
+    baseDeps({
+      projectDir,
+      runOnce,
+      getExecution: (provider) => records[provider],
+      stopExecution: async (provider) => {
+        stopCalls.push(provider);
+        return { outcome: "stopped" };
+      },
+    })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+  const finishedRun = service.getState().run;
+  assert.notEqual(finishedRun.status, "executing");
+  assert.notEqual(finishedRun.status, "needs_human_review");
+
+  const projectId = projectIdFor(projectDir);
+  records.claude = { executionId: "exec-inconnu", state: "running", executionContext: createTeamExecutionContext({ projectId, runId: "run-inexistant", taskId: "t", agentId: "a" }) };
+  records.codex = { executionId: "exec-termine", state: "running", executionContext: createTeamExecutionContext({ projectId, runId: finishedRun.id, taskId: "t", agentId: "a" }) };
+
+  const result = await service.stopRun({ requestId: "p1b-v" });
+  assert.equal(result.alreadyStopped, true);
+  assert.deepEqual(stopCalls, []);
+});
+
+test("SEC-P1B T1 : not_running (execution disparue entre lecture et arret) -> confirmed/alreadyEnded, verified=true", async () => {
+  const ctx = await startRunWithFakeExecution(() => ({ stopExecution: async () => ({ outcome: "not_running" }) }));
+  const result = await ctx.service.stopRun({ requestId: "p1b-t1" });
+  assert.equal(result.verified, true);
+  assert.equal(result.executions.confirmed.length, 1);
+  assert.equal(result.executions.confirmed[0].alreadyEnded, true);
+  assert.equal(result.executions.confirmed[0].executionId, "exec-du-run");
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1B T2 : execution_mismatch compte comme verifie (l'execution du run n'occupe plus le slot) mais reste rapporte a part", async () => {
+  const ctx = await startRunWithFakeExecution(() => ({
+    stopExecution: async (provider, options) => ({ outcome: "execution_mismatch", expectedExecutionId: options.expectedExecutionId, executionId: "exec-remplacante" }),
+  }));
+  const result = await ctx.service.stopRun({ requestId: "p1b-t2" });
+  assert.equal(result.verified, true);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.equal(result.executions.executionMismatch[0].currentExecutionId, "exec-remplacante");
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1B T3 : invariant justifiant T1/T2 — le slot provider n'est jamais remplace tant que l'execution precedente n'est pas terminee de facon verifiee", async () => {
+  let mode = "timeout";
+  const h = makeOwnershipHarness({
+    stopTracked: (ownershipId) =>
+      mode === "ok" ? { ok: true, ownershipId } : mode === "lost" ? { ok: false, reasonCode: "PROCESS_TREE_HARNESS_LOST", ownershipId } : { ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId },
+  });
+  const first = h.controller.startExecution("codex", "C:\\a.exe", [], {});
+  await settle(3);
+  const recordA = h.controller.getExecution("codex");
+
+  assert.equal((await h.controller.stopExecution("codex")).outcome, "timeout_exhausted");
+  await assert.rejects(h.controller.startExecution("codex", "C:\\b.exe", [], {}), (err) => err.code === "PROVIDER_BUSY");
+  assert.equal(h.controller.getExecution("codex"), recordA, "stop_unconfirmed : jamais remplace");
+
+  mode = "lost";
+  assert.equal((await h.controller.stopExecution("codex")).outcome, "ownership_lost");
+  await assert.rejects(h.controller.startExecution("codex", "C:\\b.exe", [], {}), (err) => err.code === "PROVIDER_BUSY");
+  assert.equal(h.controller.getExecution("codex"), recordA, "ownership_lost : jamais remplace");
+
+  // Seule une terminaison verifiee libere le slot ; un arret cible avec
+  // l'ancien identifiant ne vise alors jamais l'execution suivante.
+  const h2 = makeOwnershipHarness();
+  const a = h2.controller.startExecution("codex", "C:\\a.exe", [], {});
+  await settle(3);
+  const idA = h2.controller.getExecution("codex").executionId;
+  assert.equal((await h2.controller.stopExecution("codex", { expectedExecutionId: idA })).outcome, "stopped");
+  await a;
+  const b = h2.controller.startExecution("codex", "C:\\b.exe", [], {});
+  await settle(3);
+  const recordB = h2.controller.getExecution("codex");
+  const mismatch = await h2.controller.stopExecution("codex", { expectedExecutionId: idA });
+  assert.equal(mismatch.outcome, "execution_mismatch");
+  assert.equal(recordB.stopRequested, false);
+  assert.equal(h2.stopCalls.length, 1, "aucune commande vers B");
+  await h2.controller.stopExecution("codex");
+  await b;
+  void first;
 });

@@ -877,6 +877,18 @@ function createTeamService(deps) {
     return state.runs.find((r) => r.projectId === projectId && ACTIVE_RUN_STATUSES.includes(r.status)) || null;
   }
 
+  // SEC-P1B : barriere logique d'arret PAR RUN. Posee de facon synchrone par
+  // stopRun avant toute autre action, elle est consultee a chaque point ou
+  // une tache de ce run pourrait encore lancer un agent (mise en file,
+  // debut d'executeTask, chaque tentative juste avant runOnce) ou appliquer
+  // un resultat tardif (completion, failover, retry, remediation). Un run
+  // "stopped" (stopRun comme STOP ALL, via interruptRun) est toujours
+  // considere arrete : cet etat n'a aucune sortie (voir retryTask/resumeRun).
+  const stopRequestedRunIds = new Set();
+  function isRunStopRequested(run) {
+    return !!run && (stopRequestedRunIds.has(run.id) || run.status === "stopped");
+  }
+
   function ensureProjectDir() {
     const dir = getProjectDir();
     if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
@@ -1509,6 +1521,11 @@ function createTeamService(deps) {
       }
     }
 
+    // SEC-P1B : la preparation ci-dessus peut avoir attendu (worktree, Git)
+    // pendant qu'un arret de ce run etait demande — jamais de mise en file
+    // apres la barriere (la tache a deja ete terminalisee par interruptRun).
+    if (isRunStopRequested(run)) return;
+
     const teamExecutionContext = createTeamExecutionContext({
       projectId: run.projectId,
       runId: run.id,
@@ -2125,7 +2142,29 @@ function createTeamService(deps) {
     return true;
   }
 
+  // SEC-P1B : un resultat qui arrive APRES la barriere d'arret de son run
+  // (agent arrete, sortie naturelle concurrente, lancement refuse) n'est
+  // jamais applique : ni completion, ni failover, ni retry, ni remediation,
+  // ni integration. La tache est deja terminalisee par interruptRun ;
+  // forceFail reste idempotent si ce n'etait pas encore le cas. Les
+  // integrations Git deja entrees dans leur section critique ne passent pas
+  // par ici et ne sont jamais interrompues.
+  function discardLateTaskResult(run, task, agent) {
+    if (taskManager.forceFail(task, { interrupted: true, agentNotes: "Arrete manuellement (mode Equipe)." })) {
+      if (task.worktreeStatus === "creating" || task.worktreeStatus === "ready") task.worktreeStatus = "interrupted";
+    }
+    agent.currentTaskId = null;
+    if (agent.status !== "done" && agent.status !== "stopped") agentModel.disableAgent(agent);
+    decisions.logEvent(run.id, "task_late_result_discarded", { taskId: task.id, agentId: agent.id });
+    broadcast({ type: "task-update", runId: run.id, task });
+    broadcast({ type: "agent-update", runId: run.id, agent });
+    persistNow();
+  }
+
   async function executeTask(run, task, agent, teamExecutionContext) {
+    // SEC-P1B : job sorti de la file juste avant que la barriere ne le
+    // retire — jamais de passage a "working" ni de lancement.
+    if (isRunStopRequested(run)) return;
     // SEC-P0.2 : l'etat de permission persiste est revalide au dernier point
     // avant dispatch, afin qu'aucun planner/failover/retry ne puisse elargir
     // les droits au-dela du plafond statique du role.
@@ -2278,6 +2317,15 @@ function createTeamService(deps) {
         // exacts". Best-effort explicite : une erreur de tracking (ex: fichier
         // de log supprime entre deux lectures) ne doit JAMAIS faire echouer
         // la tache elle-meme, seulement priver ce passage de son usage.
+        // SEC-P1B : verifie de facon SYNCHRONE juste avant runOnce, qui
+        // enregistre lui-meme l'execution trackee sans aucun await
+        // intermediaire (voir server.js:runOnce -> startExecution). Un arret
+        // demande avant ce point empeche donc le lancement ; demande apres,
+        // il trouve forcement l'execution par son executionContext.
+        if (isRunStopRequested(run)) {
+          res = { code: -1, output: "", stoppedByUser: true, launchRefused: true };
+          break;
+        }
         let usageBefore = null;
         try {
           usageBefore = getUsageSnapshot(agent.provider);
@@ -2324,6 +2372,11 @@ function createTeamService(deps) {
 
     agent.currentTaskId = null;
 
+    if (isRunStopRequested(run)) {
+      discardLateTaskResult(run, task, agent);
+      return;
+    }
+
     // P1.4 — tente une bascule provider AVANT toute classification
     // failed/blocked normale, mais seulement pour un vrai echec technique du
     // CLI (jamais un verdict de contenu : celui-ci n'est determine que plus
@@ -2335,6 +2388,14 @@ function createTeamService(deps) {
     let providerIncidentHandled = false;
     if (!res.stoppedByUser && res.code !== 0) {
       providerIncidentHandled = await attemptProviderFailover(run, task, agent, res);
+      // SEC-P1B : les sondes d'auth ci-dessus attendent ; un arret survenu
+      // pendant ce delai ne doit jamais laisser la classification suivante
+      // ecrire un verdict tardif (attemptProviderFailover se protege deja
+      // lui-meme, cette garde couvre son retour `false`).
+      if (!providerIncidentHandled && isRunStopRequested(run)) {
+        discardLateTaskResult(run, task, agent);
+        return;
+      }
     }
 
     const canWrite = agent.permissions.includes("Write") || agent.permissions.includes("Edit");
@@ -3633,17 +3694,198 @@ function createTeamService(deps) {
   }
 
   // --- Arret du run Equipe courant (pas le chat, pas l'orchestration classique)
-  function stopRun({ requestId }) {
-    const dir = getProjectDir();
-    const projectId = dir ? projectIdFor(dir) : null;
-    const run = projectId ? activeRunForProject(projectId) : null;
-    if (!run) return { stopped: false, alreadyStopped: true, requestId };
+  //
+  // SEC-P1B : arret CIBLE et VERIFIE. Tout ce qui decide du perimetre est
+  // synchrone et precede le premier `await` (meme principe que stopAll) :
+  //   1. barriere logique du run (plus aucun lancement ni resultat tardif) ;
+  //   2. retrait des seuls jobs en file de CE projectId/runId ;
+  //   3. terminalisation logique des taches/agents (interruptRun) ;
+  //   4. selection des executions actives par leur executionContext interne
+  //      UNIQUEMENT (jamais par provider seul : un chat, une orchestration
+  //      classique ou un autre run sur le meme provider ne correspondent
+  //      jamais), chacune arretee via stopExecution(provider,
+  //      { expectedExecutionId }) — l'executionId est lu et transmis dans le
+  //      MEME tick, une execution qui l'aurait remplacee entre-temps est
+  //      refusee (execution_mismatch), jamais arretee.
+  // Seul le resultat VERIFIE de ces arrets est attendu. Le legacy
+  // stopRequested[provider] n'est jamais pose ici (il est partage par
+  // provider et toucherait d'autres sessions).
+  //
+  // Ne rejette JAMAIS : /api/team/stop appelle encore cette fonction sans
+  // l'attendre jusqu'a SEC-P1C ; une rejection y deviendrait un
+  // unhandledRejection fatal. Une erreur est rapportee dans `error`.
+  //
+  // Selection du run (correctif SEC-P1B, defaut "needs_human_review") :
+  //   - le run actif (planning/executing) du projet s'il existe ;
+  //   - sinon, un run "needs_human_review" de CE projet qui possede encore
+  //     une execution trackee (escalateToHumanReview ne fait que desactiver
+  //     logiquement ses agents). Il passe alors a "stopped" : jamais repris,
+  //     jamais relance. Si PLUSIEURS runs de ce type correspondent, aucun
+  //     choix arbitraire : rien n'est arrete, resultat explicite non
+  //     confirme (AMBIGUOUS_RUN_SELECTION).
+  // Chaque lecture d'execution est isolee PAR provider (correctif SEC-P1B,
+  // defaut "erreur de lecture") : une lecture qui leve est rapportee dans
+  // stopErrors, rend verified=false, et n'empeche jamais l'examen ni l'arret
+  // des executions du run sur l'autre provider.
+  async function stopRun({ requestId }) {
+    let run = null;
+    try {
+      const dir = getProjectDir();
+      const projectId = dir ? projectIdFor(dir) : null;
+      if (!projectId) return { stopped: false, alreadyStopped: true, requestId };
 
-    // Un seul projet actif a la fois dans cette appli : vider les files du
-    // dispatcher ici ne peut affecter que CE run.
-    dispatcher.stopAll("Arrete manuellement (mode Equipe).");
-    const touched = interruptRun(run, "Arrete manuellement (mode Equipe).", { requestId });
-    return { stopped: true, runId: run.id, tasksInterrupted: touched, requestId };
+      // Lecture UNIQUE et synchrone de l'ownership, avant toute decision :
+      // la meme photographie sert a la selection du run et au ciblage.
+      const reads = [];
+      const readErrors = [];
+      for (const provider of ["claude", "codex"]) {
+        try {
+          reads.push({ provider, execution: getExecutionDep ? getExecutionDep(provider) : activeExecutions[provider] });
+        } catch (err) {
+          readErrors.push({ provider, phase: "read", error: err && err.message });
+        }
+      }
+      const teamContextOf = (execution) => {
+        const ctx = execution && execution.executionContext;
+        return ctx && ctx.kind === "team-task" && ctx.projectId === projectId ? ctx : null;
+      };
+
+      run = activeRunForProject(projectId);
+      let previousStatus = run ? run.status : null;
+      if (!run) {
+        const candidateRunIds = [];
+        for (const { execution } of reads) {
+          const ctx = teamContextOf(execution);
+          if (!ctx || candidateRunIds.includes(ctx.runId)) continue;
+          const candidate = findRun(ctx.runId);
+          if (candidate && candidate.projectId === projectId && candidate.status === "needs_human_review") {
+            candidateRunIds.push(candidate.id);
+          }
+        }
+        if (candidateRunIds.length > 1) {
+          return {
+            stopped: false,
+            verified: false,
+            candidateRunIds,
+            error: { code: "AMBIGUOUS_RUN_SELECTION", message: "Plusieurs runs en revue humaine possedent encore une execution : identification explicite requise." },
+            requestId,
+          };
+        }
+        if (candidateRunIds.length === 0) {
+          if (readErrors.length) {
+            // Impossible d'affirmer qu'il ne reste rien : jamais alreadyStopped.
+            return {
+              stopped: false,
+              verified: false,
+              readErrors,
+              error: { code: "EXECUTION_READ_FAILED", message: "Lecture de l'ownership impossible : absence d'execution non verifiable." },
+              requestId,
+            };
+          }
+          return { stopped: false, alreadyStopped: true, requestId };
+        }
+        run = findRun(candidateRunIds[0]);
+        previousStatus = run.status;
+        // Jamais repris ni relance : "stopped" n'a aucune sortie
+        // (resumeRun ne cible que needs_human_review, retryTask refuse).
+        run.status = "stopped";
+        run.completedAt = new Date().toISOString();
+      }
+
+      const reason = "Arrete manuellement (mode Equipe).";
+      stopRequestedRunIds.add(run.id);
+      const clearedFromQueue = dispatcher.clearQueuedForRun({ projectId: run.projectId, runId: run.id }, reason);
+      const touched = interruptRun(run, reason, { requestId });
+
+      const executions = {
+        confirmed: [],
+        pending: [],
+        unconfirmed: [],
+        ownershipLost: [],
+        executionMismatch: [],
+        stopErrors: [...readErrors],
+      };
+      // Executions Team d'AUTRES runs du meme projet : rapportees, jamais
+      // arretees par cet appel.
+      const untargeted = [];
+      const trackedStopPromises = [];
+      for (const { provider, execution } of reads) {
+        const ctx = teamContextOf(execution);
+        if (!ctx) continue;
+        const entry = { provider, executionId: execution.executionId, taskId: ctx.taskId, agentId: ctx.agentId };
+        if (ctx.runId !== run.id) {
+          untargeted.push({ ...entry, runId: ctx.runId });
+          continue;
+        }
+
+        if (execution.state === "ownership_lost") {
+          executions.ownershipLost.push(entry);
+          continue;
+        }
+        if (!stopExecutionDep) {
+          // Aucune autorite d'arret verifiee injectee : jamais un succes
+          // presume, jamais un repli sur une autre voie de terminaison.
+          executions.unconfirmed.push({ ...entry, reasonCode: "NO_VERIFIED_STOP_AUTHORITY" });
+          continue;
+        }
+        // Appel SYNCHRONE (jamais differe d'une microtache) : la comparaison
+        // d'executionId et la pose de stopRequested par executionOwnership
+        // se font dans le meme tick que la lecture ci-dessus.
+        let stopPromise;
+        try {
+          stopPromise = Promise.resolve(stopExecutionDep(provider, { expectedExecutionId: execution.executionId }));
+        } catch (err) {
+          stopPromise = Promise.reject(err);
+        }
+        trackedStopPromises.push(
+          stopPromise
+            .then((result) => {
+              const outcome = result && result.outcome;
+              if (outcome === "stopped") executions.confirmed.push(entry);
+              else if (outcome === "pending") executions.pending.push(entry);
+              else if (outcome === "ownership_lost") executions.ownershipLost.push(entry);
+              else if (outcome === "execution_mismatch") {
+                executions.executionMismatch.push({ ...entry, currentExecutionId: result.executionId || null });
+              } else if (outcome === "not_running") executions.confirmed.push({ ...entry, alreadyEnded: true });
+              else executions.unconfirmed.push({ ...entry, reasonCode: outcome || "UNKNOWN" }); // timeout_exhausted / inconnu : jamais un succes par defaut
+            })
+            .catch((err) => {
+              executions.stopErrors.push({ ...entry, phase: "stop", error: err && err.message });
+            })
+        );
+      }
+
+      await Promise.all(trackedStopPromises);
+
+      const verified =
+        !executions.pending.length &&
+        !executions.unconfirmed.length &&
+        !executions.ownershipLost.length &&
+        !executions.stopErrors.length;
+      decisions.logEvent(run.id, "run_stop_verified", { requestId, previousStatus, clearedFromQueue, verified, untargeted, ...executions });
+      broadcast({ type: "team-stop-result", runId: run.id, requestId, verified, ...executions });
+      persistNow();
+
+      return {
+        stopped: true,
+        runId: run.id,
+        previousStatus,
+        tasksInterrupted: touched,
+        clearedFromQueue,
+        verified,
+        executions,
+        untargeted,
+        requestId,
+      };
+    } catch (err) {
+      logDebug("error", `[Equipe] stopRun : erreur inattendue (${err && err.message}).`);
+      return {
+        stopped: false,
+        runId: run ? run.id : null,
+        error: { code: (err && err.code) || "STOP_RUN_FAILED", message: err && err.message },
+        requestId,
+      };
+    }
   }
 
   // --- Reprise manuelle depuis "needs_human_review" (bouton "Reprendre") ---

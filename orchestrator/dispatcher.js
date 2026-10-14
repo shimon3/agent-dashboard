@@ -159,6 +159,35 @@ function createDispatcher({ maxConcurrent, isProviderBusy, retryIntervalMs = 250
     return KNOWN_PROVIDERS.reduce((total, provider) => total + clearQueue(provider, reason), 0);
   }
 
+  // SEC-P1B : retire de TOUTES les files UNIQUEMENT les jobs Team en attente
+  // rattaches a CE couple projectId/runId (identite opaque creee par
+  // teamService, voir executionContext.js) et rejette leurs promesses. Seule
+  // lecture du contexte par le dispatcher : une comparaison d'egalite stricte,
+  // jamais une interpretation. Un job sans contexte (chat, orchestration
+  // classique) ou d'un autre run/projet n'est JAMAIS touche, l'ordre FIFO des
+  // jobs restants est preserve, et un job DEJA en cours (runningJobs) reste
+  // hors de portee : son arret passe exclusivement par l'ownership trackee.
+  function clearQueuedForRun({ projectId, runId } = {}, reason = "Arrete par l'utilisateur.") {
+    if (typeof projectId !== "string" || !projectId || typeof runId !== "string" || !runId) {
+      throw new Error("clearQueuedForRun exige un projectId et un runId non vides.");
+    }
+    const drained = [];
+    for (const provider of KNOWN_PROVIDERS) {
+      for (const level of PRIORITIES) {
+        const kept = [];
+        for (const job of queues[provider][level]) {
+          const ctx = job.executionContext;
+          if (ctx && ctx.kind === "team-task" && ctx.projectId === projectId && ctx.runId === runId) drained.push(job);
+          else kept.push(job);
+        }
+        queues[provider][level] = kept;
+      }
+      if (!queueLength(provider)) clearRetry(provider);
+    }
+    for (const job of drained) job.reject(new Error(reason));
+    return drained.length;
+  }
+
   function stats() {
     return {
       limits: { ...limits },
@@ -168,7 +197,7 @@ function createDispatcher({ maxConcurrent, isProviderBusy, retryIntervalMs = 250
     };
   }
 
-  return { schedule, setLimit, getLimit, stats, clearQueue, stopAll, PRIORITIES, KNOWN_PROVIDERS };
+  return { schedule, setLimit, getLimit, stats, clearQueue, clearQueuedForRun, stopAll, PRIORITIES, KNOWN_PROVIDERS };
 }
 
 module.exports = { createDispatcher, PRIORITIES, KNOWN_PROVIDERS };
