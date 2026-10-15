@@ -3711,9 +3711,19 @@ function createTeamService(deps) {
   // stopRequested[provider] n'est jamais pose ici (il est partage par
   // provider et toucherait d'autres sessions).
   //
-  // Ne rejette JAMAIS : /api/team/stop appelle encore cette fonction sans
-  // l'attendre jusqu'a SEC-P1C ; une rejection y deviendrait un
-  // unhandledRejection fatal. Une erreur est rapportee dans `error`.
+  // Ne rejette JAMAIS : une erreur est rapportee dans `error` (jamais un
+  // faux succes, jamais un unhandledRejection cote route).
+  //
+  // SEC-P1C : `runId` EXPLICITE (optionnel ; /api/team/stop l'exige).
+  // Valide de facon synchrone AVANT toute mutation ou demande de
+  // terminaison : un runId vide, inconnu ou d'un autre projet est refuse
+  // sans aucun effet (INVALID_RUN_ID / RUN_NOT_FOUND). Seul CE run peut
+  // alors etre cible : actif (planning/executing), ou needs_human_review
+  // possedant encore une execution (aucune ambiguite possible, le run est
+  // nomme). Tout autre etat -> alreadyStopped, rien n'est arrete (avec
+  // stillActive si une execution s'en reclame encore). Sans
+  // runId (appels internes existants), la selection SEC-P1B ci-dessous
+  // est inchangee.
   //
   // Selection du run (correctif SEC-P1B, defaut "needs_human_review") :
   //   - le run actif (planning/executing) du projet s'il existe ;
@@ -3727,11 +3737,22 @@ function createTeamService(deps) {
   // defaut "erreur de lecture") : une lecture qui leve est rapportee dans
   // stopErrors, rend verified=false, et n'empeche jamais l'examen ni l'arret
   // des executions du run sur l'autre provider.
-  async function stopRun({ requestId }) {
+  async function stopRun({ requestId, runId: explicitRunId } = {}) {
     let run = null;
     try {
+      const explicit = explicitRunId !== undefined;
+      if (explicit && (typeof explicitRunId !== "string" || !explicitRunId.trim())) {
+        return { stopped: false, verified: false, error: { code: "INVALID_RUN_ID", message: "runId manquant ou invalide." }, requestId };
+      }
       const dir = getProjectDir();
       const projectId = dir ? projectIdFor(dir) : null;
+      if (explicit) {
+        const named = findRun(explicitRunId);
+        if (!projectId || !named || named.projectId !== projectId) {
+          // Meme reponse pour inconnu et cross-projet : jamais de fuite.
+          return { stopped: false, verified: false, error: { code: "RUN_NOT_FOUND", message: "Ce run n'existe pas (ou plus) pour ce projet." }, requestId };
+        }
+      }
       if (!projectId) return { stopped: false, alreadyStopped: true, requestId };
 
       // Lecture UNIQUE et synchrone de l'ownership, avant toute decision :
@@ -3750,8 +3771,69 @@ function createTeamService(deps) {
         return ctx && ctx.kind === "team-task" && ctx.projectId === projectId ? ctx : null;
       };
 
-      run = activeRunForProject(projectId);
-      let previousStatus = run ? run.status : null;
+      let previousStatus = null;
+      if (explicit) {
+        const named = findRun(explicitRunId);
+        if (ACTIVE_RUN_STATUSES.includes(named.status)) {
+          run = named;
+          previousStatus = named.status;
+        } else if (named.status === "needs_human_review") {
+          const ownsExecution = reads.some(({ execution }) => {
+            const ctx = teamContextOf(execution);
+            return !!ctx && ctx.runId === named.id;
+          });
+          if (!ownsExecution) {
+            if (readErrors.length) {
+              return {
+                stopped: false,
+                verified: false,
+                runId: named.id,
+                readErrors,
+                error: { code: "EXECUTION_READ_FAILED", message: "Lecture de l'ownership impossible : absence d'execution non verifiable." },
+                requestId,
+              };
+            }
+            return { stopped: false, alreadyStopped: true, runId: named.id, previousStatus: named.status, requestId };
+          }
+          run = named;
+          previousStatus = named.status;
+          // Meme regle que la selection implicite ci-dessous.
+          run.status = "stopped";
+          run.completedAt = new Date().toISOString();
+        } else {
+          // Run deja stopped/done/failed : jamais "rien a arreter" sans
+          // l'avoir verifie. Une execution qui s'en reclame encore (ex.
+          // arret precedent pending/unconfirmed) est SIGNALEE dans
+          // stillActive, jamais arretee ici (seul STOP ALL reessaie) ; une
+          // lecture impossible interdit toute conclusion.
+          if (readErrors.length) {
+            return {
+              stopped: false,
+              verified: false,
+              runId: named.id,
+              readErrors,
+              error: { code: "EXECUTION_READ_FAILED", message: "Lecture de l'ownership impossible : absence d'execution non verifiable." },
+              requestId,
+            };
+          }
+          const stillActive = [];
+          for (const { provider, execution } of reads) {
+            const ctx = teamContextOf(execution);
+            if (ctx && ctx.runId === named.id) {
+              stillActive.push({ provider, executionId: execution.executionId, state: execution.state, taskId: ctx.taskId, agentId: ctx.agentId });
+            }
+          }
+          const already = { stopped: false, alreadyStopped: true, runId: named.id, previousStatus: named.status, requestId };
+          if (stillActive.length) {
+            already.verified = false;
+            already.stillActive = stillActive;
+          }
+          return already;
+        }
+      } else {
+        run = activeRunForProject(projectId);
+        previousStatus = run ? run.status : null;
+      }
       if (!run) {
         const candidateRunIds = [];
         for (const { execution } of reads) {

@@ -25,6 +25,7 @@ const sessionIds = require("./orchestrator/sessionIds");
 const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
+const { createTeamStopHandler } = require("./orchestrator/teamStopResponse");
 const worktreeService = require("./orchestrator/worktreeService");
 const projectContext = require("./orchestrator/projectContext");
 const { createLocalAuth, safeAuthEvent, SESSION_COOKIE } = require("./orchestrator/localAuth");
@@ -2388,16 +2389,15 @@ app.get("/api/projects/:projectId/conversations/:conversationId", (req, res) => 
   }
 });
 
-// Arrete uniquement le run Equipe courant (pas le chat, pas l'orchestration
-// classique) — idempotent : sans run actif, renvoie alreadyStopped=true.
-app.post("/api/team/stop", (req, res) => {
-  const requestId = crypto.randomUUID();
-  try {
-    res.json({ ok: true, ...teamService.stopRun({ requestId }) });
-  } catch (err) {
-    sendTeamError(res, err, requestId);
-  }
-});
+// Arrete uniquement le run Equipe NOMME (pas le chat, pas l'orchestration
+// classique). SEC-P1C : `runId` obligatoire, valide par stopRun() avant
+// tout effet (inconnu ou autre projet -> 404, sans aucun effet). La route
+// ATTEND le resultat verifie (SEC-P1B), que createTeamStopHandler
+// (orchestrator/teamStopResponse.js) traduit en code HTTP honnete :
+// ok:true uniquement si aucune terminaison requise n'est restee non
+// prouvee (200), 202 si encore en cours, 4xx/5xx sinon. /api/stop-all
+// reste l'arret global, inchange.
+app.post("/api/team/stop", createTeamStopHandler({ teamService, sendTeamError, logDebug, randomUUID: () => crypto.randomUUID() }));
 
 // Reprend un run en "needs_human_review" (bouton "Reprendre" du bandeau) —
 // idempotent : sans run en attente de revue, renvoie resumed=false.

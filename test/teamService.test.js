@@ -5510,3 +5510,359 @@ test("SEC-P1B T3 : invariant justifiant T1/T2 — le slot provider n'est jamais 
   await b;
   void first;
 });
+
+// --- SEC-P1C : stopRun avec runId EXPLICITE ---------------------------------
+
+// Deux runs needs_human_review du meme projet, chacun rattache (records
+// factices) a une execution Team distincte : claude -> run 1, codex -> run 2.
+async function startTwoEscalatedRunsWithExecutions() {
+  const projectDir = tempProjectDir();
+  const worktreeDirs = new Map();
+  const fake = makeFakeWorktreeService();
+  const worktreeService = {
+    ...fake,
+    createWorktree: async ({ taskId }) => {
+      if (!worktreeDirs.has(taskId)) worktreeDirs.set(taskId, tempProjectDir());
+      return { ok: true, worktreePath: worktreeDirs.get(taskId), branchName: `agent-dashboard/p1c/${taskId}`, baseCommit: "0".repeat(40) };
+    },
+    commitWorktreeChanges: async () => ({ ok: false, code: "AGENT_CREATED_COMMITS", message: "simule" }),
+  };
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const records = { claude: null, codex: null };
+  const stopCalls = [];
+  const service = createTeamService(
+    baseDeps({
+      projectDir,
+      runOnce,
+      worktreeService,
+      getExecution: (provider) => records[provider],
+      stopExecution: async (provider, options) => {
+        stopCalls.push({ provider, options });
+        return { outcome: "stopped", executionId: options && options.expectedExecutionId };
+      },
+    })
+  );
+  const runIds = [];
+  for (const goal of ["premier objectif", "second objectif"]) {
+    const proposal = await service.analyze({ goal });
+    service.start({ proposalId: proposal.proposalId });
+    await settle(14);
+    const run = service.getState().run;
+    assert.equal(run.status, "needs_human_review", `precondition : ${goal} escalade`);
+    runIds.push(run.id);
+  }
+  const contextFor = (runId, provider) =>
+    createTeamExecutionContext({ projectId: projectIdFor(projectDir), runId, taskId: `t-${provider}`, agentId: `a-${provider}` });
+  records.claude = { executionId: "exec-run-1", state: "running", executionContext: contextFor(runIds[0], "claude") };
+  records.codex = { executionId: "exec-run-2", state: "running", executionContext: contextFor(runIds[1], "codex") };
+  return { service, projectDir, records, stopCalls, runIds };
+}
+
+function historyStatus(service, runId) {
+  const entry = service.getHistory().find((r) => r.runId === runId);
+  return entry ? entry.status : null;
+}
+
+test("SEC-P1C 1 : runId explicite du run actif -> meme arret verifie que la selection implicite", async () => {
+  const stopCalls = [];
+  const ctx = await startRunWithFakeExecution(() => ({
+    stopExecution: async (provider, options) => {
+      stopCalls.push({ provider, options });
+      return { outcome: "stopped", executionId: options.expectedExecutionId };
+    },
+  }));
+  const result = await ctx.service.stopRun({ requestId: "p1c-1", runId: ctx.runId });
+  assert.equal(result.stopped, true);
+  assert.equal(result.runId, ctx.runId);
+  assert.equal(result.previousStatus, "executing");
+  assert.equal(result.verified, true);
+  assert.deepEqual(stopCalls, [{ provider: "codex", options: { expectedExecutionId: "exec-du-run" } }]);
+  assert.equal(ctx.service.getState().run.status, "stopped");
+  await finishBlockedTask(ctx);
+});
+
+for (const [label, badRunId] of [
+  ["chaine vide", ""],
+  ["espaces", "   "],
+  ["non-chaine", 42],
+  ["null", null],
+]) {
+  test(`SEC-P1C 2 : runId invalide (${label}) -> INVALID_RUN_ID, aucun effet`, async () => {
+    const stopCalls = [];
+    const ctx = await startRunWithFakeExecution(() => ({
+      stopExecution: async (provider) => {
+        stopCalls.push(provider);
+        return { outcome: "stopped" };
+      },
+    }));
+    const result = await ctx.service.stopRun({ requestId: "p1c-2", runId: badRunId });
+    assert.equal(result.stopped, false);
+    assert.notEqual(result.alreadyStopped, true);
+    assert.equal(result.verified, false);
+    assert.equal(result.error.code, "INVALID_RUN_ID");
+    assert.deepEqual(stopCalls, []);
+    assert.equal(ctx.service.getState().run.status, "executing", "aucune mutation");
+    assert.equal(eventsOfType(ctx.runId, "run_interrupted").length, 0);
+    await finishBlockedTask(ctx);
+    assert.notEqual(ctx.service.getState().run.status, "stopped", "aucune barriere posee : la tache s'acheve normalement");
+  });
+}
+
+test("SEC-P1C 3 : runId inconnu -> RUN_NOT_FOUND, aucun effet sur le run actif", async () => {
+  const stopCalls = [];
+  const ctx = await startRunWithFakeExecution(() => ({
+    stopExecution: async (provider) => {
+      stopCalls.push(provider);
+      return { outcome: "stopped" };
+    },
+  }));
+  const result = await ctx.service.stopRun({ requestId: "p1c-3", runId: "run-inexistant" });
+  assert.equal(result.stopped, false);
+  assert.notEqual(result.alreadyStopped, true);
+  assert.equal(result.error.code, "RUN_NOT_FOUND");
+  assert.deepEqual(stopCalls, []);
+  assert.equal(ctx.service.getState().run.status, "executing");
+  assert.equal(eventsOfType(ctx.runId, "run_interrupted").length, 0);
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1C 4 : runId d'un AUTRE projet -> RUN_NOT_FOUND (meme reponse qu'inconnu), le run de l'autre projet n'est pas touche", async () => {
+  const dirs = { current: tempProjectDir() };
+  const stopCalls = [];
+  const ctx = await startRunWithFakeExecution(() => ({
+    getProjectDir: () => dirs.current,
+    stopExecution: async (provider) => {
+      stopCalls.push(provider);
+      return { outcome: "stopped" };
+    },
+  }));
+  const originalDir = dirs.current;
+  dirs.current = tempProjectDir();
+  const result = await ctx.service.stopRun({ requestId: "p1c-4", runId: ctx.runId });
+  assert.equal(result.stopped, false);
+  assert.notEqual(result.alreadyStopped, true);
+  assert.equal(result.error.code, "RUN_NOT_FOUND");
+  assert.equal(result.runId, undefined, "aucune fuite de l'identite cross-projet");
+  assert.deepEqual(stopCalls, []);
+  assert.equal(eventsOfType(ctx.runId, "run_interrupted").length, 0);
+  dirs.current = originalDir;
+  assert.equal(ctx.service.getState().run.status, "executing", "le run de l'autre projet continue");
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1C 5 : deux runs needs_human_review avec executions -> le runId explicite leve l'ambiguite ; SEUL ce run est arrete", async () => {
+  const { service, stopCalls, runIds } = await startTwoEscalatedRunsWithExecutions();
+
+  // Sans runId : comportement SEC-P1B inchange (aucun choix arbitraire).
+  const implicit = await service.stopRun({ requestId: "p1c-5-implicite" });
+  assert.equal(implicit.error.code, "AMBIGUOUS_RUN_SELECTION");
+  assert.deepEqual(stopCalls, []);
+
+  const result = await service.stopRun({ requestId: "p1c-5", runId: runIds[0] });
+  assert.equal(result.stopped, true);
+  assert.equal(result.runId, runIds[0]);
+  assert.equal(result.previousStatus, "needs_human_review");
+  assert.equal(result.verified, true);
+  assert.deepEqual(stopCalls, [{ provider: "claude", options: { expectedExecutionId: "exec-run-1" } }]);
+  assert.deepEqual(result.untargeted.map((e) => [e.provider, e.executionId, e.runId]), [["codex", "exec-run-2", runIds[1]]]);
+  assert.equal(historyStatus(service, runIds[0]), "stopped");
+  assert.equal(historyStatus(service, runIds[1]), "needs_human_review", "l'autre run n'est jamais touche");
+  assert.equal(eventsOfType(runIds[1], "run_interrupted").length, 0);
+});
+
+test("SEC-P1C 6 : runId explicite d'un run termine dont une execution se reclame encore -> alreadyStopped + stillActive, verified=false, aucune terminaison", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "ok" };
+  };
+  const records = { claude: null, codex: null };
+  const stopCalls = [];
+  const service = createTeamService(
+    baseDeps({
+      projectDir,
+      runOnce,
+      getExecution: (provider) => records[provider],
+      stopExecution: async (provider) => {
+        stopCalls.push(provider);
+        return { outcome: "stopped" };
+      },
+    })
+  );
+  const proposal = await service.analyze({ goal: "ecris un fichier" });
+  service.start({ proposalId: proposal.proposalId });
+  await settle(10);
+  const finished = service.getState().run;
+  assert.ok(!ACTIVE_RUN_STATUSES.includes(finished.status) && finished.status !== "needs_human_review", "precondition : run termine");
+  records.codex = {
+    executionId: "exec-orpheline",
+    state: "running",
+    executionContext: createTeamExecutionContext({ projectId: projectIdFor(projectDir), runId: finished.id, taskId: "t", agentId: "a" }),
+  };
+  const statusBefore = finished.status;
+  const result = await service.stopRun({ requestId: "p1c-6", runId: finished.id });
+  assert.equal(result.stopped, false);
+  assert.equal(result.alreadyStopped, true);
+  assert.equal(result.runId, finished.id);
+  assert.equal(result.previousStatus, statusBefore);
+  assert.equal(result.verified, false, "jamais 'rien a arreter' tant qu'une execution s'en reclame");
+  assert.deepEqual(result.stillActive.map((e) => [e.provider, e.executionId, e.state]), [["codex", "exec-orpheline", "running"]]);
+  assert.deepEqual(stopCalls, []);
+  assert.equal(service.getState().run.status, statusBefore);
+
+  // Execution disparue : chemin legitime "rien a arreter" (sans stillActive).
+  records.codex = null;
+  const clean = await service.stopRun({ requestId: "p1c-6-clean", runId: finished.id });
+  assert.equal(clean.alreadyStopped, true);
+  assert.equal(clean.stillActive, undefined);
+  assert.deepEqual(stopCalls, []);
+});
+
+test("SEC-P1C 7 : runId explicite d'un run needs_human_review SANS execution -> alreadyStopped, reste needs_human_review", async () => {
+  const { service, records, stopCalls, runIds } = await startTwoEscalatedRunsWithExecutions();
+  records.claude = null;
+  const result = await service.stopRun({ requestId: "p1c-7", runId: runIds[0] });
+  assert.equal(result.stopped, false);
+  assert.equal(result.alreadyStopped, true);
+  assert.equal(result.previousStatus, "needs_human_review");
+  assert.deepEqual(stopCalls, []);
+  assert.equal(historyStatus(service, runIds[0]), "needs_human_review");
+  assert.equal(historyStatus(service, runIds[1]), "needs_human_review");
+});
+
+test("SEC-P1C 8 : runId explicite needs_human_review, execution illisible -> EXECUTION_READ_FAILED, jamais alreadyStopped, aucun effet", async () => {
+  const { service, records, stopCalls, runIds } = await startTwoEscalatedRunsWithExecutions();
+  records.claude = null;
+  Object.defineProperty(records, "claude", {
+    get() {
+      throw new Error("lecture impossible");
+    },
+  });
+  const result = await service.stopRun({ requestId: "p1c-8", runId: runIds[0] });
+  assert.equal(result.stopped, false);
+  assert.notEqual(result.alreadyStopped, true);
+  assert.equal(result.verified, false);
+  assert.equal(result.error.code, "EXECUTION_READ_FAILED");
+  assert.deepEqual(result.readErrors.map((e) => e.provider), ["claude"]);
+  assert.deepEqual(stopCalls, []);
+  assert.equal(historyStatus(service, runIds[0]), "needs_human_review");
+});
+
+test("SEC-P1C 9 : runId explicite needs_human_review, terminaison non prouvee -> unconfirmed, verified=false, provider verrouille", async () => {
+  let stopOk = false;
+  const { h, service, runId, claudeRecord } = await startEscalatedRunWithActiveExecution({
+    stopTracked: (ownershipId) => (stopOk ? { ok: true, ownershipId } : { ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId }),
+  });
+  const result = await service.stopRun({ requestId: "p1c-9", runId });
+  assert.equal(result.stopped, true);
+  assert.equal(result.runId, runId);
+  assert.equal(result.verified, false);
+  assert.deepEqual(result.executions.unconfirmed.map((e) => e.executionId), [claudeRecord.executionId]);
+  assert.deepEqual(result.executions.confirmed, []);
+  assert.equal(h.busy.claude, true, "aucune liberation du provider sans preuve");
+  stopOk = true;
+  assert.equal((await h.controller.stopExecution("claude")).outcome, "stopped");
+  await settle(6);
+});
+
+// --- SEC-P1C (revue) : re-arret d'un run deja arrete dont une execution se
+// reclame encore -> stillActive, jamais "aucun arret necessaire" ----------
+
+test("SEC-P1C 10 : re-arret apres PENDING -> alreadyStopped + stillActive (execution du run), aucune nouvelle terminaison", async () => {
+  const stopCalls = [];
+  const ctx = await startRunWithFakeExecution(() => ({
+    stopExecution: async (provider, options) => {
+      stopCalls.push({ provider, options });
+      return { outcome: "pending", executionId: options.expectedExecutionId };
+    },
+  }));
+  const first = await ctx.service.stopRun({ requestId: "p1c-10-a", runId: ctx.runId });
+  assert.equal(first.stopped, true);
+  assert.equal(first.verified, false);
+  assert.deepEqual(first.executions.pending.map((e) => e.executionId), ["exec-du-run"]);
+  assert.equal(ctx.service.getState().run.status, "stopped");
+
+  const again = await ctx.service.stopRun({ requestId: "p1c-10-b", runId: ctx.runId });
+  assert.equal(again.stopped, false);
+  assert.equal(again.alreadyStopped, true);
+  assert.equal(again.verified, false);
+  assert.equal(again.previousStatus, "stopped");
+  assert.deepEqual(again.stillActive.map((e) => [e.provider, e.executionId]), [["codex", "exec-du-run"]]);
+  assert.equal(stopCalls.length, 1, "le re-arret ne relance aucune terminaison (seul STOP ALL reessaie)");
+
+  // Execution terminee : le meme appel redevient un "rien a arreter" legitime.
+  ctx.holder.record = null;
+  const clean = await ctx.service.stopRun({ requestId: "p1c-10-c", runId: ctx.runId });
+  assert.equal(clean.alreadyStopped, true);
+  assert.equal(clean.stillActive, undefined);
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1C 11 : re-arret apres UNCONFIRMED (ownership reelle) -> stillActive, provider toujours verrouille ; apres terminaison prouvee -> plus de stillActive", async () => {
+  let stopOk = false;
+  const { h, service, runId, claudeRecord } = await startEscalatedRunWithActiveExecution({
+    stopTracked: (ownershipId) => (stopOk ? { ok: true, ownershipId } : { ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId }),
+  });
+  const first = await service.stopRun({ requestId: "p1c-11-a", runId });
+  assert.equal(first.stopped, true);
+  assert.deepEqual(first.executions.unconfirmed.map((e) => e.executionId), [claudeRecord.executionId]);
+  const stopCallsAfterFirst = h.stopCalls.length;
+
+  const again = await service.stopRun({ requestId: "p1c-11-b", runId });
+  assert.equal(again.alreadyStopped, true);
+  assert.equal(again.verified, false);
+  assert.deepEqual(again.stillActive.map((e) => [e.provider, e.executionId]), [["claude", claudeRecord.executionId]]);
+  assert.equal(h.stopCalls.length, stopCallsAfterFirst, "aucune nouvelle demande de terminaison");
+  assert.equal(h.busy.claude, true);
+
+  stopOk = true;
+  assert.equal((await h.controller.stopExecution("claude")).outcome, "stopped");
+  await settle(6);
+  const clean = await service.stopRun({ requestId: "p1c-11-c", runId });
+  assert.equal(clean.alreadyStopped, true);
+  assert.equal(clean.stillActive, undefined, "terminaison prouvee : plus rien n'appartient au run");
+});
+
+test("SEC-P1C 12 : re-arret d'un run arrete, lecture impossible -> EXECUTION_READ_FAILED, jamais alreadyStopped", async () => {
+  let failRead = false;
+  const ctx = await startRunWithFakeExecution((holder) => ({
+    getExecution: (provider) => {
+      if (failRead && provider === "claude") throw new Error("lecture impossible");
+      return provider === "codex" ? holder.record : null;
+    },
+    stopExecution: async (provider, options) => ({ outcome: "stopped", executionId: options.expectedExecutionId }),
+  }));
+  const first = await ctx.service.stopRun({ requestId: "p1c-12-a", runId: ctx.runId });
+  assert.equal(first.verified, true);
+  failRead = true;
+  const again = await ctx.service.stopRun({ requestId: "p1c-12-b", runId: ctx.runId });
+  assert.equal(again.stopped, false);
+  assert.notEqual(again.alreadyStopped, true);
+  assert.equal(again.verified, false);
+  assert.equal(again.error.code, "EXECUTION_READ_FAILED");
+  assert.deepEqual(again.readErrors.map((e) => e.provider), ["claude"]);
+  await finishBlockedTask(ctx);
+});
+
+test("SEC-P1C 13 : stillActive ne contient JAMAIS l'execution d'un autre run du projet", async () => {
+  const { service, records, stopCalls, runIds } = await startTwoEscalatedRunsWithExecutions();
+  const first = await service.stopRun({ requestId: "p1c-13-a", runId: runIds[0] });
+  assert.equal(first.verified, true);
+  assert.equal(stopCalls.length, 1);
+  // Le record factice de run 1 reste lisible (terminaison simulee) ; celui de
+  // run 2 (codex) n'appartient pas a run 1.
+  const again = await service.stopRun({ requestId: "p1c-13-b", runId: runIds[0] });
+  assert.deepEqual(again.stillActive.map((e) => [e.provider, e.executionId]), [["claude", "exec-run-1"]]);
+  assert.equal(stopCalls.length, 1, "aucune terminaison supplementaire");
+
+  records.claude = null;
+  const clean = await service.stopRun({ requestId: "p1c-13-c", runId: runIds[0] });
+  assert.equal(clean.alreadyStopped, true);
+  assert.equal(clean.stillActive, undefined, "l'execution codex de run 2 n'est jamais attribuee a run 1");
+  assert.equal(historyStatus(service, runIds[1]), "needs_human_review");
+});

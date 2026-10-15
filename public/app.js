@@ -2477,13 +2477,61 @@ document.getElementById("teamLaunchBtn").addEventListener("click", async () => {
   }
 });
 
+// SEC-P1C : arret CIBLE du run affiche. Le runId exact est lu au clic (jamais
+// devine cote serveur) ; la reponse HTTP est reellement lue et classee par
+// classifyTeamStopOutcome (public/teamStopOutcome.js, pure et testee) —
+// succes UNIQUEMENT si la terminaison est confirmee ou non necessaire, jamais
+// sur la seule foi d'un arret logique du run. Meme garde anti-double-clic
+// que stopAllBtn (flag verifie EN PREMIER).
+const teamStopStatusEl = document.getElementById("teamStopStatus");
+let teamStopInFlight = false;
+// Run auquel se rapporte le dernier message : masque des que le run affiche
+// change (voir renderRunPanelCurrentRun), jamais attribue a un autre run.
+let teamStopStatusRunId = null;
+
+function setTeamStopStatus(tone, text, runId) {
+  teamStopStatusRunId = text ? runId : null;
+  teamStopStatusEl.textContent = text;
+  teamStopStatusEl.hidden = !text;
+  teamStopStatusEl.classList.remove("is-busy", "is-success", "is-neutral", "is-error");
+  if (tone) teamStopStatusEl.classList.add(`is-${tone}`);
+}
+
+function teamStopOutcomeMessage(outcome) {
+  const agents = outcome.agents && outcome.agents.length ? outcome.agents.join(", ") : "—";
+  return { tone: outcome.tone, text: t(outcome.key, { agents }) };
+}
+
 teamStopBtn.addEventListener("click", async () => {
+  if (teamStopInFlight) return;
+  const runId = latestTeamState && latestTeamState.run ? latestTeamState.run.id : null;
+  if (!runId) return;
+  teamStopInFlight = true;
+  teamStopBtn.disabled = true;
+  teamStopBtn.setAttribute("aria-busy", "true");
+  setTeamStopStatus("busy", t("run.stopBusy"), runId);
   try {
-    await fetch("/api/team/stop", { method: "POST" });
+    const res = await fetch("/api/team/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runId }),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    const message = teamStopOutcomeMessage(classifyTeamStopOutcome(res.status, data));
+    setTeamStopStatus(message.tone, message.text, runId);
   } catch (err) {
-    showError(t("errors.serverConnection"));
+    setTeamStopStatus("error", t("errors.serverConnection"), runId);
+  } finally {
+    teamStopBtn.disabled = false;
+    teamStopBtn.removeAttribute("aria-busy");
+    teamStopInFlight = false;
+    refreshTeamState();
   }
-  refreshTeamState();
 });
 
 teamResumeBtn.addEventListener("click", async () => {
@@ -4296,7 +4344,14 @@ function renderRunPanelCurrentRun(run, tasks) {
   // Le bouton Stop ne s'affiche que pour un run reellement arretable — pas
   // seulement disabled (evite un bouton mort visible sur un run termine/en
   // revue, voir diagnostic layout §9 "pas de boutons Stop/Pause inutiles").
-  runPanelActions.hidden = !["planning", "executing"].includes(run.status);
+  // SEC-P1C : un run "needs_human_review" peut encore posseder une execution
+  // (voir teamService.stopRun) — l'arret explicite y reste donc possible ;
+  // sans execution, le serveur repond "not_required" et le run garde son
+  // etat de revue.
+  runPanelActions.hidden = !["planning", "executing", "needs_human_review"].includes(run.status);
+  // Le message d'arret reste visible apres l'interruption (bouton masque)
+  // tant que c'est le meme run ; jamais attribue a un autre run.
+  if (teamStopStatusRunId && teamStopStatusRunId !== run.id) setTeamStopStatus(null, "", null);
 }
 
 // --- Run Panel : Acceptance Criteria (etape 5) ------------------------------

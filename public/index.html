@@ -932,8 +932,11 @@
       <span class="run-panel-goal-label" data-i18n="run.objective">Objective</span>
       <p class="run-panel-goal" id="runPanelGoal"></p>
       <div class="run-panel-actions" id="runPanelActions">
-        <button id="teamStopBtn" class="btn-ghost btn-small" data-i18n="run.stopTeam">Arreter l'equipe</button>
+        <button id="teamStopBtn" class="btn-ghost btn-small" data-i18n="run.stopTeam" aria-describedby="teamStopStatus">Arreter l'equipe</button>
       </div>
+      <!-- SEC-P1C : resultat de l'arret du run, HORS de #runPanelActions (masque
+           des que le run est arrete) pour rester lisible apres l'interruption. -->
+      <p class="stop-all-status team-stop-status" id="teamStopStatus" role="status" aria-live="polite" hidden></p>
     </section>
 
     <!-- Acceptance Criteria : agregation cote frontend de task.acceptanceCriteria
@@ -1027,6 +1030,7 @@
 <script src="timelineHelpers.js"></script>
 <script src="chatHelpers.js"></script>
 <script src="stopAllOutcome.js"></script>
+<script src="teamStopOutcome.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
