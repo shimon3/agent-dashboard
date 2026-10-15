@@ -608,3 +608,181 @@ test("15. etat final de l'orchestration apres un arret manuel pendant la revue f
     assert.equal(after.status, 200, "le verrou 'orchestration en cours' doit etre libere apres un arret manuel, jamais bloque indefiniment");
   } finally { await stopServer(srv); }
 });
+
+// --- SEC-P1E : un sandbox Codex reduit (DOWNGRADED) est deterministe : jamais
+// de relance bornee (reservee a sandboxNotWritable / setup refresh), diagnostic
+// precis en cas d'echec, comportement de succes inchange -----------------------
+
+const P1E_CLASSIC_DOWNGRADED = {
+  applicable: true,
+  code: "CODEX_SANDBOX_DOWNGRADED",
+  configFailure: true,
+  verified: false,
+  requestedMode: "workspace-write",
+  appliedMode: "read-only",
+  rejections: [],
+  reasons: ["applied_stricter_than_requested"],
+};
+
+function p1eClassicStub(codexResult) {
+  return `
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    let planned = false;
+    let codexCalls = 0;
+    m.runOnce = async (provider) => {
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(VALID_PLAN)}, diagnostics: "" };
+      }
+      if (provider === "codex") {
+        codexCalls += 1;
+        require("fs").writeFileSync(require("path").join(require("os").homedir(), "p1e-codex-calls.txt"), String(codexCalls));
+        return ${JSON.stringify(codexResult)};
+      }
+      return { code: 0, output: "Claude a termine.", diagnostics: "" };
+    };
+  `;
+}
+
+test("16. SEC-P1E Codex en echec avec sandbox DOWNGRADED : statut 'error', diagnostic precis, UN SEUL appel Codex (aucune relance)", async () => {
+  const srv = await startServer(p1eClassicStub({ code: 1, output: "", diagnostics: "DIAG_BRUT", sandboxNotWritable: false, codexSandbox: P1E_CLASSIC_DOWNGRADED }));
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester le sandbox reduit", master: "claude" });
+    assert.equal(res.status, 200);
+    const failed = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(failed, `echec attendu, messages:\n${JSON.stringify(messages)}`);
+    assert.match(failed.error, /\[CODEX_SANDBOX_DOWNGRADED\] Codex a applique le sandbox read-only au lieu de workspace-write\./);
+    assert.match(failed.error, /DIAG_BRUT/);
+    assert.doesNotMatch(failed.error, /exactement 2 appels/i, "jamais traite comme un echec de setup a relancer");
+    assert.equal(fs.readFileSync(path.join(srv.home, "p1e-codex-calls.txt"), "utf8"), "1");
+  } finally { await stopServer(srv); }
+});
+
+test("17. SEC-P1E code 0 + sandbox DOWNGRADED + AUCUN fichier attendu : sous-tache 'error', orchestration en erreur, aucun handoff, aucune revue, UN SEUL appel", async () => {
+  const srv = await startServer(p1eClassicTrackedStub({ codex: { code: 0, output: "Codex a termine.", diagnostics: "", sandboxNotWritable: false, codexSandbox: P1E_CLASSIC_DOWNGRADED } }));
+  try {
+    const { messages } = await openWs(srv);
+    const res = await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester le sandbox reduit", master: "claude" });
+    assert.equal(res.status, 200);
+    const failed = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(failed, `echec attendu (jamais 'done'), messages:\n${JSON.stringify(messages)}`);
+    assert.match(failed.error, /^\[CODEX_SANDBOX_DOWNGRADED\] Codex a applique le sandbox read-only au lieu de workspace-write : sous-tache 2 non executee avec les permissions demandees\.$/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "done"), false);
+    assert.equal(messages.some((m) => m.type === "orchestration-status" && m.status === "reviewing"), false, "aucune revue finale");
+    assert.ok(messages.some((m) => m.type === "subtask-status" && m.index === 1 && m.status === "error"), "sous-tache Codex en erreur");
+    assert.equal(messages.some((m) => m.type === "handoff" && m.entry && m.entry.assignee === "slave"), false, "aucun handoff de la sous-tache Codex");
+    const calls = p1eReadCalls(srv);
+    assert.deepEqual(calls.filter((c) => c.provider === "codex").map((c) => c.phase), ["subtask"], "UN SEUL appel Codex, jamais de repetition");
+    assert.equal(calls.some((c) => c.phase === "review"), false, "la revue finale n'est jamais lancee");
+  } finally { await stopServer(srv); }
+});
+
+test("18. SEC-P1E code 0 + sandbox DOWNGRADED + fichiers attendus : 'error' avec la cause sandbox, sans la relance 'livrable manquant'", async () => {
+  const srv = await startServer(p1eClassicTrackedStub({ plan: P1E_PLAN_WITH_FILES, codex: { code: 0, output: "Codex a termine.", diagnostics: "", sandboxNotWritable: false, codexSandbox: P1E_CLASSIC_DOWNGRADED } }));
+  try {
+    const { messages } = await openWs(srv);
+    await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester le sandbox reduit", master: "claude" });
+    const failed = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(failed, `echec attendu, messages:\n${JSON.stringify(messages)}`);
+    assert.match(failed.error, /CODEX_SANDBOX_DOWNGRADED/);
+    assert.doesNotMatch(failed.error, /n'a pas cree\/modifie/, "la cause etablie (sandbox) prime sur le simple constat de fichier manquant");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(p1eReadCalls(srv).filter((c) => c.provider === "codex").map((c) => c.phase), ["subtask"], "aucune tentative identique supplementaire");
+    assert.equal(messages.some((m) => m.type === "handoff" && m.entry && m.entry.assignee === "slave"), false);
+  } finally { await stopServer(srv); }
+});
+
+for (const [label, codexSandbox] of [
+  ["refus legitime COMMAND_REJECTED (applique = demande)", { applicable: true, code: "CODEX_COMMAND_REJECTED", configFailure: false, verified: true, requestedMode: "workspace-write", appliedMode: "workspace-write", rejections: [{ kind: "blocked_by_policy", detail: "x" }], reasons: ["command_rejected_by_policy"] }],
+  ["UNVERIFIED sans preuve de downgrade (en-tete absent)", { applicable: true, code: "CODEX_SANDBOX_UNVERIFIED", configFailure: false, verified: false, requestedMode: "workspace-write", appliedMode: null, rejections: [], reasons: ["header_missing"] }],
+]) {
+  test(`19. SEC-P1E ${label} : comportement existant (orchestration 'done', handoff et revue normaux)`, async () => {
+    const srv = await startServer(p1eClassicTrackedStub({ codex: { code: 0, output: "Codex a termine.", diagnostics: "", sandboxNotWritable: false, codexSandbox } }));
+    try {
+      const { messages } = await openWs(srv);
+      await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester un refus legitime", master: "claude" });
+      const done = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && (m.status === "done" || m.status === "error")));
+      assert.ok(done, `fin attendue, messages:\n${JSON.stringify(messages)}`);
+      assert.equal(done.status, "done", `jamais traite comme un downgrade : ${done.error || ""}`);
+      assert.ok(messages.some((m) => m.type === "handoff" && m.entry && m.entry.assignee === "slave"));
+      assert.ok(p1eReadCalls(srv).some((c) => c.phase === "review"));
+    } finally { await stopServer(srv); }
+  });
+}
+
+test("20. SEC-P1E arret utilisateur (stoppedByUser) + audit DOWNGRADED : statut 'stopped', jamais requalifie en erreur de sandbox", async () => {
+  const srv = await startServer(p1eClassicTrackedStub({ codex: { code: -1, output: "", stoppedByUser: true, sandboxNotWritable: false, codexSandbox: P1E_CLASSIC_DOWNGRADED } }));
+  try {
+    const { messages } = await openWs(srv);
+    await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester l'arret", master: "claude" });
+    const stopped = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && (m.status === "stopped" || m.status === "error")));
+    assert.ok(stopped, `fin attendue, messages:\n${JSON.stringify(messages)}`);
+    assert.equal(stopped.status, "stopped");
+    assert.match(stopped.error, /arretee manuellement/i);
+    assert.doesNotMatch(stopped.error, /CODEX_SANDBOX_DOWNGRADED/);
+    assert.ok(messages.some((m) => m.type === "subtask-status" && m.index === 1 && m.status === "stopped"));
+  } finally { await stopServer(srv); }
+});
+
+test("21. SEC-P1E echec de setup reel : le retry borne existant est preserve (exactement 2 appels), jamais confondu avec un downgrade", async () => {
+  const setupFailed = { applicable: true, code: "CODEX_SANDBOX_SETUP_FAILED", configFailure: true, verified: false, requestedMode: "workspace-write", appliedMode: null, rejections: [], reasons: ["setup_refresh_failed"] };
+  const srv = await startServer(p1eClassicTrackedStub({ codex: { code: 0, output: "Impossible.", diagnostics: "helper_unknown_error: setup refresh had errors", sandboxNotWritable: true, codexSandbox: setupFailed } }));
+  try {
+    const { messages } = await openWs(srv);
+    await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester le setup", master: "claude" });
+    const failed = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && m.status === "error"));
+    assert.ok(failed, `echec attendu, messages:\n${JSON.stringify(messages)}`);
+    assert.match(failed.error, /exactement 2 appels/i, "message et retry de setup existants inchanges");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(p1eReadCalls(srv).filter((c) => c.provider === "codex").map((c) => c.phase), ["subtask", "subtask"]);
+  } finally { await stopServer(srv); }
+});
+
+test("22. SEC-P1E non-regression Claude : sous-taches Claude sans audit Codex -> orchestration 'done' (comportement inchange)", async () => {
+  const srv = await startServer(p1eClassicTrackedStub({ codex: { code: 0, output: "Codex a termine.", diagnostics: "" } }));
+  try {
+    const { messages } = await openWs(srv);
+    await request(srv.port, { method: "POST", path: "/api/orchestrate", headers: HEADERS(srv) }, { goal: "tester sans audit", master: "claude" });
+    const done = await waitUntil(() => messages.find((m) => m.type === "orchestration-status" && (m.status === "done" || m.status === "error")));
+    assert.ok(done);
+    assert.equal(done.status, "done");
+    assert.ok(messages.some((m) => m.type === "handoff" && m.entry && m.entry.assignee === "master"), "handoff Claude");
+  } finally { await stopServer(srv); }
+});
+
+// Stub instrumente : journalise chaque appel (provider + phase deduite du
+// prompt) dans le HOME isole du process enfant.
+const P1E_PLAN_WITH_FILES = JSON.stringify({
+  subtasks: [
+    { assignee: "master", task: "creer fichierA (stub, aucune ecriture disque)", files: [] },
+    { assignee: "slave", task: "creer out-codex.txt", files: ["out-codex.txt"] },
+  ],
+});
+
+function p1eClassicTrackedStub({ plan = VALID_PLAN, codex }) {
+  return `
+    m.checkClaudeAuth = async () => ({ connected: true });
+    m.checkCodexAuth = async () => ({ connected: true });
+    const logFile = require("path").join(require("os").homedir(), "p1e-calls.jsonl");
+    let planned = false;
+    m.runOnce = async (provider, prompt) => {
+      const phase = !planned ? "plan" : /^Les sous-taches suivantes viennent d'etre executees/.test(prompt) ? "review" : "subtask";
+      require("fs").appendFileSync(logFile, JSON.stringify({ provider, phase }) + "\\n");
+      if (!planned) {
+        planned = true;
+        return { code: 0, output: ${JSON.stringify(plan)}, diagnostics: "" };
+      }
+      if (provider === "codex") return ${JSON.stringify(codex)};
+      return { code: 0, output: "Claude a termine.", diagnostics: "" };
+    };
+  `;
+}
+
+function p1eReadCalls(srv) {
+  const file = path.join(srv.home, "p1e-calls.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}

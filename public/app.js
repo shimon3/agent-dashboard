@@ -1329,6 +1329,15 @@ function buildBubble(turn) {
   // seulement un signal visuel distinct. Pas de bouton de reessai : rien a
   // reessayer automatiquement (voir server.js, jamais de bascule vers un
   // mode moins securise).
+  // SEC-P1E : raisons issues de l'audit du sandbox Codex (voir server.js
+  // chatSandboxReason). Table locale : buildBubble reste autonome.
+  const codexSandboxKeys = {
+    CODEX_SANDBOX_DOWNGRADED: "chat.codexSandboxDowngraded",
+    CODEX_SANDBOX_SETUP_FAILED: "chat.sandboxNotWritable",
+    CODEX_SANDBOX_UNVERIFIED: "chat.codexSandboxUnverified",
+    CODEX_COMMAND_REJECTED: "chat.codexCommandRejected",
+  };
+  const codexSandboxKey = Object.prototype.hasOwnProperty.call(codexSandboxKeys, turn.reason) ? codexSandboxKeys[turn.reason] : null;
   if (turn.reason === "SANDBOX_NOT_WRITABLE") {
     const warn = document.createElement("div");
     warn.className = "msg-sandbox-warning";
@@ -1340,8 +1349,46 @@ function buildBubble(turn) {
     warn.appendChild(icon);
     warn.appendChild(label);
     div.appendChild(warn);
+  } else if (codexSandboxKey) {
+    // SEC-P1E : sandbox Codex reellement applique (voir server.js
+    // chatSandboxReason) — meme badge, message precis, texte de l'agent
+    // toujours affiche au-dessus. Aucun bouton : jamais d'elevation ni de
+    // nouvelle tentative proposee.
+    const warn = document.createElement("div");
+    warn.className = "msg-sandbox-warning";
+    warn.dataset.reason = turn.reason;
+    const icon = document.createElement("span");
+    icon.className = "icon icon-sm";
+    icon.dataset.icon = "alert-triangle";
+    const label = document.createElement("span");
+    const sandbox = turn.sandbox || {};
+    label.textContent = t(codexSandboxKey, { requested: sandbox.requested || "?", applied: sandbox.applied || "?" });
+    warn.appendChild(icon);
+    warn.appendChild(label);
+    div.appendChild(warn);
   }
   return div;
+}
+
+// SEC-P1E : tache Equipe bloquee par l'audit du sandbox Codex — message
+// traduit a partir du code STRUCTURE (result.blockedReason), jamais du texte
+// serveur ni du texte du modele.
+const TEAM_CODEX_SANDBOX_KEYS = {
+  CODEX_SANDBOX_DOWNGRADED: "run.codexSandboxDowngraded",
+  CODEX_SANDBOX_SETUP_FAILED: "run.codexSandboxSetupFailed",
+  CODEX_SANDBOX_UNVERIFIED: "run.codexSandboxUnverified",
+};
+
+function taskResultNotes(result) {
+  if (!result) return "";
+  const key = Object.prototype.hasOwnProperty.call(TEAM_CODEX_SANDBOX_KEYS, result.blockedReason)
+    ? TEAM_CODEX_SANDBOX_KEYS[result.blockedReason]
+    : null;
+  if (key) {
+    const sandbox = result.codexSandbox || {};
+    return t(key, { requested: sandbox.requestedMode || "?", applied: sandbox.appliedMode || "?" });
+  }
+  return result.agentNotes || "";
 }
 
 // Marque un tour deja affiche comme non sauvegarde (websocket
@@ -2767,7 +2814,7 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
     if (historyTask.result) {
       const resultLine = document.createElement("div");
       resultLine.className = "team-history-detail-task-result";
-      resultLine.textContent = historyTask.result.agentNotes || "";
+      resultLine.textContent = taskResultNotes(historyTask.result);
       li.appendChild(resultLine);
     }
     tasksList.appendChild(li);

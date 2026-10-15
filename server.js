@@ -26,6 +26,7 @@ const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
 const { createTeamStopHandler } = require("./orchestrator/teamStopResponse");
+const codexSandboxAudit = require("./orchestrator/codexSandboxAudit");
 const worktreeService = require("./orchestrator/worktreeService");
 const projectContext = require("./orchestrator/projectContext");
 const { createLocalAuth, safeAuthEvent, SESSION_COOKIE } = require("./orchestrator/localAuth");
@@ -1149,6 +1150,13 @@ app.post("/api/chat", async (req, res) => {
   // l'UI puisse le distinguer sans changer le texte deja affiche.
   const apparentSuccessButSandboxNotWritable =
     result.sandboxNotWritable && result.code === 0 && !result.error && !result.stoppedByUser && !authError;
+  // SEC-P1E : diagnostic precis du sandbox reellement applique (voir
+  // auditCodexSandbox). Le marqueur SANDBOX_NOT_WRITABLE existant garde la
+  // priorite (meme sens qu'avant). Un UNVERIFIED sans autre indice (simple
+  // absence de metadonnees) n'est jamais affiche comme un probleme.
+  const sandboxReason = chatSandboxReason(result);
+  const apparentSuccessButSandboxDowngraded =
+    sandboxReason === codexSandboxAudit.CODES.DOWNGRADED && result.code === 0 && !result.error && !authError;
   const agentTurn = {
     id: crypto.randomUUID(),
     role: "agent",
@@ -1158,10 +1166,16 @@ app.post("/api/chat", async (req, res) => {
         ? authError
         : apparentSuccessButSandboxNotWritable
           ? `${successfulFunctionalOutput}\n\n[sandbox Windows non confirme en ecriture] Codex a repondu normalement, mais son sandbox n'a pas pu confirmer l'ecriture demandee (workspace-write) — verifie les fichiers avant de t'y fier.`
-          : (result.code === 0 && !result.error ? successfulFunctionalOutput : providerFailureDiagnostic(result)),
+          : apparentSuccessButSandboxDowngraded
+            ? `${successfulFunctionalOutput}\n\n[sandbox Codex restreint] Codex a applique ${result.codexSandbox.appliedMode} au lieu de ${result.codexSandbox.requestedMode} : aucune ecriture ni commande n'est garantie.`
+            : (result.code === 0 && !result.error ? successfulFunctionalOutput : providerFailureDiagnostic(result)),
     time: Date.now(),
   };
   if (result.sandboxNotWritable) agentTurn.reason = "SANDBOX_NOT_WRITABLE";
+  else if (sandboxReason) {
+    agentTurn.reason = sandboxReason;
+    agentTurn.sandbox = { requested: result.codexSandbox.requestedMode, applied: result.codexSandbox.appliedMode || null };
+  }
   // Le tour est toujours montre a l'utilisateur immediatement (broadcast
   // "chat"), QUE sa sauvegarde reussisse ou non ci-dessous — c'est
   // precisement pour ca qu'un echec de sauvegarde doit rester VISIBLE
@@ -1302,6 +1316,60 @@ const CODEX_SETUP_REFRESH_PATTERN = /helper_unknown_error\s*:\s*setup refresh ha
 // donc aucun "faux succes" possible a signaler ici.
 function detectSandboxNotWritable(cliAgent, sandboxMode, processText) {
   return cliAgent === "codex" && sandboxMode === "workspace-write" && CODEX_SETUP_REFRESH_PATTERN.test(processText || "");
+}
+
+// SEC-P1E : sandbox REELLEMENT applique par CE processus Codex, compare au
+// mode demande (voir orchestrator/codexSandboxAudit.js). Lit uniquement le
+// stderr de CETTE execution (en-tete structure + lignes du routeur d'outils)
+// et, en recoupement, le fichier de session dont l'identifiant correspond
+// EXACTEMENT a l'en-tete, sous le CODEX_HOME effectif (jamais par date de
+// modification). N'agit sur rien : ni retry, ni elevation, ni bascule de
+// mode — les appelants decident (Chat : diagnostic ; Equipe : blocage fail-
+// closed ; Orchestration classique : diagnostic, son retry borne reste
+// reserve a sandboxNotWritable). Toute erreur interne donne UNVERIFIED,
+// jamais une confirmation.
+const CODEX_SESSION_READ_LIMIT = 512 * 1024;
+function readFileHead(file, limit) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(limit);
+    const n = fs.readSync(fd, buf, 0, limit, 0);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function auditCodexSandbox(cliAgent, requestedMode, stderrText, setupRefreshFailed) {
+  if (cliAgent !== "codex") return null;
+  let audit;
+  try {
+    const header = codexSandboxAudit.parseCodexExecHeader(stderrText);
+    const rejections = codexSandboxAudit.parseRouterRejections(stderrText);
+    let session = null;
+    if (header.found && header.sessionId) {
+      const file = sessionIds.findCodexSessionFileById(header.sessionId);
+      if (file) session = codexSandboxAudit.parseSessionTurnContext(readFileHead(file, CODEX_SESSION_READ_LIMIT), header.sessionId);
+    }
+    audit = codexSandboxAudit.classifyCodexSandbox({ provider: cliAgent, requestedMode, header, session, rejections, setupRefreshFailed });
+  } catch (err) {
+    audit = {
+      applicable: true,
+      code: codexSandboxAudit.CODES.UNVERIFIED,
+      configFailure: false,
+      verified: false,
+      requestedMode,
+      appliedMode: null,
+      rejections: [],
+      reasons: ["audit_error"],
+    };
+  }
+  if (audit.applicable && audit.code) {
+    logDebug(
+      audit.configFailure ? "error" : "info",
+      `Codex sandbox : ${audit.code} (demande=${audit.requestedMode}, applique=${audit.appliedMode || audit.appliedRaw || "inconnu"}, raisons=${(audit.reasons || []).join(",") || "-"}, refus=${(audit.rejections || []).length}).`
+    );
+  }
+  return audit;
 }
 
 // options.cwd (P1.5A, voir orchestrator/worktreeService.js) : absent -> le
@@ -1490,6 +1558,9 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
           capabilities.sandboxMode,
           `${stdoutOutput}\n${stderrOutput}\n${result.error || ""}`
         );
+        // SEC-P1E : champ ADDITIF (null hors Codex) ; sandboxNotWritable et
+        // les autres champs gardent exactement leur sens precedent.
+        const codexSandbox = result.stoppedByUser ? null : auditCodexSandbox(cliAgent, capabilities.sandboxMode, stderrOutput, sandboxNotWritable);
         cleanup();
         resolve({
           code: result.code,
@@ -1498,6 +1569,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
           error: result.error,
           stoppedByUser: result.stoppedByUser,
           sandboxNotWritable,
+          codexSandbox,
         });
       })
       .catch((err) => {
@@ -1537,7 +1609,15 @@ function providerFailureDiagnostic(result, fallback = "Le CLI a echoue sans four
     .map((part) => part.trim())
     .join("\n")
     .trim();
-  return (diagnostic || fallback).slice(-2000);
+  // SEC-P1E : un sandbox Codex plus restrictif que demande est la cause
+  // etablie la plus precise d'un echec : elle precede le texte brut (Chat,
+  // Orchestration classique), jamais a sa place.
+  const sandbox = result.codexSandbox;
+  const prefix =
+    sandbox && sandbox.code === codexSandboxAudit.CODES.DOWNGRADED
+      ? `[${sandbox.code}] Codex a applique le sandbox ${sandbox.appliedMode} au lieu de ${sandbox.requestedMode}.\n`
+      : "";
+  return prefix + (diagnostic || fallback).slice(-2000);
 }
 
 // SANDBOX-P1 : ne refait plus sa propre analyse de texte (CODEX_SETUP_REFRESH_PATTERN
@@ -1547,6 +1627,26 @@ function providerFailureDiagnostic(result, fallback = "Le CLI a echoue sans four
 // la planification/sous-tache/revue de l'Orchestration) continuent de
 // recevoir exactement le meme booleen qu'avant, sans modification de leur
 // nombre de tentatives ni de leur perimetre.
+// SEC-P1E : raison affichable dans le Chat a partir de result.codexSandbox.
+// null si rien d'etabli : un UNVERIFIED n'est signale que s'il s'accompagne
+// d'un indice concret (refus structure, sources contradictoires, mode plus
+// permissif que demande), jamais pour une simple absence d'en-tete.
+function chatSandboxReason(result) {
+  const audit = result && result.codexSandbox;
+  if (!audit || !audit.applicable || !audit.code || result.stoppedByUser || result.sandboxNotWritable) return null;
+  const { CODES } = codexSandboxAudit;
+  if (audit.code === CODES.DOWNGRADED || audit.code === CODES.SETUP_FAILED || audit.code === CODES.COMMAND_REJECTED) return audit.code;
+  if (audit.code === CODES.UNVERIFIED) {
+    const reasons = audit.reasons || [];
+    const concrete =
+      (audit.rejections || []).length > 0 ||
+      reasons.includes("sources_conflict") ||
+      reasons.includes("applied_more_permissive_than_requested");
+    return concrete ? audit.code : null;
+  }
+  return null;
+}
+
 function isCodexSetupRefreshFailure(cliAgent, result) {
   return cliAgent === "codex" && !!(result && result.sandboxNotWritable);
 }
@@ -1934,7 +2034,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
       // plutot qu'a un vrai blocage systemique (sandbox, auth...), on
       // retente UNE fois avec un rappel explicite avant d'abandonner tout le
       // reste de l'orchestration pour ça.
-      let res, ok, failReason, setupRefreshFailure, setupAttempts;
+      let res, ok, failReason, setupRefreshFailure, setupAttempts, sandboxDowngrade;
       const MAX_ATTEMPTS = 2;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         const retryNotice =
@@ -1965,10 +2065,21 @@ async function runOrchestration(goal, masterCli, slaveCli) {
         res = setupAttempt.result;
         setupRefreshFailure = setupAttempt.setupRefreshFailure;
         setupAttempts = setupAttempt.attempts;
-        ok = res.code === 0 && !setupRefreshFailure;
+        // SEC-P1E : un sandbox Codex confirme plus restrictif que demande
+        // (res.codexSandbox.configFailure, voir auditCodexSandbox) n'est
+        // jamais un succes, meme avec un code 0 et sans fichier attendu — et
+        // jamais une raison de reessayer a l'identique (cause deterministe).
+        // Un arret utilisateur garde la priorite (voir abortError plus bas) ;
+        // un echec de setup reste traite par le retry borne ci-dessus ;
+        // CODEX_COMMAND_REJECTED et un UNVERIFIED sans preuve ne sont pas
+        // des configFailure.
+        sandboxDowngrade = !res.stoppedByUser && !setupRefreshFailure && !!(res.codexSandbox && res.codexSandbox.configFailure);
+        ok = res.code === 0 && !setupRefreshFailure && !sandboxDowngrade;
         failReason = setupRefreshFailure
           ? codexSetupRefreshFailureDiagnostic(res, `sous-tache ${i + 1}`, setupAttempts)
-          : null;
+          : sandboxDowngrade && res.code === 0
+            ? `[${res.codexSandbox.code}] Codex a applique le sandbox ${res.codexSandbox.appliedMode || "inconnu"} au lieu de ${res.codexSandbox.requestedMode} : sous-tache ${i + 1} non executee avec les permissions demandees.`
+            : null;
 
         if (ok && subtasks[i].files?.length) {
           const untouched = subtasks[i].files.filter((f) => {
@@ -1987,7 +2098,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
         // On ne retente QUE ce cas precis (reponse "ok" mais livrable
         // manquant) : une vraie erreur (auth, code non-zero, arret manuel)
         // ne se resoudra pas en insistant, autant s'arreter tout de suite.
-        if (ok || failReason === null || setupRefreshFailure || attempt === MAX_ATTEMPTS) break;
+        if (ok || failReason === null || setupRefreshFailure || sandboxDowngrade || attempt === MAX_ATTEMPTS) break;
         logDebug("info", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1} : fichier(s) manquant(s), nouvelle tentative (${attempt + 1}/${MAX_ATTEMPTS}).`);
       }
 
@@ -2741,4 +2852,4 @@ if (require.main === module) {
 // jamais spawner un vrai CLI/processus ni toucher au reseau. En usage reel
 // c'est TOUJOURS la meme fonction de production (module.exports.fn === fn
 // par defaut) : comportement strictement inchange hors tests.
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, getProviderStatesSnapshot, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService, detectSandboxNotWritable };
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, getProviderStatesSnapshot, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService, detectSandboxNotWritable, auditCodexSandbox, chatSandboxReason };

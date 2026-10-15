@@ -31,6 +31,7 @@ const conversationsModule = require("./conversations");
 const conversationStore = require("./conversationStore");
 const sessionIdsModule = require("./sessionIds");
 const { createTeamExecutionContext } = require("./executionContext");
+const codexSandboxAudit = require("./codexSandboxAudit");
 
 const DEFAULT_MAX_AGENTS = 5;
 const DEFAULT_MAX_AGENT_DEPTH = 2;
@@ -1217,7 +1218,32 @@ function createTeamService(deps) {
   // forme qu'un refus "permissions insuffisantes" existant (task_blocked +
   // "blocked", voir executeTask) — reutilise le meme vocabulaire d'evenement
   // plutot que d'en inventer un second qui pourrait diverger.
-  function blockTaskForReason(run, task, agent, agentNotes, eventReason) {
+  // SEC-P1E : resume STRUCTURE (jamais de texte du modele) conserve dans le
+  // resultat de la tache et l'historique pour le diagnostic.
+  function summarizeCodexSandbox(sandbox) {
+    return {
+      code: sandbox.code,
+      requestedMode: sandbox.requestedMode || null,
+      appliedMode: sandbox.appliedMode || null,
+      codexVersion: sandbox.codexVersion || null,
+      sessionCheck: sandbox.sessionCheck || null,
+      reasons: Array.isArray(sandbox.reasons) ? sandbox.reasons.slice(0, 10) : [],
+      rejectionCount: Array.isArray(sandbox.rejections) ? sandbox.rejections.length : 0,
+    };
+  }
+
+  function codexSandboxBlockNotes(sandbox) {
+    const { CODES } = codexSandboxAudit;
+    if (sandbox.code === CODES.DOWNGRADED) {
+      return `Sandbox Codex restreint : ${sandbox.appliedMode} applique au lieu de ${sandbox.requestedMode}. Aucune ecriture ni commande n'est garantie ; verifier la configuration du sandbox Windows de Codex et la confiance du projet.`;
+    }
+    if (sandbox.code === CODES.SETUP_FAILED) {
+      return "Le sandbox Windows de Codex n'a pas pu etre initialise (setup refresh) : aucune ecriture n'est garantie.";
+    }
+    return "Sandbox Codex non verifie et commandes refusees par la politique : le verdict de verification n'est pas confirme.";
+  }
+
+  function blockTaskForReason(run, task, agent, agentNotes, eventReason, extraResult = null) {
     taskManager.transition(task, "blocked", {
       // P1.5C2 : "blockedReason" est TOUJOURS ce meme code deterministe deja
       // journalise (jamais du texte LLM) — sert de marqueur STRUCTURE a
@@ -1226,7 +1252,7 @@ function createTeamService(deps) {
       // "dependency_awaiting_integration", jamais aux autres raisons de
       // blocage (permissions, worktree invalide...), qui restent des
       // arrets exigeant une action humaine explicite (resumeRun/retryTask).
-      result: { exitCode: null, checks: [], agentNotes, passed: false, interrupted: false, blockedReason: eventReason },
+      result: { exitCode: null, checks: [], agentNotes, passed: false, interrupted: false, blockedReason: eventReason, ...(extraResult || {}) },
     });
     agent.status = "error";
     decisions.logEvent(run.id, "task_blocked", { taskId: task.id, reason: eventReason });
@@ -2355,7 +2381,7 @@ function createTeamService(deps) {
           logDebug("info", `[Equipe] Lecture usage (apres) impossible pour la tache ${task.id} : ${err.message}`);
         }
 
-        if (isVerificationTask || res.stoppedByUser || res.code !== 0 || !needsFileVerification) {
+        if (isVerificationTask || res.stoppedByUser || res.code !== 0 || !needsFileVerification || (res.codexSandbox && res.codexSandbox.configFailure)) {
           untouchedFiles = [];
           break;
         }
@@ -2375,6 +2401,31 @@ function createTeamService(deps) {
     if (isRunStopRequested(run)) {
       discardLateTaskResult(run, task, agent);
       return;
+    }
+
+    // SEC-P1E : sandbox Codex REELLEMENT applique (res.codexSandbox, calcule
+    // par runOnce sur la sortie de CE processus). Bloque UNIQUEMENT si les
+    // preuves etablissent que l'operation n'a pas dispose de ses permissions
+    // (voir codexSandboxAudit.teamSandboxBlock) : jamais de failover (un refus
+    // de politique ne se contourne pas en changeant de provider), jamais de
+    // retry, jamais d'elevation. Un verdict "passed" du modele ne peut pas
+    // passer outre (cette decision precede toute lecture du verdict). Les
+    // protections de fingerprint et d'ownership restent inchangees pour tous
+    // les autres cas.
+    if (!res.stoppedByUser && res.codexSandbox && res.codexSandbox.applicable) {
+      const sandbox = res.codexSandbox;
+      const sandboxBlock = codexSandboxAudit.teamSandboxBlock(sandbox, { isVerificationTask });
+      if (sandboxBlock) {
+        agent.currentTaskId = null;
+        blockTaskForReason(run, task, agent, codexSandboxBlockNotes(sandbox), sandboxBlock.code, {
+          exitCode: typeof res.code === "number" ? res.code : null,
+          codexSandbox: summarizeCodexSandbox(sandbox),
+        });
+        return;
+      }
+      if (sandbox.code) {
+        decisions.logEvent(run.id, "codex_sandbox_observation", { taskId: task.id, ...summarizeCodexSandbox(sandbox) });
+      }
     }
 
     // P1.4 — tente une bascule provider AVANT toute classification

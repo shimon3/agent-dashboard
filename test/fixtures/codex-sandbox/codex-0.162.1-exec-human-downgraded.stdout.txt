@@ -1,0 +1,1 @@
+PROBE-DONE — Échec : commande rejetée par la politique (« blocked by policy »).

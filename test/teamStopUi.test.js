@@ -355,8 +355,11 @@ test("public/i18n.js (source) : aucun caractere de controle bidi BRUT ; isolatio
   assert.equal((i18nSource.match(/[\u2066-\u2069\u202a-\u202e\u200e\u200f]/g) || []).length, 0);
   const escapedFsi = i18nSource.split("\\u2068").length - 1;
   const escapedPdi = i18nSource.split("\\u2069").length - 1;
-  assert.equal(escapedFsi, 6);
-  assert.equal(escapedPdi, 6);
+  // Invariant (pas un nombre fige : d'autres messages, ex. SEC-P1E, isolent
+  // aussi leurs variables) : chaque ouverture a sa fermeture, et au moins
+  // les 6 isolations des messages d'arret SEC-P1C sont presentes.
+  assert.equal(escapedFsi, escapedPdi);
+  assert.ok(escapedFsi >= 6, `au moins 6 isolations attendues, trouve ${escapedFsi}`);
 });
 
 test("i18n fr/en : aucun caractere d'isolation bidi parasite", () => {

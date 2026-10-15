@@ -5866,3 +5866,137 @@ test("SEC-P1C 13 : stillActive ne contient JAMAIS l'execution d'un autre run du 
   assert.equal(clean.stillActive, undefined, "l'execution codex de run 2 n'est jamais attribuee a run 1");
   assert.equal(historyStatus(service, runIds[1]), "needs_human_review");
 });
+
+// --- SEC-P1E : Mode Equipe et audit du sandbox Codex (res.codexSandbox) -------
+// Les audits ci-dessous sont produits par le VRAI classifieur a partir de la
+// fixture reelle anonymisee (test/fixtures/codex-sandbox/), jamais fabriques
+// a la main.
+
+const p1eSandbox = require("../orchestrator/codexSandboxAudit");
+const P1E_STDERR = fs.readFileSync(path.join(__dirname, "fixtures", "codex-sandbox", "codex-0.162.1-exec-human-downgraded.stderr.txt"), "utf8");
+function p1eAudit(stderr, requested = "workspace-write") {
+  return p1eSandbox.classifyCodexSandbox({
+    provider: "codex",
+    requestedMode: requested,
+    header: p1eSandbox.parseCodexExecHeader(stderr),
+    rejections: p1eSandbox.parseRouterRejections(stderr),
+  });
+}
+const P1E_DOWNGRADED = p1eAudit(P1E_STDERR);
+const P1E_REJECTED = p1eAudit(P1E_STDERR.replace("sandbox: read-only", "sandbox: workspace-write"));
+const P1E_UNVERIFIED_NO_HEADER = p1eAudit("");
+const P1E_UNVERIFIED_WITH_REJECTION = p1eAudit(P1E_STDERR.replace("sandbox: read-only", "sandbox: workspace-write [x]"));
+const P1E_PASSED = '{"taskResult":{"verdict":"passed","summary":"Tout est conforme.","checks":[]}}';
+
+test("SEC-P1E precondition : les audits de test viennent du vrai classifieur", () => {
+  assert.equal(P1E_DOWNGRADED.code, "CODEX_SANDBOX_DOWNGRADED");
+  assert.equal(P1E_REJECTED.code, "CODEX_COMMAND_REJECTED");
+  assert.equal(P1E_UNVERIFIED_NO_HEADER.code, "CODEX_SANDBOX_UNVERIFIED");
+  assert.equal(P1E_UNVERIFIED_WITH_REJECTION.code, "CODEX_SANDBOX_UNVERIFIED");
+  assert.equal(P1E_UNVERIFIED_WITH_REJECTION.rejections.length, 1);
+});
+
+async function p1eTeamRun(proposal, taskHandler) {
+  const calls = [];
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    calls.push({ provider, task: !!options.executionContext });
+    if (!options.executionContext) return { code: 0, output: proposal };
+    return taskHandler(provider, options);
+  };
+  const service = createTeamService(baseDeps({ runOnce }));
+  const p = await service.analyze({ goal: "objectif SEC-P1E" });
+  service.start({ proposalId: p.proposalId });
+  await settle(16);
+  const state = service.getState();
+  return { service, state, taskCalls: calls.filter((c) => c.task), runId: state.run.id };
+}
+
+test("SEC-P1E Equipe : tache create, sandbox DOWNGRADED (aucune ecriture) -> bloquee, UN SEUL appel (aucune tentative supplementaire), revue humaine", async () => {
+  const { state, taskCalls, runId } = await p1eTeamRun(SIMPLE_PROPOSAL, async () => ({ code: 0, output: "fait", codexSandbox: P1E_DOWNGRADED }));
+  const task = state.tasks[0];
+  assert.equal(task.status, "blocked");
+  assert.equal(task.result.blockedReason, "CODEX_SANDBOX_DOWNGRADED");
+  assert.equal(task.result.codexSandbox.requestedMode, "workspace-write");
+  assert.equal(task.result.codexSandbox.appliedMode, "read-only");
+  assert.equal(task.result.codexSandbox.rejectionCount, 1);
+  assert.match(task.result.agentNotes, /read-only applique au lieu de workspace-write/);
+  assert.equal(taskCalls.length, 1, "un echec de configuration ne se corrige jamais par une nouvelle tentative identique");
+  assert.equal(state.run.status, "needs_human_review");
+  assert.ok(eventsOfType(runId, "task_blocked").some((e) => e.payload.reason === "CODEX_SANDBOX_DOWNGRADED"));
+});
+
+test("SEC-P1E Equipe : echec CLI (code != 0) + sandbox DOWNGRADED -> bloquee, JAMAIS de failover vers un autre provider", async () => {
+  const { state, taskCalls } = await p1eTeamRun(SIMPLE_PROPOSAL, async () => ({ code: 1, output: "", diagnostics: "x", codexSandbox: P1E_DOWNGRADED }));
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.equal(state.tasks[0].result.blockedReason, "CODEX_SANDBOX_DOWNGRADED");
+  assert.deepEqual(taskCalls.map((c) => c.provider), ["codex"], "aucun appel Claude : un refus de politique ne se contourne pas");
+  assert.equal(state.tasks[0].failoverCount, 0);
+});
+
+test("SEC-P1E Equipe : verification avec verdict 'passed' du modele + sandbox DOWNGRADED -> bloquee, le verdict ne masque rien", async () => {
+  const proposal = buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] });
+  const { state } = await p1eTeamRun(proposal, async () => ({ code: 0, output: P1E_PASSED, codexSandbox: P1E_DOWNGRADED }));
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.notEqual(state.tasks[0].status, "completed");
+  assert.equal(state.tasks[0].result.blockedReason, "CODEX_SANDBOX_DOWNGRADED");
+});
+
+test("SEC-P1E Equipe : verification 'passed' + sandbox non verifie ET refus structures -> bloquee (UNVERIFIED)", async () => {
+  const proposal = buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] });
+  const { state } = await p1eTeamRun(proposal, async () => ({ code: 0, output: P1E_PASSED, codexSandbox: P1E_UNVERIFIED_WITH_REJECTION }));
+  assert.equal(state.tasks[0].status, "blocked");
+  assert.equal(state.tasks[0].result.blockedReason, "CODEX_SANDBOX_UNVERIFIED");
+});
+
+test("SEC-P1E Equipe : refus legitime (applique = demande) -> verdict du modele conserve, evenement d'observation, aucun blocage ni nouvelle tentative", async () => {
+  const proposal = buildSingleTaskProposal({ role: "qa", taskType: "verify", files: [] });
+  const { state, taskCalls, runId } = await p1eTeamRun(proposal, async () => ({ code: 0, output: P1E_PASSED, codexSandbox: P1E_REJECTED }));
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(taskCalls.length, 1);
+  const obs = eventsOfType(runId, "codex_sandbox_observation");
+  assert.equal(obs.length, 1);
+  assert.equal(obs[0].payload.code, "CODEX_COMMAND_REJECTED");
+  assert.equal(obs[0].payload.rejectionCount, 1);
+});
+
+test("SEC-P1E Equipe : simple absence de metadonnees (UNVERIFIED sans refus) + vraie ecriture -> jamais un downgrade suppose, la tache reussit (fingerprint)", async () => {
+  const { state, runId } = await p1eTeamRun(SIMPLE_PROPOSAL, async (provider, options) => {
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "fait", codexSandbox: P1E_UNVERIFIED_NO_HEADER };
+  });
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(eventsOfType(runId, "codex_sandbox_observation")[0].payload.code, "CODEX_SANDBOX_UNVERIFIED");
+  assert.equal(eventsOfType(runId, "task_blocked").length, 0);
+});
+
+test("SEC-P1E Equipe : sans audit (champ absent, Claude ou ancien resultat) -> comportement anterieur strictement inchange", async () => {
+  const { state, runId } = await p1eTeamRun(SIMPLE_PROPOSAL, async (provider, options) => {
+    fs.writeFileSync(path.join(options.cwd, "out.txt"), "ok", "utf8");
+    return { code: 0, output: "fait" };
+  });
+  assert.equal(state.tasks[0].status, "completed");
+  assert.equal(eventsOfType(runId, "codex_sandbox_observation").length, 0);
+});
+
+test("SEC-P1E regression Stop Run : execution arretee (stoppedByUser) portant un audit DOWNGRADED -> resultat tardif ecarte, jamais 'blocked' par le sandbox", async () => {
+  const release = deferred();
+  const runOnce = async (provider, prompt, tools, continueSession, options = {}) => {
+    if (!options.executionContext) return { code: 0, output: SIMPLE_PROPOSAL };
+    await release.promise;
+    return { code: -1, output: "", stoppedByUser: true, codexSandbox: P1E_DOWNGRADED };
+  };
+  const service = createTeamService(baseDeps({ runOnce }));
+  const p = await service.analyze({ goal: "objectif SEC-P1E stop" });
+  service.start({ proposalId: p.proposalId });
+  await settle(8);
+  const runId = service.getState().run.id;
+  const stop = await service.stopRun({ requestId: "p1e-stop", runId });
+  assert.equal(stop.stopped, true);
+  release.resolve();
+  await settle(8);
+  const task = service.getState().tasks[0];
+  assert.equal(task.status, "failed");
+  assert.equal(task.result.interrupted, true);
+  assert.equal(eventsOfType(runId, "task_blocked").length, 0);
+  assert.equal(eventsOfType(runId, "codex_sandbox_observation").length, 0);
+});

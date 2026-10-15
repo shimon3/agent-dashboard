@@ -1,0 +1,2 @@
+2026-10-15T08:29:30.086816Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\"OAuth\", resource_metadata=\"https://example.invalid/mcp\", scope=\"user:read account:read\"" })
+2026-10-15T08:29:34.812007Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"`\\\"C:\\\\\\\\Windows\\\\\\\\System32\\\\\\\\WindowsPowerShell\\\\\\\\v1.0\\\\\\\\powershell.exe\\\" -Command 'echo SEC-P1E-PROBE'` rejected: blocked by policy\")" }

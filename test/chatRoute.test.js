@@ -423,3 +423,85 @@ test("15. POST /api/chat (concurrence) : deux agents distincts appeles presque s
     assert.equal(claudeHistory[1].reason, undefined, "le marqueur de Codex ne doit jamais contaminer le tour de Claude execute en parallele");
   } finally { await stopServer(srv); }
 });
+
+// --- SEC-P1E : result.codexSandbox (audit du sandbox reellement applique,
+// calcule par runOnce reel, ici simule par le stub) jusqu'au tour de chat ---
+
+const P1E_DOWNGRADED = {
+  applicable: true,
+  code: "CODEX_SANDBOX_DOWNGRADED",
+  configFailure: true,
+  verified: false,
+  requestedMode: "workspace-write",
+  appliedMode: "read-only",
+  rejections: [{ kind: "blocked_by_policy", detail: "x" }],
+  reasons: ["applied_stricter_than_requested"],
+};
+
+async function p1eChatHistory(srv, calls) {
+  const chatRes = await request(srv.port, { method: "POST", path: "/api/chat", headers: HEADERS(srv) }, { agent: "codex", message: "Cree un fichier" });
+  assert.equal(chatRes.status, 200);
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const parsed = JSON.parse((await request(srv.port, { method: "GET", path: "/api/chat/codex", headers: HEADERS(srv) })).body);
+    if (parsed.history && parsed.history.length >= 2) return parsed.history;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.fail("l'historique doit contenir le tour agent sous 5s");
+}
+
+test("16. SEC-P1E POST /api/chat : code 0 + sandbox DOWNGRADED -> texte reel conserve, avertissement precis, raison et modes exposes a l'UI", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({ code: 0, output: "Fichier cree (reponse du modele).", diagnostics: "", error: null, sandboxNotWritable: false, codexSandbox: ${JSON.stringify(P1E_DOWNGRADED)} });
+  `);
+  try {
+    const history = await p1eChatHistory(srv);
+    assert.match(history[1].text, /Fichier cree \(reponse du modele\)\./, "jamais masque");
+    assert.match(history[1].text, /\[sandbox Codex restreint\].*read-only.*workspace-write/);
+    assert.equal(history[1].reason, "CODEX_SANDBOX_DOWNGRADED");
+    assert.deepEqual(history[1].sandbox, { requested: "workspace-write", applied: "read-only" });
+  } finally { await stopServer(srv); }
+});
+
+test("17. SEC-P1E POST /api/chat : code != 0 + sandbox DOWNGRADED -> diagnostic existant precede de la cause etablie", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({ code: 1, output: "", diagnostics: "DIAG_BRUT", error: null, sandboxNotWritable: false, codexSandbox: ${JSON.stringify(P1E_DOWNGRADED)} });
+  `);
+  try {
+    const history = await p1eChatHistory(srv);
+    assert.match(history[1].text, /^\[CODEX_SANDBOX_DOWNGRADED\] Codex a applique le sandbox read-only au lieu de workspace-write\./);
+    assert.match(history[1].text, /DIAG_BRUT/, "le diagnostic brut reste affiche");
+    assert.equal(history[1].reason, "CODEX_SANDBOX_DOWNGRADED");
+  } finally { await stopServer(srv); }
+});
+
+test("18. SEC-P1E POST /api/chat : UNVERIFIED sans autre indice (simple absence d'en-tete) -> aucune raison, texte inchange", async () => {
+  const srv = await startServer(`
+    m.runOnce = async () => ({ code: 0, output: "Reponse normale.", diagnostics: "", error: null, sandboxNotWritable: false,
+      codexSandbox: { applicable: true, code: "CODEX_SANDBOX_UNVERIFIED", configFailure: false, verified: false, requestedMode: "workspace-write", appliedMode: null, rejections: [], reasons: ["header_missing"] } });
+  `);
+  try {
+    const history = await p1eChatHistory(srv);
+    assert.equal(history[1].text, "Reponse normale.");
+    assert.equal(history[1].reason, undefined);
+  } finally { await stopServer(srv); }
+});
+
+test("19. SEC-P1E POST /api/chat : refus legitime (COMMAND_REJECTED) -> raison informative, texte inchange, UN SEUL appel (aucune nouvelle tentative)", async () => {
+  const srv = await startServer(`
+    globalThis.__p1eCalls = 0;
+    m.runOnce = async () => {
+      globalThis.__p1eCalls += 1;
+      require("fs").writeFileSync(require("path").join(require("os").homedir(), "p1e-calls.txt"), String(globalThis.__p1eCalls));
+      return { code: 0, output: "Commande refusee par la politique.", diagnostics: "", error: null, sandboxNotWritable: false,
+        codexSandbox: { applicable: true, code: "CODEX_COMMAND_REJECTED", configFailure: false, verified: true, requestedMode: "workspace-write", appliedMode: "workspace-write", rejections: [{ kind: "blocked_by_policy", detail: "x" }], reasons: ["command_rejected_by_policy"] } };
+    };
+  `);
+  try {
+    const history = await p1eChatHistory(srv);
+    assert.equal(history[1].text, "Commande refusee par la politique.");
+    assert.equal(history[1].reason, "CODEX_COMMAND_REJECTED");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fs.readFileSync(path.join(srv.home, "p1e-calls.txt"), "utf8"), "1");
+  } finally { await stopServer(srv); }
+});

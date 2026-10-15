@@ -1,0 +1,22 @@
+OpenAI Codex v0.162.1
+--------
+workdir: C:\LAB\probe-call1-human
+model: gpt-6.1-sol
+provider: openai
+approval: never
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 00000000-0000-7000-8000-000000000001
+--------
+user
+<user prompt redacted>
+2026-10-15T08:29:09.005562Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\"OAuth\", resource_metadata=\"https://example.invalid/mcp\", scope=\"user:read account:read\"" })
+codex
+J’exécute la commande demandée.
+
+2026-10-15T08:29:14.712021Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"`\\\"C:\\\\\\\\Windows\\\\\\\\System32\\\\\\\\WindowsPowerShell\\\\\\\\v1.0\\\\\\\\powershell.exe\\\" -Command 'echo SEC-P1E-PROBE'` rejected: blocked by policy\")" }
+codex
+PROBE-DONE — Échec : commande rejetée par la politique (« blocked by policy »).
+tokens used
+<redacted>

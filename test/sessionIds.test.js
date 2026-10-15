@@ -277,3 +277,76 @@ test("verifyCodexSessionExists : premiere ligne illisible pour certains fichiers
   });
   assert.equal(found, true);
 });
+
+// --- SEC-P1E : CODEX_HOME et recherche par identifiant EXACT --------------------
+
+const sessionIdsP1E = require("../orchestrator/sessionIds");
+const pathP1E = require("node:path");
+const osP1E = require("node:os");
+
+function withCodexHome(value, fn) {
+  const had = Object.prototype.hasOwnProperty.call(process.env, "CODEX_HOME");
+  const previous = process.env.CODEX_HOME;
+  if (value === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = value;
+  try {
+    return fn();
+  } finally {
+    if (had) process.env.CODEX_HOME = previous;
+    else delete process.env.CODEX_HOME;
+  }
+}
+
+test("SEC-P1E codexSessionsDir : CODEX_HOME defini -> <CODEX_HOME>/sessions ; absent ou vide -> ~/.codex/sessions", () => {
+  const isolated = pathP1E.resolve("C:\\LAB\\codex-home");
+  assert.equal(sessionIdsP1E.codexSessionsDir({ CODEX_HOME: isolated }), pathP1E.join(isolated, "sessions"));
+  assert.equal(sessionIdsP1E.codexSessionsDir({ CODEX_HOME: `  ${isolated}  ` }), pathP1E.join(isolated, "sessions"));
+  assert.equal(sessionIdsP1E.codexSessionsDir({}), pathP1E.join(osP1E.homedir(), ".codex", "sessions"));
+  assert.equal(sessionIdsP1E.codexSessionsDir({ CODEX_HOME: "   " }), pathP1E.join(osP1E.homedir(), ".codex", "sessions"));
+});
+
+test("SEC-P1E : discoverCodexSessionId et verifyCodexSessionExists parcourent par defaut le CODEX_HOME effectif, jamais ~/.codex en dur", () => {
+  const isolated = pathP1E.resolve("C:\\LAB\\codex-home-defaut");
+  const seen = [];
+  withCodexHome(isolated, () => {
+    discoverCodexSessionId("C:\\projets\\app", { listSessionFiles: (dir) => (seen.push(dir), []) });
+    verifyCodexSessionExists("id", "C:\\projets\\app", { listSessionFiles: (dir) => (seen.push(dir), []), readFile: () => "" });
+  });
+  assert.deepEqual(seen, [pathP1E.join(isolated, "sessions"), pathP1E.join(isolated, "sessions")]);
+});
+
+const P1E_ID = "00000000-0000-7000-8000-000000000001";
+const P1E_OTHER = "00000000-0000-7000-8000-000000000002";
+
+test("SEC-P1E findCodexSessionFileById : identifiant EXACT dans le nom rollout-*-<id>.jsonl, jamais par date ni approximation", () => {
+  const files = [
+    "S\\2026\\10\\15\\rollout-2026-10-15T11-29-08-" + P1E_ID + ".jsonl",
+    "S\\2026\\10\\15\\rollout-2026-10-15T11-29-27-" + P1E_OTHER + ".jsonl",
+    "S\\2026\\10\\15\\rollout-2026-10-15T11-30-00-" + P1E_ID + "0.jsonl",
+    "S\\2026\\10\\15\\notes-" + P1E_ID + ".jsonl",
+  ];
+  const list = () => files;
+  assert.equal(sessionIdsP1E.findCodexSessionFileById(P1E_ID, { sessionsDir: "S", listSessionFiles: list }), files[0]);
+  assert.equal(sessionIdsP1E.findCodexSessionFileById(P1E_ID.toUpperCase(), { sessionsDir: "S", listSessionFiles: list }), files[0]);
+  assert.equal(sessionIdsP1E.findCodexSessionFileById(P1E_OTHER, { sessionsDir: "S", listSessionFiles: list }), files[1]);
+});
+
+test("SEC-P1E findCodexSessionFileById : identifiant invalide, absent ou AMBIGU (deux fichiers) -> null, jamais un choix", () => {
+  const dup = ["A\\rollout-1-" + P1E_ID + ".jsonl", "B\\rollout-2-" + P1E_ID + ".jsonl"];
+  let listed = false;
+  const list = () => ((listed = true), dup);
+  assert.equal(sessionIdsP1E.findCodexSessionFileById(P1E_ID, { sessionsDir: "S", listSessionFiles: list }), null);
+  listed = false;
+  for (const bad of ["", null, 42, "../../etc/passwd", "*", "00000000-0000-7000-8000-00000000000"]) {
+    assert.equal(sessionIdsP1E.findCodexSessionFileById(bad, { sessionsDir: "S", listSessionFiles: list }), null);
+  }
+  assert.equal(listed, false, "un identifiant invalide ne declenche jamais de parcours de dossier");
+  assert.equal(sessionIdsP1E.findCodexSessionFileById(P1E_OTHER, { sessionsDir: "S", listSessionFiles: () => dup }), null);
+});
+
+test("SEC-P1E findCodexSessionFileById : par defaut, parcourt <CODEX_HOME>/sessions", () => {
+  const isolated = pathP1E.resolve("C:\\LAB\\codex-home-find");
+  let dirSeen = null;
+  withCodexHome(isolated, () => sessionIdsP1E.findCodexSessionFileById(P1E_ID, { listSessionFiles: (dir) => ((dirSeen = dir), []) }));
+  assert.equal(dirSeen, pathP1E.join(isolated, "sessions"));
+});
