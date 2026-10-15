@@ -764,7 +764,9 @@ test(
     }));
     const ambiguous = processTree.getOwnershipState(spawned.ownershipId);
     assert.ok(ambiguous, "timeout ambigu doit conserver le record");
-    assert.equal(ambiguous.spawnPhase, "spawn_reconciling");
+    // SEC-P1F : etat interne explicite ; le contrat public de spawnTracked reste "spawn_reconciling".
+    assert.equal(ambiguous.spawnPhase, "spawn_late");
+    assert.equal(spawned.spawnState, "spawn_reconciling");
     assert.equal(ambiguous.harnessAvailable, true, "le timeout ne doit pas tuer le harness");
     const reconciled = await processTree.reconcileSpawn(spawned.ownershipId, { budgetMs: 5000 });
     assert.equal(reconciled.state, "owned_running");
@@ -780,7 +782,7 @@ test(
       spawnTimeoutMs: 100,
       __testHooks: { delaySpawnedMs: 500 },
     }));
-    assert.equal(processTree.getOwnershipState(spawned.ownershipId).spawnPhase, "spawn_reconciling");
+    assert.equal(processTree.getOwnershipState(spawned.ownershipId).spawnPhase, "spawn_late");
     const reconciled = await processTree.reconcileSpawn(spawned.ownershipId, { budgetMs: 5000 });
     assert.equal(reconciled.state, "owned_running");
     assert.equal(processTree.getOwnershipState(spawned.ownershipId).ownershipId, spawned.ownershipId);
@@ -908,4 +910,387 @@ test("O. la charge -EncodedCommand du harnais reste sous le seuil de securite do
     `Seuil configure (${size.maxEncodedChars}) trop proche de la limite Windows reelle (${size.windowsLimitChars}) : ` +
       `le garde-fou doit conserver une marge documentee d'au moins 10% sous la limite reelle.`
   );
+});
+
+// --- SEC-P1F : lancement Windows tardif (R1 a R7) ----------------------------
+//
+// Lenteur reproduite de facon DETERMINISTE (aucun warm-up) : spawnTimeoutMs
+// tres court + hook de test delayBeforeSpawnMs (le harnais attend AVANT
+// CreateProcess, comme pendant une compilation froide). Preuve de lancement :
+// la commande trackee ecrit un marqueur des son demarrage ; son absence
+// prouve que l'agent n'a jamais execute une instruction.
+
+function launchMarkerFixture(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const marker = path.join(dir, "started.txt");
+  return { dir, marker, args: ["/c", `echo started>${marker} & ping -t 127.0.0.1 >NUL`] };
+}
+
+function cleanupMarkerFixture(fixture) {
+  try {
+    fs.rmSync(fixture.dir, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
+}
+
+function debugOf(ownershipId) {
+  return processTree.__getRecordDebugForTests(ownershipId);
+}
+
+test(
+  "SEC-P1F R1 : spawned tardif adopte seulement apres preuve d'ownership (PID dans le Job), puis arret reel verifie",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r1-");
+    try {
+      const spawned = track(await processTree.spawnTracked(CMD_EXE, fixture.args, {
+        spawnTimeoutMs: 100,
+        __testHooks: { delayBeforeSpawnMs: 1500 },
+      }));
+      assert.equal(spawned.spawnState, "spawn_reconciling", "contrat public inchange");
+      assert.equal(spawned.launchState, "spawn_late");
+      assert.equal(spawned.rootPid, null);
+      const late = processTree.getOwnershipState(spawned.ownershipId);
+      assert.equal(late.state, "spawn_late");
+      assert.equal(late.harnessAvailable, true, "un lancement lent n'est jamais une perte du harnais");
+      assert.equal(fs.existsSync(fixture.marker), false, "l'agent n'a pas encore demarre");
+
+      const adopted = await waitUntil(() => processTree.getOwnershipState(spawned.ownershipId).state === "running", { timeoutMs: 20000 });
+      const owned = processTree.getOwnershipState(spawned.ownershipId);
+      assert.equal(adopted, true, `adoption tardive attendue : ${JSON.stringify(owned)}`);
+      assert.equal(owned.spawnPhase, "owned_running");
+      assert.ok(Number.isInteger(owned.rootPid) && owned.rootPid > 0);
+      assert.ok(owned.knownPids.includes(owned.rootPid), "le PID adopte a ete confirme par le Job Object du harnais");
+      assert.equal(isAlive(owned.rootPid), true);
+      assert.equal(await waitUntil(() => fs.existsSync(fixture.marker), { timeoutMs: 5000 }), true, "l'agent a reellement demarre");
+      assert.equal(debugOf(spawned.ownershipId).launchArtifactsPresent, false, "marqueur prive retire apres adoption");
+      assert.equal(debugOf(spawned.ownershipId).launchTimersArmed, false);
+
+      const stop = await processTree.stopTracked(spawned.ownershipId);
+      assert.equal(stop.ok, true, JSON.stringify(stop));
+      assert.equal(isAlive(owned.rootPid), false, "PID racine reellement termine");
+      assert.equal((await processTree.verifyTerminated(spawned.ownershipId)).ok, true);
+    } finally {
+      cleanupMarkerFixture(fixture);
+    }
+  }
+);
+
+test(
+  "SEC-P1F R2 : Stop pendant le lancement (avant CreateProcess) -> en attente, jamais un succes, puis non-demarrage PROUVE",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r2-");
+    try {
+      const spawned = track(await processTree.spawnTracked(CMD_EXE, fixture.args, {
+        spawnTimeoutMs: 100,
+        __testHooks: { delayBeforeSpawnMs: 2500 },
+      }));
+      const harnessPid = processTree.getOwnershipState(spawned.ownershipId).harnessPid;
+      const first = await processTree.stopTracked(spawned.ownershipId, { timeoutMs: 200 });
+      assert.equal(first.ok, false, "jamais un succes avant preuve");
+      assert.equal(first.reasonCode, processTree.REASON_CODES.STOP_DEFERRED);
+      assert.equal(first.pending, true);
+      assert.equal(processTree.getOwnershipState(spawned.ownershipId).state, "spawn_abandoning");
+      assert.equal(debugOf(spawned.ownershipId).launchCancelRequested, true);
+      assert.equal(debugOf(spawned.ownershipId).launchEofSent, true);
+      assert.equal((await processTree.verifyTerminated(spawned.ownershipId)).ok, false, "verification jamais 'vide' pendant le lancement");
+
+      assert.equal(await waitUntil(() => processTree.getOwnershipState(spawned.ownershipId).state === "stopped", { timeoutMs: 20000 }), true);
+      const settled = processTree.getOwnershipState(spawned.ownershipId);
+      assert.equal(settled.spawnPhase, "not_started", "la porte d'annulation a empeche CreateProcess");
+      const second = await processTree.stopTracked(spawned.ownershipId);
+      assert.equal(second.ok, true);
+      assert.equal(second.reasonCode, processTree.REASON_CODES.NOT_STARTED);
+      assert.equal(fs.existsSync(fixture.marker), false, "l'agent n'a jamais execute une instruction");
+      assert.equal(await waitUntil(() => !isAlive(harnessPid), { timeoutMs: 10000 }), true, "le harnais sort de lui-meme");
+      assert.equal(debugOf(spawned.ownershipId).launchArtifactsPresent, false);
+      assert.deepEqual(await processTree.reconcileSpawn(spawned.ownershipId), { ok: true, state: "not_started", ownershipId: spawned.ownershipId });
+    } finally {
+      cleanupMarkerFixture(fixture);
+    }
+  }
+);
+
+test(
+  "SEC-P1F R2b : Stop apres CreateProcess mais avant spawned -> EOF, le harnais termine SON Job, terminated(id:null) accepte avec preuve",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r2b-");
+    try {
+      const spawned = track(await processTree.spawnTracked(CMD_EXE, fixture.args, {
+        spawnTimeoutMs: 100,
+        __testHooks: { delaySpawnedMs: 2500 },
+      }));
+      assert.equal(await waitUntil(() => fs.existsSync(fixture.marker), { timeoutMs: 10000 }), true, "precondition : l'agent a demarre (porte deja franchie)");
+      const first = await processTree.stopTracked(spawned.ownershipId, { timeoutMs: 200 });
+      assert.equal(first.ok, false);
+      assert.equal(first.reasonCode, processTree.REASON_CODES.STOP_DEFERRED);
+
+      assert.equal(await waitUntil(() => processTree.getOwnershipState(spawned.ownershipId).state === "stopped", { timeoutMs: 20000 }), true);
+      const settled = processTree.getOwnershipState(spawned.ownershipId);
+      assert.equal(settled.spawnPhase, "terminated_verified");
+      assert.ok(settled.knownPids.length >= 1, "PIDs de l'agent retenus pour la verification");
+      for (const pid of settled.knownPids) assert.equal(isAlive(pid), false, `PID ${pid} reellement termine`);
+      const second = await processTree.stopTracked(spawned.ownershipId);
+      assert.equal(second.ok, true);
+      assert.equal((await processTree.verifyTerminated(spawned.ownershipId)).ok, true);
+    } finally {
+      cleanupMarkerFixture(fixture);
+    }
+  }
+);
+
+// R3/R4 : executes dans un processus Node ENFANT pour prouver qu'aucune
+// ressource (timer, flux, processus harnais) n'empeche Node de quitter de
+// lui-meme (aucun process.exit dans l'enfant).
+function runLateLaunchChild(spawnOptions, marker, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const script = `
+      const processTree = require(${JSON.stringify(require.resolve("../orchestrator/processTree"))});
+      (async () => {
+        const spawned = await processTree.spawnTracked(${JSON.stringify(CMD_EXE)}, ["/c", ${JSON.stringify(`echo started>${marker} & ping -t 127.0.0.1 >NUL`)}], ${JSON.stringify(spawnOptions)});
+        const first = processTree.getOwnershipState(spawned.ownershipId);
+        const started = Date.now();
+        while (!["stopped", "launch_unresolved", "ownership_lost"].includes(processTree.getOwnershipState(spawned.ownershipId).state) && Date.now() - started < 30000) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const final = processTree.getOwnershipState(spawned.ownershipId);
+        const stop = await processTree.stopTracked(spawned.ownershipId);
+        const verify = await processTree.verifyTerminated(spawned.ownershipId);
+        const reconcile = await processTree.reconcileSpawn(spawned.ownershipId);
+        const debug = processTree.__getRecordDebugForTests(spawned.ownershipId);
+        console.log("RESULT:" + JSON.stringify({ spawned, first, final, stop, verify, reconcile, debug }));
+      })().catch((err) => { console.error("CHILD_ERROR:" + (err && err.stack || err)); process.exitCode = 1; });
+    `;
+    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    const startedAt = Date.now();
+    child.stdout.on("data", (d) => { out += d.toString(); });
+    child.stderr.on("data", (d) => { err += d.toString(); });
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`le processus Node enfant n'est pas sorti de lui-meme sous ${timeoutMs} ms (ressource retenue ?)\nstdout:${out}\nstderr:${err}`));
+    }, timeoutMs);
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      const m = out.match(/RESULT:(.+)/);
+      if (!m) return reject(new Error(`resultat absent (code ${code})\nstdout:${out}\nstderr:${err}`));
+      resolve({ code, exitedAfterMs: Date.now() - startedAt, result: JSON.parse(m[1]) });
+    });
+  });
+}
+
+test(
+  "SEC-P1F R3 : deadline expiree -> annulation + EOF, non-demarrage prouve, aucun faux succes et Node quitte seul",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r3-");
+    try {
+      const { code, result } = await runLateLaunchChild(
+        { spawnTimeoutMs: 100, lateSpawnDeadlineMs: 300, __testHooks: { delayBeforeSpawnMs: 2500 } },
+        fixture.marker,
+        40000
+      );
+      assert.equal(code, 0);
+      assert.equal(result.spawned.spawnState, "spawn_reconciling");
+      assert.equal(result.first.state, "spawn_late");
+      assert.equal(result.final.state, "stopped", JSON.stringify(result.final));
+      assert.equal(result.final.spawnPhase, "not_started");
+      assert.equal(result.stop.ok, true);
+      assert.equal(result.stop.reasonCode, processTree.REASON_CODES.NOT_STARTED);
+      assert.equal(result.verify.ok, true);
+      assert.equal(result.reconcile.state, "not_started");
+      assert.equal(result.debug.launchCancelRequested, true);
+      assert.equal(result.debug.launchEofSent, true);
+      assert.equal(result.debug.launchArtifactsPresent, false);
+      assert.equal(fs.existsSync(fixture.marker), false, "l'agent n'a jamais demarre");
+    } finally {
+      cleanupMarkerFixture(fixture);
+    }
+  }
+);
+
+test(
+  "SEC-P1F R4 : harnais bloque au-dela des bornes -> LAUNCH_UNRESOLVED (jamais ownership_lost ni succes), ressources liberees, Node quitte, fournisseur non libere",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r4-");
+    const launchDirsBefore = new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("ad-pt-launch-")));
+    try {
+      const { code, exitedAfterMs, result } = await runLateLaunchChild(
+        { spawnTimeoutMs: 100, lateSpawnDeadlineMs: 200, launchConfirmMs: 800, __testHooks: { delayBeforeSpawnMs: 9000 } },
+        fixture.marker,
+        40000
+      );
+      assert.equal(code, 0);
+      assert.equal(result.final.state, "launch_unresolved", JSON.stringify(result.final));
+      assert.equal(result.stop.ok, false, "jamais un succes");
+      assert.equal(result.stop.reasonCode, processTree.REASON_CODES.LAUNCH_UNRESOLVED);
+      assert.notEqual(result.stop.reasonCode, processTree.REASON_CODES.HARNESS_LOST, "jamais confondu avec une mort du harnais");
+      assert.equal(result.verify.ok, false, "verification jamais 'vide'");
+      assert.equal(result.reconcile.state, "launch_unresolved");
+      assert.equal(result.debug.hasHarnessProcess, false, "ressources Node liberees");
+      assert.equal(result.debug.hasRl, false);
+      assert.equal(result.debug.launchTimersArmed, false);
+      assert.equal(result.debug.launchArtifactsPresent, true, "marqueur conserve tant que le harnais peut encore atteindre la porte");
+      assert.ok(exitedAfterMs < 9000, `Node quitte avant que le harnais bloque ne se reveille (${exitedAfterMs} ms)`);
+
+      // Le harnais (sans parent Node) se reveille, voit le marqueur et sort
+      // SANS jamais lancer l'agent. Observation par PID exact uniquement.
+      const harnessPid = result.first.harnessPid;
+      assert.equal(await waitUntil(() => !isAlive(harnessPid), { timeoutMs: 20000 }), true, "le harnais sort de lui-meme, aucun residu");
+      assert.equal(fs.existsSync(fixture.marker), false, "l'agent n'a jamais demarre");
+      // Residu connu : le processus Node etant sorti avant le harnais, le
+      // dossier d'annulation prive n'a pas pu etre retire par lui ; le
+      // test retire uniquement les dossiers apparus pendant CE test.
+      for (const name of fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("ad-pt-launch-") && !launchDirsBefore.has(n))) {
+        fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+      }
+
+      // Fournisseur : un arret LAUNCH_UNRESOLVED n'est jamais 'stopped' pour
+      // executionOwnership (controle reel, processTree simule).
+      const { createExecutionOwnershipController } = require("../orchestrator/executionOwnership");
+      const busy = { claude: false, codex: false };
+      const fakeTree = {
+        spawnTracked: async () => ({ ownershipId: "own-r4", rootPid: null, spawnState: "spawn_reconciling", launchState: "spawn_late" }),
+        reconcileSpawn: async () => ({ ok: false, state: "launch_unresolved", reasonCode: processTree.REASON_CODES.LAUNCH_UNRESOLVED }),
+        stopTracked: async () => ({ ok: false, reasonCode: processTree.REASON_CODES.LAUNCH_UNRESOLVED }),
+        getOwnershipState: () => ({ state: "launch_unresolved" }),
+      };
+      const controller = createExecutionOwnershipController({ processTree: fakeTree, busy, retryDelaysMs: [1, 1] });
+      const res = await controller.startExecution("codex", CMD_EXE, ["/c", "exit 0"], {});
+      assert.equal(res.spawnState, "spawn_reconciling");
+      const stopOutcome = await controller.stopExecution("codex");
+      assert.notEqual(stopOutcome.outcome, "stopped");
+      assert.equal(busy.codex, true, "fournisseur jamais libere sur une terminaison incertaine");
+    } finally {
+      cleanupMarkerFixture(fixture);
+    }
+  }
+);
+
+test(
+  "SEC-P1F R5 : crash reel du harnais pendant le lancement -> ownership_lost reel, aucun processus etranger touche",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r5-");
+    // Processus etranger cree DIRECTEMENT (PING.EXE, sans cmd.exe
+    // intermediaire) : le nettoyage de fixture vise exactement ce processus
+    // via son propre handle, sans jamais laisser d'orphelin.
+    const bystander = spawn("C:\\Windows\\System32\\PING.EXE", ["-t", "127.0.0.1"], { stdio: "ignore", windowsHide: true });
+    try {
+      assert.ok(Number.isInteger(bystander.pid) && bystander.pid > 0, "precondition : processus etranger demarre");
+      const spawned = track(await processTree.spawnTracked(CMD_EXE, fixture.args, {
+        spawnTimeoutMs: 100,
+        __testHooks: { delayBeforeSpawnMs: 8000 },
+      }));
+      const late = processTree.getOwnershipState(spawned.ownershipId);
+      assert.equal(late.state, "spawn_late");
+      // Crash simule par l'autorite de FIXTURE sur le PID exact du harnais
+      // qu'elle vient de creer (jamais un mecanisme du produit).
+      process.kill(late.harnessPid);
+      assert.equal(await waitUntil(() => processTree.getOwnershipState(spawned.ownershipId).state === "ownership_lost", { timeoutMs: 15000 }), true);
+      const stop = await processTree.stopTracked(spawned.ownershipId);
+      assert.equal(stop.ok, false);
+      assert.equal(stop.reasonCode, processTree.REASON_CODES.HARNESS_LOST);
+      assert.equal(isAlive(bystander.pid), true, "un processus etranger n'est jamais touche");
+      assert.equal(fs.existsSync(fixture.marker), false, "l'agent n'a jamais demarre");
+      assert.equal(debugOf(spawned.ownershipId).launchArtifactsPresent, false);
+    } finally {
+      // Autorite de FIXTURE uniquement, sur le handle exact qu'elle a cree.
+      bystander.kill();
+      const bystanderGone = await waitUntil(() => !isAlive(bystander.pid), { timeoutMs: 3000 });
+      cleanupMarkerFixture(fixture);
+      assert.equal(bystanderGone, true, `cleanup fixture : le processus etranger exact ${bystander.pid} doit etre termine`);
+    }
+  }
+);
+
+test(
+  "SEC-P1F R6 : terminated(id:null) non sollicite ou falsifie, et spawned forge -> refuses",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const fixture = launchMarkerFixture("sec-p1f-r6-");
+    try {
+      const spawned = track(await processTree.spawnTracked(CMD_EXE, fixture.args, {
+        spawnTimeoutMs: 100,
+        __testHooks: { delayBeforeSpawnMs: 2500 },
+      }));
+      const id = spawned.ownershipId;
+      const inject = (obj) => processTree.__injectHarnessLineForTests(id, JSON.stringify(obj));
+
+      // 1. Non sollicite (aucun EOF envoye par Node) : refuse.
+      inject({ type: "terminated", id: null, ok: true, pidsBefore: [], pidsAfter: [] });
+      assert.equal(processTree.getOwnershipState(id).state, "spawn_late");
+
+      // 2. spawned forge avec un PID etranger (celui du runner de test) : jamais adopte.
+      inject({ type: "spawned", id: "1", ok: true, pid: process.pid });
+      await new Promise((r) => setTimeout(r, 300));
+      assert.notEqual(processTree.getOwnershipState(id).rootPid, process.pid);
+      assert.equal(processTree.getOwnershipState(id).state, "spawn_late");
+
+      // 3. Apres EOF : Job non vide, PID encore vivant, champs absents -> refuses.
+      const pending = await processTree.stopTracked(id, { timeoutMs: 100 });
+      assert.equal(pending.reasonCode, processTree.REASON_CODES.STOP_DEFERRED);
+      inject({ type: "terminated", id: null, ok: true, pidsBefore: [123456], pidsAfter: [123456] });
+      inject({ type: "terminated", id: null, ok: true, pidsBefore: [process.pid], pidsAfter: [] });
+      inject({ type: "terminated", id: null, ok: true });
+      inject({ type: "terminated", id: null, ok: false, pidsBefore: [], pidsAfter: [] });
+      assert.equal(processTree.getOwnershipState(id).state, "spawn_abandoning", "aucune confirmation sans preuve complete");
+      assert.equal(isAlive(process.pid), true);
+
+      // Issue reelle : la porte d'annulation empeche le lancement.
+      assert.equal(await waitUntil(() => processTree.getOwnershipState(id).state === "stopped", { timeoutMs: 20000 }), true);
+      assert.equal(processTree.getOwnershipState(id).spawnPhase, "not_started");
+      assert.equal(fs.existsSync(fixture.marker), false);
+    } finally {
+      cleanupMarkerFixture(fixture);
+    }
+  }
+);
+
+test("SEC-P1F R7 : hooks de delai et options de lancement tardif inaccessibles depuis les interfaces publiques", async () => {
+  // Statique : aucun module de production hors processTree ne les mentionne.
+  const root = path.join(__dirname, "..");
+  for (const rel of ["server.js", "main.js", "orchestrator/executionOwnership.js", "orchestrator/teamService.js", "orchestrator/executionBackend.js", "orchestrator/vmRunnerBridge.js"]) {
+    const file = path.join(root, rel);
+    if (!fs.existsSync(file)) continue;
+    const src = fs.readFileSync(file, "utf8");
+    for (const word of ["__testHooks", "delayBeforeSpawnMs", "lateSpawnDeadlineMs", "launchConfirmMs", "cancelPath", "__injectHarnessLineForTests"]) {
+      assert.equal(src.includes(word), false, `${rel} ne doit jamais mentionner ${word}`);
+    }
+  }
+  // Dynamique : executionOwnership ne relaie qu'une liste fermee d'options.
+  const { createExecutionOwnershipController } = require("../orchestrator/executionOwnership");
+  let captured = null;
+  const fakeTree = {
+    spawnTracked: async (command, args, options) => {
+      captured = options;
+      return { ownershipId: "own-r7", rootPid: 4242, spawnState: "owned_running" };
+    },
+    reconcileSpawn: async () => ({ ok: true, state: "owned_running" }),
+    stopTracked: async () => ({ ok: true }),
+    getOwnershipState: () => ({ state: "running" }),
+  };
+  const controller = createExecutionOwnershipController({ processTree: fakeTree, busy: { claude: false, codex: false } });
+  controller.startExecution("codex", CMD_EXE, ["/c", "exit 0"], {
+    __testHooks: { delayBeforeSpawnMs: 1 },
+    lateSpawnDeadlineMs: 1,
+    launchConfirmMs: 1,
+    cancelPath: "C:\\x",
+    spawnTimeoutMs: 1,
+  });
+  assert.equal(await waitUntil(() => captured !== null, { timeoutMs: 2000 }), true);
+  for (const key of ["__testHooks", "lateSpawnDeadlineMs", "launchConfirmMs", "cancelPath", "spawnTimeoutMs"]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(captured, key), false, `${key} ne doit jamais atteindre processTree depuis executionOwnership`);
+  }
+  // Le chemin prive n'est jamais expose par l'etat public.
+  if (IS_WINDOWS) {
+    const spawned = track(await processTree.spawnTracked(CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"], {}));
+    const exposed = JSON.stringify(processTree.getOwnershipState(spawned.ownershipId)) + JSON.stringify(spawned) + JSON.stringify(debugOf(spawned.ownershipId));
+    assert.equal(exposed.includes("ad-pt-launch-"), false, "le dossier d'annulation prive n'est jamais expose");
+  }
 });
