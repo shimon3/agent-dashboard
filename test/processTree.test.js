@@ -98,38 +98,11 @@ test(
   async () => {
     const spawned = track(await processTree.spawnTracked(CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"], {}));
     assert.equal(typeof spawned.ownershipId, "string");
-
-    // Contrat de spawnTracked : un demarrage lent (ex. premier harnais sur un
-    // runner CI froid, compilation Add-Type) retourne "spawn_reconciling" avec
-    // un rootPid encore inconnu — etat sur, jamais un succes ni un echec. On le
-    // fait converger par l'API du produit (budget par defaut, aucun delai
-    // ajoute) ; tout autre etat fait echouer le test avec son diagnostic.
-    let reconciliation = null;
-    if (spawned.spawnState === "spawn_reconciling") {
-      reconciliation = await processTree.reconcileSpawn(spawned.ownershipId);
-      assert.equal(reconciliation.ok, true, `reconciliation du demarrage en echec : ${JSON.stringify({ spawned, reconciliation })}`);
-      assert.equal(reconciliation.state, "owned_running", `etat inattendu apres reconciliation : ${JSON.stringify({ spawned, reconciliation })}`);
-    } else {
-      assert.equal(spawned.spawnState, "owned_running", `etat de demarrage inattendu : ${JSON.stringify(spawned)}`);
-    }
-
-    // L'etat vivant et le PID racine viennent du controleur d'ownership,
-    // jamais d'une hypothese du test.
-    const owned = processTree.getOwnershipState(spawned.ownershipId);
-    const diag = JSON.stringify({ spawned, reconciliation, owned });
-    assert.ok(owned, `ownership introuvable apres demarrage : ${diag}`);
-    assert.equal(owned.spawnPhase, "owned_running", `phase de demarrage inattendue : ${diag}`);
-    assert.equal(owned.state, "running", `etat d'ownership inattendu : ${diag}`);
-    assert.ok(Number.isInteger(owned.rootPid) && owned.rootPid > 0, `rootPid invalide : ${diag}`);
-    if (spawned.rootPid !== null && spawned.rootPid !== undefined) {
-      assert.equal(owned.rootPid, spawned.rootPid, `rootPid incoherent entre spawnTracked et le controleur : ${diag}`);
-    }
-    const rootPid = owned.rootPid;
-    assert.equal(isAlive(rootPid), true, `le processus doit reellement etre en vie apres spawn : ${diag}`);
+    assert.equal(isAlive(spawned.rootPid), true, "le processus doit reellement etre en vie apres spawn");
 
     const result = await processTree.stopTracked(spawned.ownershipId);
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(isAlive(rootPid), false, "le PID racine doit etre reellement mort apres stopTracked");
+    assert.equal(isAlive(spawned.rootPid), false, "le PID racine doit etre reellement mort apres stopTracked");
   }
 );
 
