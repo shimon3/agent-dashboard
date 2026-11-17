@@ -1410,25 +1410,36 @@ function createTeamService(deps) {
     return { ok: true };
   }
 
-  // QA/verify : identifie SANS AMBIGUITE le worktree de LA tache mutative
-  // qu'elle verifie — uniquement si EXACTEMENT une dependance DIRECTE
-  // mutative isolee existe (jamais de resolution transitive : hors perimetre
-  // P1.5B, voir le rapport). Zero dependance mutative -> comportement
-  // legacy inchange (projectDir). Plusieurs -> ambigu, jamais devine.
+  // QA/verify : une verification locale a un seul worktree emprunte ce
+  // worktree. Une verification globale couvrant plusieurs worktrees
+  // distincts attend leur integration commune puis s'execute sur le depot
+  // principal. Zero dependance mutative conserve le comportement legacy
+  // (projectDir). Aucun worktree n'est choisi arbitrairement.
   function resolveVerificationWorktreeSource(task) {
     const mutativeDeps = task.dependencies
       .map(findTask)
       .filter(Boolean)
-      .filter((dep) => taskNeedsWorktree(dep) && dep.worktreePath);
-    if (mutativeDeps.length === 0) return { ok: true, source: null };
-    // Ambigu seulement si les dependances mutatives pointent vers des
-    // worktrees REELLEMENT DIFFERENTS (chemin resolu) — plusieurs taches de
-    // correction qui partagent le MEME worktree (ex: fake service de test,
-    // ou un futur regroupement P1.5C par issue) ne sont jamais une
-    // ambiguite, juste plusieurs preuves du meme etat.
-    const distinctPaths = new Set(mutativeDeps.map((dep) => path.resolve(dep.worktreePath)));
-    if (distinctPaths.size > 1) return { ok: false };
-    return { ok: true, source: mutativeDeps[0] };
+      .filter((dep) => taskNeedsWorktree(dep));
+    const unintegratedDeps = mutativeDeps.filter((dep) => dep.integrationStatus !== "integrated");
+    if (unintegratedDeps.length === 0) return { ok: true, source: null };
+
+    // Une verification qui couvre plusieurs worktrees distincts ne peut
+    // produire un verdict fiable avant leur integration commune. Elle
+    // attend donc le depot principal au lieu de choisir arbitrairement le
+    // dernier worktree encore isole (qui peut avoir ete cree avant les
+    // autres integrations et ne pas les contenir).
+    if (mutativeDeps.length > 1 && mutativeDeps.some((dep) => !dep.worktreePath)) {
+      return { ok: false, waitingForIntegration: true };
+    }
+    const distinctPaths = new Set(mutativeDeps.filter((dep) => dep.worktreePath).map((dep) => path.resolve(dep.worktreePath)));
+    if (distinctPaths.size > 1) return { ok: false, waitingForIntegration: true };
+
+    const source = unintegratedDeps.find((dep) => dep.worktreePath);
+    if (!source) return { ok: true, source: null };
+    // Plusieurs taches de correction qui partagent le MEME worktree (ex:
+    // une remediation) representent un seul etat verifiable et peuvent
+    // conserver la garde QA locale avant integration.
+    return { ok: true, source };
   }
 
   // Point d'entree unique avant tout dispatch provider. Garantit : jamais un
@@ -1514,6 +1525,16 @@ function createTeamService(deps) {
     } else {
       const resolved = resolveVerificationWorktreeSource(task);
       if (!resolved.ok) {
+        if (resolved.waitingForIntegration) {
+          blockTaskForReason(
+            run,
+            task,
+            agent,
+            "En attente de l'integration commune des dependances mutatives avant la verification globale.",
+            "dependency_awaiting_integration"
+          );
+          return;
+        }
         blockTaskForReason(
           run,
           task,
@@ -1607,19 +1628,19 @@ function createTeamService(deps) {
     return result;
   }
 
-  // Une tache verify/command "directe" (dependencies.includes(task.id)) est
-  // TOUJOURS consideree comme la QA de "task", meme si elle ne peut
-  // structurellement jamais s'executer (ex: plusieurs dependances mutatives
-  // isolees distinctes -> "verification_ambiguous_worktree", voir
-  // resolveVerificationWorktreeSource/prepareAndDispatchTask) : une QA
-  // prevue par le plan qui reste bloquee a jamais doit bloquer
-  // l'integration a jamais elle aussi — "aucun faux succes" (voir l'audit,
-  // section 9) l'emporte toujours sur une resolution fine de l'arbre
-  // verifie precisement.
+  // Une QA directe ne garde une tache mutative hors du depot principal que
+  // lorsqu'elle peut verifier CE worktree sans ambiguite. Une verification
+  // globale A+B+C ne garde donc aucune des trois integrations : elle attend
+  // leur etat combine et le verifie ensuite dans le depot principal.
   function findDirectQaTasksFor(run, task) {
-    return tasksForRun(run.id).filter(
-      (t) => t.id !== task.id && !taskManager.requiresFileVerification(t.taskType) && t.dependencies.includes(task.id)
-    );
+    return tasksForRun(run.id).filter((t) => {
+      if (t.id === task.id || taskManager.requiresFileVerification(t.taskType) || !t.dependencies.includes(task.id)) return false;
+      // La QA ne garde que le worktree qu'elle peut reellement verifier.
+      // Une QA globale avec plusieurs worktrees non integres est ambigue et
+      // ne doit pas creer un cycle ou chaque integration attend cette QA.
+      const resolvedSource = resolveVerificationWorktreeSource(t);
+      return resolvedSource.ok && resolvedSource.source && resolvedSource.source.id === task.id;
+    });
   }
 
   // P1.5C2-R — une tache de correction (voir attemptRemediation) qui

@@ -118,6 +118,29 @@ function makeProviderRoutedRunOnce(handlersByProvider) {
   return fn;
 }
 
+function makeTaskRoutedRunOnce({ initial, handlersByTitle }) {
+  const calls = [];
+  let initialDone = false;
+  const nextIndex = {};
+  const titles = Object.keys(handlersByTitle);
+  const fn = async (provider, prompt, tools, continueSession, options) => {
+    calls.push({ provider, prompt, tools, continueSession, options });
+    if (!initialDone) {
+      initialDone = true;
+      return initial(provider, prompt, tools, continueSession, options);
+    }
+    const title = titles.find((candidate) => prompt.includes(`) : ${candidate}.`));
+    if (!title) throw new Error(`runOnce : tache non identifiable (${titles.join(", ")})`);
+    const index = nextIndex[title] || 0;
+    const handlers = handlersByTitle[title] || [];
+    if (index >= handlers.length) throw new Error(`runOnce appele trop de fois pour ${title}`);
+    nextIndex[title] = index + 1;
+    return handlers[index](provider, prompt, tools, continueSession, options);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
 function baseDeps(overrides = {}) {
   const projectDir = overrides.projectDir || tempGitProjectDir();
   return {
@@ -665,7 +688,7 @@ test("QA avec UNE dependance mutative : verifie le worktree de CETTE tache, puis
   assert.equal(fs.readFileSync(path.join(projectDir, "feature.txt"), "utf8"), "implemente");
 });
 
-test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, jamais devine sur le mauvais arbre", async () => {
+test("QA globale avec DEUX dependances mutatives isolees DISTINCTES : attend leurs integrations puis verifie le depot principal", async () => {
   const projectDir = tempGitProjectDir();
   const proposal = JSON.stringify({
     complexity: "complex",
@@ -689,6 +712,7 @@ test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, j
   // test/teamServiceIntegration.test.js (SEC-P0.7C). Router par provider
   // (Backend=codex, Frontend=claude) retrouve un ordre deterministe sans
   // dependre du timing reel des deux worktrees.
+  let qaCwd = null;
   const runOnce = makeProviderRoutedRunOnce({
     claude: [
       async () => ({ code: 0, output: proposal }),
@@ -702,19 +726,94 @@ test("QA avec DEUX dependances mutatives isolees DISTINCTES : ambigu, bloquee, j
         fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
         return { code: 0, output: "ok" };
       },
-      // AUCUN 2e handler codex : si la QA etait (a tort) lancee malgre
-      // l'ambiguite, cet appel echouerait explicitement.
+      async (provider, prompt, tools, continueSession, options) => {
+        qaCwd = options.cwd;
+        const seesCombinedResult = fs.existsSync(path.join(options.cwd, "backend.txt")) && fs.existsSync(path.join(options.cwd, "frontend.txt"));
+        return {
+          code: 0,
+          output: JSON.stringify({ taskResult: { verdict: seesCombinedResult ? "passed" : "failed", summary: "verification globale", checks: [] } }),
+        };
+      },
     ],
   });
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif avec 2 deps mutatives" });
   service.start({ proposalId: p.proposalId });
-  await waitForCondition(() => runOnce.calls.length === 3, { description: "backend et frontend executes sans lancer la QA ambigue" });
+  await waitForCondition(() => service.getState().run.status === "done", { description: "integrations et QA globale terminees" });
 
-  assert.equal(runOnce.calls.length, 3, "backend + frontend seulement, jamais la QA");
+  assert.equal(runOnce.calls.length, 4, "analyse + backend + frontend + QA globale");
   const state = service.getState();
   const qaTask = state.tasks.find((t) => t.title === "Verifier");
-  assert.equal(qaTask.status, "blocked");
-  const event = decisions.getEvents(state.run.id).find((e) => e.type === "task_blocked" && e.payload.taskId === qaTask.id);
-  assert.equal(event.payload.reason, "verification_ambiguous_worktree");
+  assert.equal(qaTask.status, "completed");
+  assert.equal(path.resolve(qaCwd), path.resolve(projectDir), "la QA globale doit verifier l'etat combine dans le depot principal");
+  assert.equal(fs.readFileSync(path.join(projectDir, "backend.txt"), "utf8"), "x");
+  assert.equal(fs.readFileSync(path.join(projectDir, "frontend.txt"), "utf8"), "x");
+});
+
+test("regression objectif sum : trois worktrees mutatifs puis npm test global se terminent sans blocage circulaire", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = JSON.stringify({
+    complexity: "simple",
+    agents: [{ id: "a1", role: "backend", provider: "claude" }],
+    tasks: [
+      { id: "t1", title: "Creer src/sum.js", assignedAgentId: "a1", dependencies: [], files: ["src/sum.js"], taskType: "create" },
+      { id: "t2", title: "Creer package.json", assignedAgentId: "a1", dependencies: [], files: ["package.json"], taskType: "create" },
+      { id: "t3", title: "Creer test/sum.test.js", assignedAgentId: "a1", dependencies: ["t1"], files: ["test/sum.test.js"], taskType: "create" },
+      { id: "t4", title: "Executer npm test", assignedAgentId: "a1", dependencies: ["t1", "t2", "t3"], files: [], taskType: "verify" },
+    ],
+  });
+  let qaCwd = null;
+  const runOnce = makeTaskRoutedRunOnce({
+    initial: async () => ({ code: 0, output: proposal }),
+    handlersByTitle: {
+      "Creer src/sum.js": [async (provider, prompt, tools, continueSession, options) => {
+        fs.mkdirSync(path.join(options.cwd, "src"), { recursive: true });
+        fs.writeFileSync(path.join(options.cwd, "src", "sum.js"), "function sum(a, b) { return a + b; }\nmodule.exports = { sum };\n", "utf8");
+        return { code: 0, output: "ok" };
+      }],
+      "Creer package.json": [async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "package.json"), JSON.stringify({ scripts: { test: "node --test test/" } }, null, 2), "utf8");
+        return { code: 0, output: "ok" };
+      }],
+      "Creer test/sum.test.js": [async (provider, prompt, tools, continueSession, options) => {
+        fs.mkdirSync(path.join(options.cwd, "test"), { recursive: true });
+        fs.writeFileSync(
+          path.join(options.cwd, "test", "sum.test.js"),
+          "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { sum } = require('../src/sum');\ntest('sum', () => assert.equal(sum(2, 3), 5));\n",
+          "utf8"
+        );
+        return { code: 0, output: "ok" };
+      }],
+      "Executer npm test": [async (provider, prompt, tools, continueSession, options) => {
+        qaCwd = options.cwd;
+        const result = spawnSync(process.execPath, ["--test", "test/"], { cwd: options.cwd, encoding: "utf8" });
+        return {
+          code: 0,
+          output: JSON.stringify({
+            taskResult: { verdict: result.status === 0 ? "passed" : "failed", summary: result.stdout || result.stderr, checks: [] },
+          }),
+        };
+      }],
+    },
+  });
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  const p = await service.analyze({ goal: "objectif sum" });
+  service.start({ proposalId: p.proposalId });
+  try {
+    await waitForCondition(
+      () => !["planning", "executing"].includes(service.getState().run.status),
+      { description: "objectif sum arrive dans un etat terminal" }
+    );
+  } catch (err) {
+    const snapshot = service.getState();
+    throw new Error(`${err.message}\n${JSON.stringify(snapshot.tasks.map((task) => ({ title: task.title, status: task.status, integrationStatus: task.integrationStatus, result: task.result })), null, 2)}`);
+  }
+
+  const state = service.getState();
+  assert.equal(state.run.status, "done", JSON.stringify(state.tasks.map((task) => ({ title: task.title, status: task.status, result: task.result }))));
+  assert.deepEqual(state.tasks.map((task) => task.status), ["completed", "completed", "completed", "completed"]);
+  assert.equal(path.resolve(qaCwd), path.resolve(projectDir), "npm test global doit s'executer sur le depot principal combine");
+  assert.ok(fs.existsSync(path.join(projectDir, "src", "sum.js")));
+  assert.ok(fs.existsSync(path.join(projectDir, "test", "sum.test.js")));
+  assert.ok(fs.existsSync(path.join(projectDir, "package.json")));
 });
