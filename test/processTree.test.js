@@ -1162,9 +1162,12 @@ test(
       };
       const controller = createExecutionOwnershipController({ processTree: fakeTree, busy, retryDelaysMs: [1, 1] });
       const res = await controller.startExecution("codex", CMD_EXE, ["/c", "exit 0"], {});
-      assert.equal(res.spawnState, "spawn_reconciling");
+      // SEC-P1F / F2 : resultat explicite, jamais un simple echec de spawn.
+      assert.equal(res.spawnState, "launch_uncertain");
+      assert.equal(res.launchUncertain, true);
       const stopOutcome = await controller.stopExecution("codex");
       assert.notEqual(stopOutcome.outcome, "stopped");
+      assert.equal(stopOutcome.outcome, "launch_uncertain");
       assert.equal(busy.codex, true, "fournisseur jamais libere sur une terminaison incertaine");
     } finally {
       cleanupMarkerFixture(fixture);
