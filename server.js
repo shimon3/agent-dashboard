@@ -37,6 +37,7 @@ const { createExecutionOwnershipController } = require("./orchestrator/execution
 const vmRunnerBridge = require("./orchestrator/vmRunnerBridge");
 const { createExecutionBackend } = require("./orchestrator/executionBackend");
 const shutdownDiagnostics = require("./orchestrator/shutdownDiagnostics");
+const { createClassicHistory } = require("./orchestrator/classicHistory");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -198,6 +199,8 @@ if (workspaceState.activeProjectPath) {
 }
 let watcher = null;
 let orchestration = null; // { master, slave, goal, subtasks, currentIndex, status }
+const classicHistory = createClassicHistory();
+let activeClassicRecorder = null;
 
 // Toute route qui utilise un "agent" venu de la requete (req.body.agent,
 // req.params.agent) comme cle d'objet (agentControl[agent], chatHistory[agent]...)
@@ -308,6 +311,15 @@ const currentChild = { claude: null, codex: null };
 const stopRequested = { claude: false, codex: false };
 
 function broadcast(msg) {
+  // Historique classique : observe les evenements de l'orchestration en
+  // cours (voir orchestrator/classicHistory.js), jamais bloquant.
+  if (activeClassicRecorder) {
+    try {
+      activeClassicRecorder.observe(msg);
+    } catch {
+      /* l'historique ne doit jamais casser la diffusion */
+    }
+  }
   const payload = JSON.stringify(msg);
   wss.clients.forEach((client) => {
     if (client.readyState === 1) client.send(payload);
@@ -1876,7 +1888,26 @@ if (restoredActiveProject) {
 // nouvel etat (voir orchestrator/reportService.js).
 const reportService = createReportService({ teamService });
 
+// Historique persistant des orchestrations classiques : enveloppe
+// runOrchestrationInner sans en toucher la logique. Le recorder observe les
+// evenements diffuses (voir broadcast) et l'entree est ecrite dans TOUS les
+// cas de sortie (finally).
 async function runOrchestration(goal, masterCli, slaveCli) {
+  const recorder = classicHistory.startRecording({ goal, master: masterCli, slave: slaveCli, projectRoot: projectDir });
+  activeClassicRecorder = recorder;
+  try {
+    await runOrchestrationInner(goal, masterCli, slaveCli);
+  } finally {
+    if (activeClassicRecorder === recorder) activeClassicRecorder = null;
+    try {
+      recorder.finish();
+    } catch (err) {
+      logDebug("error", `Historique classique non enregistre : ${err && err.message ? err.message : err}`);
+    }
+  }
+}
+
+async function runOrchestrationInner(goal, masterCli, slaveCli) {
   const orchestrationContext = projectContext.captureProjectContext(projectDir);
   if (!orchestrationContext.ok) {
     broadcast({ type: "orchestration-status", status: "error", error: orchestrationContext.code });
@@ -2360,6 +2391,29 @@ app.get("/api/team/state", (_req, res) => {
 // P1.3 — historique read-only : runs deja termines/interrompus du projet
 // courant uniquement, du plus recent au plus ancien. Ne mute rien, jamais
 // de rerun/reprise depuis ces routes.
+// Historique des orchestrations classiques (voir orchestrator/classicHistory.js).
+app.get("/api/classic/history", (_req, res) => {
+  try {
+    res.json({ ok: true, history: classicHistory.list() });
+  } catch (err) {
+    logDebug("error", `Lecture de l'historique classique : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "CLASSIC_HISTORY_UNAVAILABLE" });
+  }
+});
+
+app.get("/api/classic/history/:id", (req, res) => {
+  const id = String(req.params.id || "");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ ok: false, code: "INVALID_ID" });
+  try {
+    const entry = classicHistory.get(id);
+    if (!entry) return res.status(404).json({ ok: false, code: "NOT_FOUND" });
+    res.json({ ok: true, entry });
+  } catch (err) {
+    logDebug("error", `Lecture de l'historique classique : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "CLASSIC_HISTORY_UNAVAILABLE" });
+  }
+});
+
 app.get("/api/team/history", (_req, res) => {
   try {
     res.json({ ok: true, history: teamService.getHistory() });
