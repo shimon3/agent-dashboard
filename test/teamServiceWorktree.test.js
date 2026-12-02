@@ -326,6 +326,63 @@ test("P1.5D nettoyage MANUEL : cleanupRunWorktrees supprime le worktree integre 
   await assert.rejects(() => service.cleanupRunWorktrees("run-inexistant"), (err) => err.apiCode === "RUN_NOT_FOUND");
 });
 
+// Run "stopped" (non reprenable) : nettoyage manuel autorise meme sans
+// integration ; un worktree SALE reste refuse par Git (rien n'est perdu).
+async function startThenStopAll(t, { dirty = false } = {}) {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const blocker = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      if (dirty) fs.writeFileSync(path.join(options.cwd, "travail-en-cours.txt"), "non commite", "utf8");
+      return blocker.promise;
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => service.getState().tasks[0].status === "working", { description: "tache demarree" });
+  if (dirty) await waitForCondition(() => fs.existsSync(path.join(service.getState().tasks[0].worktreePath, "travail-en-cours.txt")), { description: "fichier non commite ecrit" });
+  await service.stopAll({ requestId: "stop-cleanup" }).catch(() => {});
+  await waitForCondition(() => service.getState().run.status === "stopped", { description: "run stopped" });
+  return { service, runId, worktreePath: service.getState().tasks[0].worktreePath };
+}
+
+test("nettoyage MANUEL d'un run 'stopped' : worktree propre supprime, branche conservee", async (t) => {
+  const { service, runId, worktreePath } = await startThenStopAll(t);
+  assert.ok(fs.existsSync(worktreePath));
+  const result = await service.cleanupRunWorktrees(runId);
+  assert.equal(result.removed.length, 1);
+  assert.equal(fs.existsSync(worktreePath), false);
+  assert.ok(service.getState().tasks[0].worktreeRemovedAt);
+});
+
+test("nettoyage MANUEL d'un run 'stopped' : worktree SALE conserve (Git refuse), travail intact", async (t) => {
+  const { service, runId, worktreePath } = await startThenStopAll(t, { dirty: true });
+  const result = await service.cleanupRunWorktrees(runId);
+  assert.equal(result.removed.length, 0);
+  assert.equal(result.skipped.length, 1);
+  assert.ok(fs.existsSync(path.join(worktreePath, "travail-en-cours.txt")), "le travail non commite est intact");
+  assert.equal(service.getState().tasks[0].worktreeRemovedAt, undefined);
+});
+
+test("nettoyage MANUEL refuse pour un run reprenable (failed / needs_human_review) : RUN_NOT_DONE", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async () => ({ code: 1, output: "echec simule" }),
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => ["failed", "needs_human_review"].includes(service.getState().run.status), { description: "run reprenable" });
+  const worktreePath = service.getState().tasks[0].worktreePath;
+  await assert.rejects(() => service.cleanupRunWorktrees(runId), (err) => err.apiCode === "RUN_NOT_DONE");
+  assert.ok(fs.existsSync(worktreePath), "le worktree d'un run reprenable n'est jamais touche");
+});
+
 // --- 3 : main worktree non modifie -------------------------------------------
 
 test("main worktree jamais modifie par une tache executee dans son propre worktree", async () => {

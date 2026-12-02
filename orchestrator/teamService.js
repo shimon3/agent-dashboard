@@ -2847,7 +2847,13 @@ function createTeamService(deps) {
   //  - la BRANCHE est conservee : le commit d'origine reste recuperable.
   // Un echec est journalise et laisse le worktree en place, jamais retente
   // de force.
-  async function cleanupIntegratedWorktrees(run) {
+  // requireIntegrated=false (run "stopped" uniquement, voir
+  // cleanupRunWorktrees) : un run arrete ne peut plus etre repris
+  // (retryTask/resumeRun le refusent), son worktree ne servira donc plus a
+  // l'orchestrateur. Le travail reste protege par les MEMES garanties : Git
+  // refuse un worktree sale, et la branche (avec tout commit deja fait) est
+  // conservee.
+  async function cleanupIntegratedWorktrees(run, { requireIntegrated = true } = {}) {
     const resolved = projectContext.resolveRunProjectContext(run);
     if (!resolved.ok) return { removed: [], skipped: [] };
     const projectDir = resolved.context.root;
@@ -2862,7 +2868,7 @@ function createTeamService(deps) {
     for (const [worktreePath, tasks] of byPath) {
       const anyIntegrated = tasks.some((t) => t.integrationStatus === "integrated");
       const allSettled = tasks.every((t) => t.integrationStatus === "integrated" || !t.integrationStatus || t.integrationStatus === "none");
-      if (!anyIntegrated || !allSettled) {
+      if (requireIntegrated && (!anyIntegrated || !allSettled)) {
         skipped.push({ worktreePath, code: "NOT_FULLY_INTEGRATED" });
         continue;
       }
@@ -3394,20 +3400,25 @@ function createTeamService(deps) {
   // Un run d'un AUTRE projet est traite EXACTEMENT comme un run inconnu
   // (meme code RUN_NOT_FOUND) : jamais de fuite cross-projet, meme pour
   // confirmer qu'un runId existe ailleurs.
-  // Nettoyage MANUEL (depuis l'Historique) des worktrees integres d'un run
-  // "done" du projet courant — memes garanties que le nettoyage automatique
-  // (voir cleanupIntegratedWorktrees) : utile pour les runs termines avant
-  // l'activation de ce dernier, ou quand il est desactive. Jamais pour un run
-  // failed/stopped/en revue : le worktree peut encore servir.
+  // Nettoyage MANUEL (depuis l'Historique) des worktrees d'un run du projet
+  // courant — memes garanties que le nettoyage automatique (voir
+  // cleanupIntegratedWorktrees). "done" : worktrees integres uniquement.
+  // "stopped" : tout worktree propre (run non reprenable). Jamais pour un run
+  // failed/en revue : le worktree peut encore servir a une reprise.
   async function cleanupRunWorktrees(runId) {
     const run = findRun(runId);
     if (!run || run.projectId !== currentProjectId() || !TERMINAL_RUN_STATUSES.includes(run.status)) {
       throw apiError("RUN_NOT_FOUND", "Ce run n'existe pas (ou plus) pour ce projet.");
     }
-    if (run.status !== "done") {
-      throw apiError("RUN_NOT_DONE", "Seuls les worktrees d'un run termine avec succes peuvent etre nettoyes.");
-    }
-    return cleanupIntegratedWorktrees(run);
+    // "failed"/"needs_human_review" restent EXCLUS : retryTask/resumeRun
+    // peuvent encore reutiliser leurs worktrees (y compris une tache de
+    // remediation qui reprend le worktree de sa racine).
+    if (run.status === "done") return cleanupIntegratedWorktrees(run);
+    if (run.status === "stopped") return cleanupIntegratedWorktrees(run, { requireIntegrated: false });
+    throw apiError(
+      "RUN_NOT_DONE",
+      "Seuls les worktrees d'un run termine avec succes ou arrete peuvent etre nettoyes (un run en echec ou en revue peut encore etre repris)."
+    );
   }
 
   function getRunDetail(runId) {

@@ -2903,12 +2903,17 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
 
   // Nettoyage manuel des worktrees integres (run "done" uniquement) : le
   // serveur reverifie tout (integration, worktree propre, branche conservee).
-  const cleanable = run.status === "done" && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt && tk.integrationStatus === "integrated");
+  // "stopped" : run non reprenable, tout worktree encore present (le serveur
+  // laisse Git refuser un worktree sale). failed/en revue : jamais (reprise
+  // encore possible).
+  const cleanable =
+    (run.status === "done" && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt && tk.integrationStatus === "integrated")) ||
+    (run.status === "stopped" && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt));
   if (cleanable) {
     const cleanupBtn = document.createElement("button");
     cleanupBtn.type = "button";
     cleanupBtn.className = "btn-ghost btn-small";
-    cleanupBtn.textContent = t("history.cleanupWorktrees");
+    cleanupBtn.textContent = t(run.status === "stopped" ? "history.cleanupWorktreesStopped" : "history.cleanupWorktrees");
     cleanupBtn.addEventListener("click", async () => {
       cleanupBtn.disabled = true;
       try {
@@ -2926,6 +2931,11 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
       }
     });
     teamHistoryDetail.appendChild(cleanupBtn);
+  } else if ((run.status === "failed" || run.status === "needs_human_review") && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt)) {
+    const hint = document.createElement("p");
+    hint.className = "team-history-detail-meta";
+    hint.textContent = t("history.cleanupWorktreesBlocked");
+    teamHistoryDetail.appendChild(hint);
   }
 
   const agentsList = document.createElement("ul");
