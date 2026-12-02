@@ -345,7 +345,7 @@ const TRANSLATIONS = {
     "activity.debugEmpty": "Rien à signaler pour l'instant.",
     "activity.recent": "Activité récente",
 
-    "history.subtitle": "Runs Team terminés ou interrompus — lecture seule",
+    "history.subtitle": "Runs Équipe et orchestrations classiques terminés — lecture seule",
     "history.recentRuns": "Runs récents",
     "history.noObjective": "(sans objectif)",
     "history.agentCount": "{n} agent(s)",
@@ -851,7 +851,7 @@ const TRANSLATIONS = {
     "activity.debugEmpty": "Nothing to report yet.",
     "activity.recent": "Recent Activity",
 
-    "history.subtitle": "Completed or interrupted Team runs — read-only",
+    "history.subtitle": "Completed Team runs and classic orchestrations — read-only",
     "history.recentRuns": "Recent Runs",
     "history.noObjective": "(no objective)",
     "history.agentCount": "{n} agent(s)",
@@ -1357,7 +1357,7 @@ const TRANSLATIONS = {
     "activity.debugEmpty": "אין מה לדווח כרגע.",
     "activity.recent": "פעילות אחרונה",
 
-    "history.subtitle": "הרצות צוות שהושלמו או הופסקו — לקריאה בלבד",
+    "history.subtitle": "הרצות צוות ותזמורים קלאסיים שהסתיימו — לקריאה בלבד",
     "history.recentRuns": "הרצות אחרונות",
     "history.noObjective": "(ללא מטרה)",
     "history.agentCount": "{n} סוכן/ים",
