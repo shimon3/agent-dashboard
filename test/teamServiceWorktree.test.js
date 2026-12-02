@@ -383,6 +383,31 @@ test("nettoyage MANUEL refuse pour un run reprenable (failed / needs_human_revie
   assert.ok(fs.existsSync(worktreePath), "le worktree d'un run reprenable n'est jamais touche");
 });
 
+test("GitHub brique 2 : recordGithubPublication persiste la PR d'un run done (URL validee), visible apres redemarrage", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const stateFile = tempStateFile();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot: t.worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => service.getState().run.status === "done", { description: "run done" });
+
+  assert.throws(() => service.recordGithubPublication(runId, { url: "javascript:alert(1)" }), (err) => err.apiCode === "INVALID_PUBLICATION");
+  const pub = service.recordGithubPublication(runId, { url: "https://github.com/acme/app/pull/7", branch: "agent-dashboard/run-abcdef12", head: "a".repeat(40) });
+  assert.equal(pub.url, "https://github.com/acme/app/pull/7");
+
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot: t.worktreesRoot }));
+  service2.init();
+  assert.equal(service2.getRunDetail(runId).run.githubPublication.url, "https://github.com/acme/app/pull/7");
+});
+
 // --- 3 : main worktree non modifie -------------------------------------------
 
 test("main worktree jamais modifie par une tache executee dans son propre worktree", async () => {

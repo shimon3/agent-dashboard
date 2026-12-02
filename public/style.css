@@ -3086,3 +3086,6 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .github-status-muted { color: var(--text-tertiary); }
 .github-pr-list { list-style: none; padding: 0; margin: 4px 0 0; display: flex; flex-direction: column; gap: 4px; }
 .github-pr-list a { color: inherit; overflow-wrap: anywhere; }
+
+.github-publish { display: flex; flex-direction: column; gap: 6px; margin-top: var(--space-2); }
+.github-publish-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }

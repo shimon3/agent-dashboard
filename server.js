@@ -40,6 +40,8 @@ const shutdownDiagnostics = require("./orchestrator/shutdownDiagnostics");
 const { createClassicHistory } = require("./orchestrator/classicHistory");
 const { createGithubStatusService } = require("./orchestrator/githubStatus");
 const githubStatus = createGithubStatusService();
+const { createGithubPublishService } = require("./orchestrator/githubPublish");
+const githubPublish = createGithubPublishService();
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -2403,6 +2405,54 @@ app.get("/api/github/status", async (req, res) => {
   } catch (err) {
     logDebug("error", `Etat GitHub : ${err && err.message ? err.message : err}`);
     res.status(500).json({ ok: false, code: "GITHUB_STATUS_UNAVAILABLE" });
+  }
+});
+
+// Integration GitHub, brique 2 : publier un run "done" en Pull Request
+// (voir orchestrator/githubPublish.js). GET = apercu SANS effet ; POST =
+// action explicite, avec le SHA vu dans l'apercu (refus si HEAD a bouge).
+// Un seul publish a la fois par run (double clic, deux onglets).
+const githubPublishInFlight = new Set();
+const GITHUB_PUBLISH_STATUS = {
+  RUN_NOT_DONE: 409, NOTHING_TO_PUBLISH: 409, HEAD_CHANGED: 409, PUBLISH_IN_PROGRESS: 409,
+  NO_GITHUB_REMOTE: 409, NO_UPSTREAM: 409, UPSTREAM_NOT_GITHUB: 409, DETACHED_HEAD: 409, TOO_MANY_COMMITS: 409,
+  NOT_GIT_REPOSITORY: 409, INVALID_EXPECTED_HEAD: 400, GH_NOT_INSTALLED: 409, PUSH_FAILED: 502, PR_CREATE_FAILED: 502,
+};
+
+function sendPublishResult(res, result) {
+  if (result.ok) return res.json(result);
+  return res.status(GITHUB_PUBLISH_STATUS[result.code] || 500).json(result);
+}
+
+app.get("/api/github/publish/:runId/preview", async (req, res) => {
+  try {
+    const { run, tasks } = teamService.getRunDetail(String(req.params.runId || ""));
+    sendPublishResult(res, await githubPublish.preview({ projectDir, run, tasks }));
+  } catch (err) {
+    if (err && err.apiCode) return sendTeamError(res, err, null);
+    logDebug("error", `Apercu publication GitHub : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "GITHUB_PUBLISH_UNAVAILABLE" });
+  }
+});
+
+app.post("/api/github/publish/:runId", async (req, res) => {
+  const runId = String(req.params.runId || "");
+  if (githubPublishInFlight.has(runId)) return res.status(409).json({ ok: false, code: "PUBLISH_IN_PROGRESS" });
+  githubPublishInFlight.add(runId);
+  try {
+    const { run, tasks } = teamService.getRunDetail(runId);
+    const result = await githubPublish.publish({ projectDir, run, tasks, expectedHead: req.body && req.body.expectedHead });
+    if (result.ok && !result.alreadyPublished) {
+      teamService.recordGithubPublication(runId, { url: result.url, branch: result.branch, head: result.head });
+      logDebug("info", `Pull Request ouverte pour le run ${runId} : ${result.url}`);
+    }
+    sendPublishResult(res, result);
+  } catch (err) {
+    if (err && err.apiCode) return sendTeamError(res, err, null);
+    logDebug("error", `Publication GitHub : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "GITHUB_PUBLISH_UNAVAILABLE" });
+  } finally {
+    githubPublishInFlight.delete(runId);
   }
 });
 

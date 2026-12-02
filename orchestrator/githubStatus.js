@@ -189,4 +189,12 @@ function createGithubStatusService({ runGit = runSecureGit, runGh = runGhDefault
   return { getStatus };
 }
 
-module.exports = { createGithubStatusService, parseGithubRemote, summarizeChecks, OWNER_REPO_RE, BRANCH_RE };
+module.exports = {
+  createGithubStatusService,
+  parseGithubRemote,
+  summarizeChecks,
+  readLocalGitState,
+  runGhDefault,
+  OWNER_REPO_RE,
+  BRANCH_RE,
+};

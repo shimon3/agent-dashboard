@@ -2976,6 +2976,131 @@ async function showTeamHistoryDetail(runId) {
   }
 }
 
+// --- Integration GitHub, brique 2 : publier un run "done" en Pull Request --
+// 1. "Publier sur GitHub…" -> GET apercu (AUCUN effet : rien n'est pousse) ;
+// 2. l'apercu montre base, branche creee, commits, titre ;
+// 3. "Confirmer" -> POST avec le SHA vu (le serveur refuse si HEAD a bouge).
+// Tout texte venant du serveur/Git est rendu via textContent.
+function appendGithubPublish(run) {
+  const box = document.createElement("div");
+  box.className = "github-publish";
+  teamHistoryDetail.appendChild(box);
+
+  const showLink = (url) => {
+    box.innerHTML = "";
+    const line = document.createElement("div");
+    line.textContent = t("github.publish.opened");
+    line.appendChild(document.createTextNode(" "));
+    line.appendChild(githubLink(url, url));
+    box.appendChild(line);
+  };
+  if (run.githubPublication && run.githubPublication.url) {
+    showLink(run.githubPublication.url);
+    return;
+  }
+
+  const startBtn = document.createElement("button");
+  startBtn.type = "button";
+  startBtn.className = "btn-ghost btn-small";
+  startBtn.textContent = t("github.publish.start");
+  box.appendChild(startBtn);
+
+  const errorLine = (code, message) => {
+    const p = document.createElement("p");
+    p.className = "task-card-integration-message";
+    p.textContent = t(`github.publish.err.${code}`, null, t("github.publish.err.generic", { code })) + (message ? ` — ${message}` : "");
+    return p;
+  };
+
+  startBtn.addEventListener("click", async () => {
+    startBtn.disabled = true;
+    let preview;
+    try {
+      const res = await fetch(`/api/github/publish/${encodeURIComponent(run.id)}/preview`);
+      preview = await res.json();
+    } catch (err) {
+      showError(t("errors.serverConnection"));
+      startBtn.disabled = false;
+      return;
+    }
+    box.innerHTML = "";
+    if (preview.ok && preview.alreadyPublished) return showLink(preview.url);
+    if (!preview.ok) {
+      box.appendChild(errorLine(preview.code || "generic"));
+      return;
+    }
+
+    const summary = document.createElement("div");
+    summary.className = "team-history-detail-meta";
+    summary.textContent = t("github.publish.summary", {
+      n: preview.commits.length,
+      branch: preview.headBranch,
+      base: preview.base,
+      slug: preview.slug,
+    });
+    box.appendChild(summary);
+    if (preview.behind) {
+      const warn = document.createElement("div");
+      warn.className = "task-card-integration-message";
+      warn.textContent = t("github.publish.behind", { n: preview.behind, base: preview.base });
+      box.appendChild(warn);
+    }
+    const title = document.createElement("div");
+    title.textContent = t("github.publish.title", { title: preview.title });
+    box.appendChild(title);
+    const list = document.createElement("ul");
+    list.className = "github-pr-list";
+    for (const c of preview.commits) {
+      const li = document.createElement("li");
+      li.textContent = `${c.sha.slice(0, 7)} ${c.subject}`;
+      list.appendChild(li);
+    }
+    box.appendChild(list);
+
+    const actions = document.createElement("div");
+    actions.className = "github-publish-actions";
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "button";
+    confirmBtn.className = "btn-primary btn-small";
+    confirmBtn.textContent = t("github.publish.confirm", { n: preview.commits.length });
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn-ghost btn-small";
+    cancelBtn.textContent = t("github.publish.cancel");
+    actions.append(confirmBtn, cancelBtn);
+    box.appendChild(actions);
+
+    cancelBtn.addEventListener("click", () => {
+      box.remove();
+      appendGithubPublish(run);
+    });
+    confirmBtn.addEventListener("click", async () => {
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      confirmBtn.textContent = t("github.publish.running");
+      try {
+        const res = await fetch(`/api/github/publish/${encodeURIComponent(run.id)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedHead: preview.head }),
+        });
+        const data = await res.json();
+        if (data.ok && data.url) {
+          run.githubPublication = { url: data.url };
+          showLink(data.url);
+          return;
+        }
+        actions.remove();
+        box.appendChild(errorLine(data.code || "generic", data.message || (data.pushedBranch ? data.pushedBranch : "")));
+      } catch (err) {
+        showError(t("errors.serverConnection"));
+        confirmBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+    });
+  });
+}
+
 function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remediationCycles }) {
   teamHistoryDetail.innerHTML = "";
 
@@ -3022,12 +3147,16 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
       }
     });
     teamHistoryDetail.appendChild(cleanupBtn);
-  } else if ((run.status === "failed" || run.status === "needs_human_review") && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt)) {
+  }
+  if (!cleanable && (run.status === "failed" || run.status === "needs_human_review") && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt)) {
     const hint = document.createElement("p");
     hint.className = "team-history-detail-meta";
     hint.textContent = t("history.cleanupWorktreesBlocked");
     teamHistoryDetail.appendChild(hint);
   }
+
+  // Integration GitHub, brique 2 : publier un run reussi en Pull Request.
+  if (run.status === "done") appendGithubPublish(run);
 
   const agentsList = document.createElement("ul");
   agentsList.className = "team-history-detail-agents";
