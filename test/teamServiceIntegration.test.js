@@ -894,7 +894,10 @@ test("SEC-P0.7C : une exception brute echappee d'executeTask fait echouer la tac
   // La convergence est synchrone une fois l'exception recue (voir le
   // correctif) : budget deliberement court, pour que ce test echoue vite
   // si la regression (blocage en "executing") reapparait un jour.
-  await waitUntil(() => service.getState().run.status !== "executing", { timeoutMs: 5000 });
+  // Budget 30 s : la convergence attend aussi la creation de worktree et
+  // l'integration Git REELLE de Frontend (~7 s mesures sous Windows), pas
+  // seulement le chemin d'exception. Un vrai blocage reste detecte.
+  await waitUntil(() => service.getState().run.status !== "executing", { timeoutMs: 30000 });
 
   const state = service.getState();
   assert.equal(state.run.status, "failed", "le run doit converger vers failed (une tache a reellement echoue), jamais rester bloque executing");
