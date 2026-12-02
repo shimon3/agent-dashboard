@@ -1807,6 +1807,9 @@ function detectAuthError(agent, output) {
 // provider de tourner reellement en meme temps, sans dupliquer de verrou.
 const teamService = createTeamService({
   getProjectDir: () => projectDir,
+  // P1.5D (nettoyage) : worktrees integres supprimes a la fin d'un run
+  // reussi (branches conservees). AGENT_DASHBOARD_KEEP_WORKTREES=1 desactive.
+  autoCleanupWorktrees: process.env.AGENT_DASHBOARD_KEEP_WORKTREES !== "1",
   runOnce,
   detectAuthError,
   checkClaudeAuth,

@@ -1436,6 +1436,24 @@ body {
   color: var(--accent);
 }
 
+/* Etat d'integration Git de la tache (voir appendIntegrationInfo). */
+.task-card-integration {
+  display: inline-block;
+  margin-top: 4px;
+  margin-inline-start: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.task-card-integration-ok { background: var(--success-subtle); color: var(--success); }
+.task-card-integration-warn { background: var(--warning-subtle); color: var(--warning); }
+.task-card-integration-error { background: var(--danger-subtle, var(--warning-subtle)); color: var(--danger); }
+.task-card-integration-message { color: var(--danger); font-size: 0.7rem; margin-top: 4px; overflow-wrap: anywhere; }
+
 /* --- Task Board : vue List --- */
 
 .task-board-list { display: flex; flex-direction: column; gap: var(--space-2); }

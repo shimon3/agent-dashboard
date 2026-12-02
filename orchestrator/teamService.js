@@ -271,6 +271,11 @@ function createTeamService(deps) {
     // dans un dossier temporaire dedie pour ne jamais toucher au vrai
     // profil utilisateur de la machine qui execute la suite.
     worktreesRoot,
+    // P1.5D (nettoyage) : suppression automatique des worktrees integres a
+    // la fin d'un run "done" (voir cleanupIntegratedWorktrees). Desactivee
+    // par defaut ici (les tests existants verifient la presence des
+    // worktrees) ; server.js l'active en production.
+    autoCleanupWorktrees = false,
     stateFile,
     // Historique des conversations (Etape 1) : optionnelle, propagee telle
     // quelle a conversationStore (defaut DEFAULT_CONVERSATIONS_DIR si absente
@@ -464,6 +469,23 @@ function createTeamService(deps) {
     );
 
     const reconciled = taskManager.reconcileAfterRestart(state.tasks);
+    // P1.5D (sous-etape 4) : reconcileAfterRestart (pur, ne recoit jamais
+    // les agents) force la TACHE en "failed" mais ne peut pas toucher
+    // l'agent qui l'executait -- sans ce rattrapage, l'agent reste
+    // "working" avec un currentTaskId pointant vers une tache terminale
+    // (fantome). Seul l'agent qui avait REELLEMENT cette tache en cours est
+    // touche (currentTaskId === taskId). "error" : meme convention que les
+    // autres sites ou une tache bascule "failed" pendant l'execution.
+    // Synchrone, sans dependance Git, identique quel que soit
+    // deferFinalization.
+    for (const taskId of reconciled) {
+      const task = findTask(taskId);
+      const agent = task && findAgent(task.assignedAgentId);
+      if (agent && agent.currentTaskId === taskId) {
+        agent.status = "error";
+        agent.currentTaskId = null;
+      }
+    }
     // P1.5C2 — section 15 : une integration retrouvee "integrating" au
     // demarrage n'a JAMAIS son cherry-pick repris aveuglement ici (l'etat
     // reel du depot principal a l'instant du crash n'est pas verifie a CE
@@ -1866,13 +1888,26 @@ function createTeamService(deps) {
       humanReview = true;
     }
     task.integrationStatus = "failed";
-    task.integrationError = { code: resultLike.code || "UNKNOWN", message: resultLike.message || null };
+    // P1.5D (sous-etape 2, diagnostic) : UNEXPECTED_BRANCH porte la branche
+    // attendue (capturee a la creation du worktree) et la branche reelle --
+    // les exposer telles quelles plutot qu'un code opaque.
+    const branchMismatch = resultLike.code === "UNEXPECTED_BRANCH";
+    const branchMessage = branchMismatch
+      ? `Le depot principal est sur la branche "${resultLike.actualBranch || "(HEAD detachee)"}" au lieu de "${resultLike.expectedBranch}" : revenez sur "${resultLike.expectedBranch}" puis relancez l'integration.`
+      : null;
+    task.integrationError = {
+      code: resultLike.code || "UNKNOWN",
+      message: resultLike.message || branchMessage || null,
+      ...(branchMismatch ? { expectedBranch: resultLike.expectedBranch || null, actualBranch: resultLike.actualBranch || null } : {}),
+    };
     const eventType = humanReview ? "integration_human_review" : "integration_failed";
     decisions.logEvent(run.id, eventType, { taskId: task.id, code: task.integrationError.code });
     broadcast({ type: "task-update", runId: run.id, task });
     escalateToHumanReview(
       run,
-      `Integration impossible pour la tache "${task.title}" (${task.integrationError.code}) : le worktree source reste intact, aucune action Git destructive n'a ete tentee.`
+      branchMismatch
+        ? `Integration impossible pour la tache "${task.title}" : ${branchMessage} Le worktree source reste intact.`
+        : `Integration impossible pour la tache "${task.title}" (${task.integrationError.code}) : le worktree source reste intact, aucune action Git destructive n'a ete tentee.`
     );
     persistNow();
     return { integrated: false, taskId: task.id, code: task.integrationError.code };
@@ -2791,6 +2826,62 @@ function createTeamService(deps) {
     );
     broadcast({ type: "team-status", runId, status: run.status });
     persistNow();
+    if (run.status === "done" && autoCleanupWorktrees) {
+      cleanupIntegratedWorktrees(run).catch((err) => {
+        logDebug("error", `Nettoyage des worktrees du run ${runId} : ${err && err.message ? err.message : err}`);
+      });
+    }
+  }
+
+  // P1.5D (nettoyage) : supprime le DOSSIER des worktrees dont tout le
+  // travail est deja integre dans le depot principal, une fois le run
+  // termine avec succes ("done" uniquement -- jamais failed/stopped/revue
+  // humaine, ou le worktree peut encore servir a un diagnostic/retry).
+  // Garanties :
+  //  - seuls les worktrees dont AU MOINS une tache est "integrated" et
+  //    AUCUNE tache n'a un autre statut d'integration que integrated/none
+  //    (une remediation garde "none", voir integrationOwnerTaskId) ;
+  //  - worktreeService.removeWorktree : confinement sous la racine,
+  //    worktree enregistre par Git, garde d'attributs, `git worktree remove`
+  //    SANS --force (Git refuse un worktree sale : rien n'est jamais perdu) ;
+  //  - la BRANCHE est conservee : le commit d'origine reste recuperable.
+  // Un echec est journalise et laisse le worktree en place, jamais retente
+  // de force.
+  async function cleanupIntegratedWorktrees(run) {
+    const resolved = projectContext.resolveRunProjectContext(run);
+    if (!resolved.ok) return { removed: [], skipped: [] };
+    const projectDir = resolved.context.root;
+    const byPath = new Map();
+    for (const task of tasksForRun(run.id)) {
+      if (!task.worktreePath || task.worktreeRemovedAt) continue;
+      if (!byPath.has(task.worktreePath)) byPath.set(task.worktreePath, []);
+      byPath.get(task.worktreePath).push(task);
+    }
+    const removed = [];
+    const skipped = [];
+    for (const [worktreePath, tasks] of byPath) {
+      const anyIntegrated = tasks.some((t) => t.integrationStatus === "integrated");
+      const allSettled = tasks.every((t) => t.integrationStatus === "integrated" || !t.integrationStatus || t.integrationStatus === "none");
+      if (!anyIntegrated || !allSettled) {
+        skipped.push({ worktreePath, code: "NOT_FULLY_INTEGRATED" });
+        continue;
+      }
+      const res = await worktreeService.removeWorktree({ projectDir, worktreePath, worktreesRoot });
+      if (!res.ok) {
+        skipped.push({ worktreePath, code: res.code });
+        decisions.logEvent(run.id, "worktree_cleanup_skipped", { worktreePath, code: res.code });
+        continue;
+      }
+      const at = new Date().toISOString();
+      for (const t of tasks) t.worktreeRemovedAt = at;
+      removed.push(worktreePath);
+      decisions.logEvent(run.id, "worktree_cleaned", { worktreePath, taskIds: tasks.map((t) => t.id) });
+    }
+    if (removed.length) {
+      logDebug("info", `${removed.length} worktree(s) integre(s) supprime(s) pour le run ${run.id} (branches conservees).`);
+      persistNow();
+    }
+    return { removed, skipped };
   }
 
   // P1.1 — Point de sortie unique pour tout cas ou l'orchestrateur ne peut

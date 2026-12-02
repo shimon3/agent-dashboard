@@ -1828,6 +1828,9 @@ test("P1.5D sous-etape 2 (negatif) : branche principale changee entre le commit 
   const final = findTaskByTitle(service.getState(), "Dev");
   assert.equal(final.integrationStatus, "failed");
   assert.equal(final.integrationError && final.integrationError.code, "UNEXPECTED_BRANCH");
+  assert.ok(final.integrationError.expectedBranch, "branche attendue exposee pour le diagnostic");
+  assert.notEqual(final.integrationError.actualBranch, final.integrationError.expectedBranch);
+  assert.match(final.integrationError.message, /au lieu de/, "message lisible, pas un code opaque");
   assert.equal(final.integratedCommit, null, "jamais marquee integree");
   assert.equal(cherryPickCalls.length, 0, "cherryPickIntoMain ne doit jamais etre appelee : le refus a lieu avant, dans inspectMainIntegrationState");
 

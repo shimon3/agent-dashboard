@@ -222,6 +222,84 @@ test("tache mutative : worktree cree AVANT runOnce, cwd recu = worktree (jamais 
   assert.ok(state.tasks[0].baseCommit);
 });
 
+// --- 2bis : P1.5D nettoyage des worktrees integres ---------------------------
+
+test("P1.5D nettoyage : run 'done' -> worktree integre supprime, branche CONSERVEE", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu reel", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot, autoCleanupWorktrees: true }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => Boolean(service.getState().tasks[0].worktreeRemovedAt), { description: "worktree nettoye apres run done" });
+
+  const task = service.getState().tasks[0];
+  assert.equal(service.getState().run.status, "done");
+  assert.equal(task.integrationStatus, "integrated");
+  assert.equal(fs.existsSync(task.worktreePath), false, "le dossier du worktree est supprime");
+  const branches = spawnSync("git", ["branch", "--list", task.branchName], { cwd: projectDir, encoding: "utf8" }).stdout;
+  assert.match(branches, new RegExp(task.branchName.replace(/\//g, "\\/")), "la branche est conservee");
+  assert.equal(fs.readFileSync(path.join(projectDir, "out.txt"), "utf8"), "contenu reel", "le travail est bien dans le depot principal");
+});
+
+test("P1.5D nettoyage : un worktree SALE n'est jamais supprime (git refuse sans --force), echec journalise", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  let removeAttempted = false;
+  const dirtyingWorktreeService = {
+    ...worktreeService,
+    removeWorktree: async (args) => {
+      fs.writeFileSync(path.join(args.worktreePath, "travail-non-commite.txt"), "x", "utf8");
+      const res = await worktreeService.removeWorktree(args);
+      removeAttempted = true;
+      return res;
+    },
+  };
+  const service = createTeamService(
+    baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot, autoCleanupWorktrees: true, worktreeService: dirtyingWorktreeService })
+  );
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => removeAttempted, { description: "tentative de nettoyage" });
+
+  const task = service.getState().tasks[0];
+  assert.equal(task.worktreeRemovedAt, undefined);
+  assert.ok(fs.existsSync(path.join(task.worktreePath, "travail-non-commite.txt")), "le travail non commite est intact");
+});
+
+test("P1.5D nettoyage : desactive par defaut (autoCleanupWorktrees absent) -> worktree conserve", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => service.getState().run.status === "done", { description: "run done" });
+  await new Promise((r) => setTimeout(r, 200));
+  const task = service.getState().tasks[0];
+  assert.equal(task.worktreeRemovedAt, undefined);
+  assert.ok(fs.existsSync(task.worktreePath));
+});
+
 // --- 3 : main worktree non modifie -------------------------------------------
 
 test("main worktree jamais modifie par une tache executee dans son propre worktree", async () => {
@@ -510,6 +588,136 @@ test("redemarrage : une tache 'working' avec worktree est reconciliee (failed+in
   assert.equal(state2.tasks[0].worktreePath, worktreePath, "le chemin du worktree n'est jamais efface");
   assert.equal(state2.tasks[0].branchName, state.tasks[0].branchName);
   assert.ok(fs.existsSync(worktreePath), "le worktree n'est JAMAIS supprime automatiquement au redemarrage");
+});
+
+// --- 14bis : P1.5D sous-etape 4 -- agent fantome apres redemarrage ----------
+// reconcileAfterRestart (taskManager.js) est pur : il ne recoit jamais les
+// agents et force la TACHE en "failed" sans jamais pouvoir toucher l'agent
+// qui l'executait. Reproduit le scenario reel de l'audit : A (working) crash
+// pendant qu'une AUTRE tache du run (B, via sa dependance C encore "ready",
+// jamais reellement dispatchee -- un seul slot "codex") est legitimement non
+// terminee -- le run ne conclut/n'escalade donc PAS, et seule une correction
+// DEDIEE dans teamService.js::init() peut nettoyer l'agent fantome.
+
+function proposalThreeIndependentTasks() {
+  return JSON.stringify({
+    complexity: "complex",
+    reason: "Trois taches pour reproduire precisement le scenario de l'audit P1.5D-4.",
+    agents: [
+      { id: "a1", role: "backend", provider: "codex" },
+      { id: "a2", role: "backend", provider: "codex" },
+      { id: "a3", role: "backend", provider: "claude" },
+    ],
+    tasks: [
+      { id: "tA", title: "A", assignedAgentId: "a1", dependencies: [], files: ["a.txt"], taskType: "create" },
+      { id: "tC", title: "C", assignedAgentId: "a2", dependencies: [], files: ["c.txt"], taskType: "create" },
+      { id: "tB", title: "B", assignedAgentId: "a3", dependencies: ["tC"], files: ["b.txt"], taskType: "create" },
+    ],
+  });
+}
+
+test("P1.5D sous-etape 4 (test 1 -- reproduction) : agent fantome nettoye par la reconciliation ELLE-MEME, sans attendre une escalade", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalThreeIndependentTasks();
+  const hangA = deferred();
+  const hangC = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    () => hangA.promise, // A : reste "working" -- simule le crash
+    () => hangC.promise, // C : ne doit normalement jamais etre appelee avant le crash (file codex pleine avec A)
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+
+  const byTitle = (title) => service.getState().tasks.find((t) => t.title === title);
+  const agentForTitle = (title) => {
+    const t = byTitle(title);
+    return service.getState().agents.find((a) => a.id === t.assignedAgentId);
+  };
+  await waitForCondition(() => byTitle("A")?.status === "working", { description: "A demarree avant redemarrage" });
+  assert.equal(byTitle("C").status, "ready", "C doit etre promue 'ready' par scheduleReadyTasks mais jamais reellement dispatchee (un seul slot codex, occupe par A)");
+  assert.equal(byTitle("B").status, "pending", "B reste 'pending' : sa dependance C n'est ni 'completed' ni 'failed' (non-satisfaite, pas insatisfiable)");
+  assert.equal(agentForTitle("A").status, "working");
+  assert.equal(agentForTitle("A").currentTaskId, byTitle("A").id);
+
+  // "Redemarrage" : nouvelle instance sur le MEME stateFile.
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
+  service2.init();
+
+  const byTitle2 = (title) => service2.getState().tasks.find((t) => t.title === title);
+  const agentForTitle2 = (title) => {
+    const t = byTitle2(title);
+    return service2.getState().agents.find((a) => a.id === t.assignedAgentId);
+  };
+
+  assert.equal(byTitle2("A").status, "failed");
+  assert.equal(byTitle2("B").status, "pending");
+  assert.equal(byTitle2("C").status, "ready");
+  // Le point central de la reproduction : le run reste "executing" (C/B
+  // encore non termines) -- la correction de l'agent ne doit donc JAMAIS
+  // dependre d'une escalade qui n'a pas lieu.
+  assert.equal(service2.getState().run.status, "executing");
+
+  const agentA = agentForTitle2("A");
+  assert.equal(agentA.status, "error", "nettoye par la reconciliation elle-meme, pas par une escalade ulterieure qui n'a pas lieu ici");
+  assert.equal(agentA.currentTaskId, null);
+
+  // Agents NON concernes par cette tache : jamais touches par le correctif.
+  // C.currentTaskId n'a jamais ete pose (jamais reellement dispatchee, donc
+  // jamais passee par executeTask) : agent2 reste a son defaut "idle".
+  assert.equal(agentForTitle2("C").status, "idle");
+  assert.equal(agentForTitle2("C").currentTaskId, null);
+  assert.equal(agentForTitle2("B").status, "idle");
+  assert.equal(agentForTitle2("B").currentTaskId, null);
+});
+
+test("P1.5D sous-etape 4 (test 2 -- retry) : apres la reconciliation, retryTask(A) reutilise l'agent normalement, aucune regression du cycle normal", async () => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalThreeIndependentTasks();
+  const hangA = deferred();
+  const hangC = deferred();
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    () => hangA.promise,
+    () => hangC.promise,
+  ]);
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  service.start({ proposalId: p.proposalId });
+  const byTitle = (title) => service.getState().tasks.find((t) => t.title === title);
+  await waitForCondition(() => byTitle("A")?.status === "working", { description: "A demarree avant redemarrage" });
+
+  const retryRunOnce = makeQueuedRunOnce([
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "a.txt"), "contenu retry", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service2 = createTeamService(baseDeps({ projectDir, runOnce: retryRunOnce, stateFile, worktreesRoot }));
+  service2.init();
+  const byTitle2 = (title) => service2.getState().tasks.find((t) => t.title === title);
+  const agentForTitle2 = (title) => {
+    const t = byTitle2(title);
+    return service2.getState().agents.find((a) => a.id === t.assignedAgentId);
+  };
+  assert.equal(byTitle2("A").status, "failed");
+  assert.equal(agentForTitle2("A").status, "error");
+  assert.equal(agentForTitle2("A").currentTaskId, null);
+
+  const retried = service2.retryTask({ taskId: byTitle2("A").id });
+  assert.equal(retried.retried, true);
+  await waitForCondition(() => byTitle2("A")?.status === "completed", { description: "A completee apres retry" });
+
+  const finalAgentA = agentForTitle2("A");
+  assert.equal(byTitle2("A").status, "completed", "le cycle normal fonctionne sans aucune regression apres ce correctif");
+  assert.equal(finalAgentA.status, "idle");
+  assert.equal(finalAgentA.currentTaskId, null, "currentTaskId correctement reattribue PENDANT l'execution puis vide a la completion, comme le cycle normal");
+  assert.ok(fs.existsSync(path.join(byTitle2("A").worktreePath, "a.txt")));
 });
 
 // --- 15 : STOP ALL conserve le worktree -------------------------------------

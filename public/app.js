@@ -4715,6 +4715,34 @@ function renderTaskBoardView() {
   else renderTaskBoardBoard(latestTaskBoardTasks, latestTaskBoardAgents);
 }
 
+// Etat d'integration Git REEL de la tache (task.integrationStatus, pose par
+// teamService) — "none"/absent : rien n'est affiche. Le message d'erreur
+// (ex. mauvaise branche) est rendu en texte, jamais en HTML.
+const INTEGRATION_BADGE = {
+  awaiting_integration: { key: "board.integration.awaiting", tone: "pending" },
+  integrating: { key: "board.integration.integrating", tone: "pending" },
+  integrated: { key: "board.integration.integrated", tone: "ok" },
+  conflict: { key: "board.integration.conflict", tone: "error" },
+  failed: { key: "board.integration.failed", tone: "error" },
+  interrupted: { key: "board.integration.interrupted", tone: "warn" },
+};
+function appendIntegrationInfo(card, task) {
+  const spec = INTEGRATION_BADGE[task.integrationStatus];
+  if (!spec) return;
+  const badge = document.createElement("span");
+  badge.className = `task-card-integration task-card-integration-${spec.tone}`;
+  badge.textContent = t(spec.key);
+  const err = task.integrationError;
+  if (err && err.code) badge.title = err.code;
+  card.appendChild(badge);
+  if (err && err.message && (spec.tone === "error" || spec.tone === "warn")) {
+    const msg = document.createElement("div");
+    msg.className = "task-card-integration-message";
+    msg.textContent = err.message;
+    card.appendChild(msg);
+  }
+}
+
 function renderTaskBoardBoard(tasks, agents) {
   taskBoardColumns.innerHTML = "";
   BOARD_COLUMNS.forEach((col) => {
@@ -4812,6 +4840,7 @@ function renderTaskBoardBoard(tasks, agents) {
         statusBadge.textContent = t(TASK_STATUS_BADGE_LABELS[task.status]);
         card.appendChild(statusBadge);
       }
+      appendIntegrationInfo(card, task);
       // Le bouton Reprendre se base sur le VRAI statut (failed/blocked),
       // jamais sur la cle de colonne visuelle.
       if (task.status === "failed" || task.status === "blocked") {
