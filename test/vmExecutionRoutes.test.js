@@ -39,9 +39,29 @@ function request(p, reqPath, body, headers) {
   });
 }
 
-function startServer(exchangeDir) {
+// Windows reserve des plages de ports (Hyper-V/WinNAT, voir a8e9913) :
+// listen() peut echouer en EACCES/EADDRINUSE independamment du test. On
+// re-essaie sur un port DECALE, uniquement pour un echec de liaison de port
+// -- jamais un retry aveugle qui masquerait une vraie regression.
+function isPortBindFailure(stderrText) {
+  return /listen (EACCES|EADDRINUSE)/.test(stderrText || "");
+}
+
+async function startServer(exchangeDir, attempt = 0) {
+  const MAX_ATTEMPTS = 4;
+  const p = 42000 + (process.pid % 1000) * 10 + nextPort++ + attempt * 1000;
+  try {
+    return await startServerOnce(exchangeDir, p);
+  } catch (err) {
+    if (attempt + 1 < MAX_ATTEMPTS && isPortBindFailure(err.stderrText)) {
+      return startServer(exchangeDir, attempt + 1);
+    }
+    throw err;
+  }
+}
+
+function startServerOnce(exchangeDir, p) {
   return new Promise((resolve, reject) => {
-    const p = 42000 + (process.pid % 1000) * 10 + nextPort++;
     const home = createTempDir("agent-dashboard-vm-execution-home-");
     const script = `
       (async () => {
@@ -64,14 +84,22 @@ function startServer(exchangeDir) {
     });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => {
+    let settled = false;
+    const fail = (message) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       child.kill();
-      reject(new Error(`server did not start\nstdout:${stdout}\nstderr:${stderr}`));
-    }, 10000);
+      const err = new Error(`${message}\nstdout:${stdout}\nstderr:${stderr}`);
+      err.stderrText = stderr;
+      reject(err);
+    };
+    const timer = setTimeout(() => fail("server did not start"), 10000);
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString();
       const match = stdout.match(/READY:([^\r\n]+)/);
-      if (!match) return;
+      if (!match || settled) return;
+      settled = true;
       clearTimeout(timer);
       resolve({
         child,
@@ -84,8 +112,14 @@ function startServer(exchangeDir) {
         },
       });
     });
-    child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-    child.on("error", reject);
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+      // Echec de demarrage explicite : conclure tout de suite (le process
+      // enfant peut rester vivant, voir CI : sinon 10 s d'attente inutile).
+      if (/HARNESS_ERROR:/.test(stderr)) fail("server failed to start");
+    });
+    child.on("error", (err) => fail(`spawn error: ${err.message}`));
+    child.on("exit", (code) => fail(`server exited before READY (code ${code})`));
   });
 }
 
