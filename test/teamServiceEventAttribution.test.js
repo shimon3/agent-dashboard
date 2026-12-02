@@ -50,11 +50,19 @@ function tempGitProjectDir() {
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
-async function waitUntil(predicate, { timeoutMs = 15000 } = {}) {
+// Echoue EXPLICITEMENT a l'expiration (jamais un `false` silencieux) : sous
+// forte charge (npm test complet), un `return false` laissait le test
+// continuer sur un etat non atteint et echouer plus loin sur une assertion
+// trompeuse ("0 run_needs_human_review", observe 2 fois le 2026-12-02 apres
+// ~15 s d'attente). Budget 30 s, comme les autres harnais d'integration.
+async function waitUntil(predicate, { timeoutMs = 30000, description = "condition" } = {}) {
   const start = Date.now();
   for (;;) {
     if (predicate()) return true;
-    if (Date.now() - start >= timeoutMs) return predicate();
+    if (Date.now() - start >= timeoutMs) {
+      if (predicate()) return true;
+      throw new Error(`waitUntil : ${description} non atteinte apres ${timeoutMs} ms`);
+    }
     await tick();
   }
 }
