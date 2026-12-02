@@ -2901,6 +2901,33 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
   });
   teamHistoryDetail.appendChild(meta);
 
+  // Nettoyage manuel des worktrees integres (run "done" uniquement) : le
+  // serveur reverifie tout (integration, worktree propre, branche conservee).
+  const cleanable = run.status === "done" && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt && tk.integrationStatus === "integrated");
+  if (cleanable) {
+    const cleanupBtn = document.createElement("button");
+    cleanupBtn.type = "button";
+    cleanupBtn.className = "btn-ghost btn-small";
+    cleanupBtn.textContent = t("history.cleanupWorktrees");
+    cleanupBtn.addEventListener("click", async () => {
+      cleanupBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/team/history/${encodeURIComponent(run.id)}/cleanup-worktrees`, { method: "POST" });
+        const data = await res.json();
+        if (!data.ok) {
+          showError(data.message || t("errors.historyDetailFailed"));
+          cleanupBtn.disabled = false;
+          return;
+        }
+        cleanupBtn.textContent = t("history.cleanupWorktreesDone", { removed: data.removed, skipped: data.skipped });
+      } catch (err) {
+        showError(t("errors.serverConnection"));
+        cleanupBtn.disabled = false;
+      }
+    });
+    teamHistoryDetail.appendChild(cleanupBtn);
+  }
+
   const agentsList = document.createElement("ul");
   agentsList.className = "team-history-detail-agents";
   for (const agent of agents) {

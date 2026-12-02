@@ -300,6 +300,32 @@ test("P1.5D nettoyage : desactive par defaut (autoCleanupWorktrees absent) -> wo
   assert.ok(fs.existsSync(task.worktreePath));
 });
 
+test("P1.5D nettoyage MANUEL : cleanupRunWorktrees supprime le worktree integre d'un run done (auto desactive)", async (t) => {
+  const projectDir = tempGitProjectDir();
+  const proposal = proposalOneMutativeTask({});
+  const runOnce = makeQueuedRunOnce([
+    async () => ({ code: 0, output: proposal }),
+    async (provider, prompt, tools, continueSession, options) => {
+      fs.writeFileSync(path.join(options.cwd, "out.txt"), "contenu", "utf8");
+      return { code: 0, output: "ok" };
+    },
+  ]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce, worktreesRoot: t.worktreesRoot }));
+  const p = await service.analyze({ goal: "objectif" });
+  const { runId } = service.start({ proposalId: p.proposalId });
+  await waitForCondition(() => service.getState().run.status === "done", { description: "run done" });
+
+  const result = await service.cleanupRunWorktrees(runId);
+  assert.equal(result.removed.length, 1);
+  const task = service.getState().tasks[0];
+  assert.ok(task.worktreeRemovedAt);
+  assert.equal(fs.existsSync(task.worktreePath), false);
+
+  const again = await service.cleanupRunWorktrees(runId);
+  assert.equal(again.removed.length, 0, "idempotent : rien a refaire");
+  await assert.rejects(() => service.cleanupRunWorktrees("run-inexistant"), (err) => err.apiCode === "RUN_NOT_FOUND");
+});
+
 // --- 3 : main worktree non modifie -------------------------------------------
 
 test("main worktree jamais modifie par une tache executee dans son propre worktree", async () => {

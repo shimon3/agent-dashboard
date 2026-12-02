@@ -3394,6 +3394,22 @@ function createTeamService(deps) {
   // Un run d'un AUTRE projet est traite EXACTEMENT comme un run inconnu
   // (meme code RUN_NOT_FOUND) : jamais de fuite cross-projet, meme pour
   // confirmer qu'un runId existe ailleurs.
+  // Nettoyage MANUEL (depuis l'Historique) des worktrees integres d'un run
+  // "done" du projet courant — memes garanties que le nettoyage automatique
+  // (voir cleanupIntegratedWorktrees) : utile pour les runs termines avant
+  // l'activation de ce dernier, ou quand il est desactive. Jamais pour un run
+  // failed/stopped/en revue : le worktree peut encore servir.
+  async function cleanupRunWorktrees(runId) {
+    const run = findRun(runId);
+    if (!run || run.projectId !== currentProjectId() || !TERMINAL_RUN_STATUSES.includes(run.status)) {
+      throw apiError("RUN_NOT_FOUND", "Ce run n'existe pas (ou plus) pour ce projet.");
+    }
+    if (run.status !== "done") {
+      throw apiError("RUN_NOT_DONE", "Seuls les worktrees d'un run termine avec succes peuvent etre nettoyes.");
+    }
+    return cleanupIntegratedWorktrees(run);
+  }
+
   function getRunDetail(runId) {
     const run = findRun(runId);
     // Un run "planning"/"executing" est traite EXACTEMENT comme un run
@@ -4530,6 +4546,7 @@ function createTeamService(deps) {
     getState,
     getHistory,
     getRunDetail,
+    cleanupRunWorktrees,
     getConfig,
     stopRun,
     resumeRun,

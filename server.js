@@ -2278,6 +2278,7 @@ const TEAM_ERROR_STATUS = {
   PROPOSAL_NOT_FOUND: 409,
   TEAM_ALREADY_RUNNING: 409,
   RUN_NOT_FOUND: 404,
+  RUN_NOT_DONE: 409,
   AGENT_NOT_FOUND: 404,
   // HIST-V1C : GET /api/projects/:projectId/timeline.
   INVALID_PROJECT_ID: 400,
@@ -2573,6 +2574,18 @@ app.post("/api/team/resume", (req, res) => {
   const requestId = crypto.randomUUID();
   try {
     res.json({ ok: true, ...teamService.resumeRun({ requestId }) });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
+// Nettoyage manuel des worktrees integres d'un run "done" (bouton dans le
+// detail de l'Historique). Memes gardes que le nettoyage automatique.
+app.post("/api/team/history/:runId/cleanup-worktrees", async (req, res) => {
+  const requestId = crypto.randomUUID();
+  try {
+    const result = await teamService.cleanupRunWorktrees(String(req.params.runId || ""));
+    res.json({ ok: true, removed: result.removed.length, skipped: result.skipped.length });
   } catch (err) {
     sendTeamError(res, err, requestId);
   }
