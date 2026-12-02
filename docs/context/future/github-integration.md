@@ -1,6 +1,19 @@
 # GitHub Integration
 
-**Status: PLANNED — NOT IMPLEMENTED.**
+**Status: brique 1 (lecture seule) IMPLÉMENTÉE le 2026-12-02 — le reste PLANNED.**
+
+## Brique 1 livrée (2026-12-02)
+
+- `orchestrator/githubStatus.js` + `GET /api/github/status` + bloc "GitHub" dans la Vue d'ensemble.
+- Affiche : branche courante, avance/retard sur l'upstream (références **locales**, aucun `git fetch`), dépôt GitHub détecté depuis les remotes, PR ouvertes avec état CI agrégé, dernière exécution Actions de la branche.
+- **Décisions actées** (réponses partielles aux questions ouvertes ci-dessous) :
+  - lecture seule — aucun push, aucune création de PR/branche ;
+  - **aucun jeton stocké ni lu par le dashboard** : réutilisation du CLI `gh` déjà authentifié par l'utilisateur (le jeton reste dans `gh`) — l'OAuth évoqué plus bas n'est donc pas nécessaire pour la lecture ;
+  - le statut CI est **affiché**, il n'influence aucune décision automatique ;
+  - `gh` résolu en chemin absolu (`execResolver`), argv uniquement, seulement `pr list` / `run list`, owner/repo et branche validés par motif strict ; titres rendus en texte, liens limités à `https://github.com/`.
+- Tests : `test/githubStatus.test.js`.
+
+Le texte ci-dessous (rédigé avant la brique 1) reste la référence pour la suite.
 
 Aucune ligne de code liée à GitHub n'existe dans ce repository au 2026-09-15 : pas de route `server.js`, pas de module `orchestrator/`, pas de dépendance dans `package.json` (`git status` sur `package.json` confirme l'absence de tout SDK/client GitHub). Ce document décrit une **idée** discutée, pas un plan agréé ni un début d'implémentation.
 

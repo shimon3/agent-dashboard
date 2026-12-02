@@ -1,6 +1,15 @@
 # Current Project State
 
-> Last updated: 2026-12-02, from branch `sec-p1e-codex-sandbox-audit`. Older checkpoints below remain historical context and must not be read as the current branch state.
+> Last updated: 2026-12-02 (après-midi), `master` = `ed5f2ca`. Older checkpoints below remain historical context and must not be read as the current state.
+
+## 2026-12-02 (après-midi) — `master` = `ed5f2ca`
+
+PR #2 à #7 fusionnées, CI Windows verte sur chacune (détail : [`ROADMAP.md`](./ROADMAP.md)). Points saillants :
+
+- **Bug réel trouvé et corrigé en conditions réelles** (#5) : l'intégration Équipe échouait ("Author identity unknown") sur un projet sans identité Git locale, parce que `secureGit` neutralise volontairement la config globale. Validé ensuite par un vrai run Équipe dans l'exe : `hello.txt` intégré, commit signé par l'identité globale de l'utilisateur, config du projet inchangée, worktree nettoyé automatiquement.
+- **Intégration GitHub, brique 1** (#7) : bloc GitHub lecture seule, validé dans l'exe sur ce dépôt (`shimon3/agent-dashboard`, 0/0 avec `github/master`, aucune PR ouverte).
+- **Fiabilité des tests** : ISSUE-012 fermée ; 4 tests instables corrigés à la racine (ordre de dispatch, fenêtre fixe de 400 ms, plage de ports Windows, `waitUntil` silencieux).
+- Exe reconstruit depuis `ed5f2ca` : `dist/AgentDashboard-windows-x64.zip` (local, non versionné).
 
 ## 2026-12-02 checkpoint — session fonctionnalités (branche `sec-p1e-codex-sandbox-audit`)
 

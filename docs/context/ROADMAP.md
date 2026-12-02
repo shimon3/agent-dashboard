@@ -43,16 +43,23 @@ Sépare strictement ce qui est **fait** (vérifié dans le code, testé) de ce q
 - **Historique persistant de l'orchestration classique** : `orchestrator/classicHistory.js` (`~/.agent-dashboard/classic-history.json`, 100 entrées max, écriture atomique), routes `GET /api/classic/history[/:id]`, section dans la vue Historique.
 - **ISSUE-003** : test croisé `test/templatesFrontendParity.test.js` (le frontend et le serveur composent exactement le même objectif de template).
 
+- **Après-midi du 2026-12-02 (PR #3 à #7, toutes fusionnées dans `master`, CI Windows verte)** :
+  - #3 : ISSUE-012 fermée (marge du test SEC-P1F R3), tests P1.5D-4 indépendants de l'ordre de dispatch, test D de `stopAllShutdown` sans fenêtre fixe.
+  - #4 : exe Windows sans `Microsoft/` ni `test/` ; `vmExecutionRoutes.test.js` réessaie sur les plages de ports réservées par Windows.
+  - #5 : **bug réel corrigé** — intégration impossible ("Author identity unknown") sur un dépôt sans identité Git locale ; identité globale de l'utilisateur lue en lecture seule, sinon repli "Agent Dashboard". Validé par un vrai run Équipe (commit signé, worktree nettoyé).
+  - #6 : nettoyage manuel des worktrees d'un run **arrêté** (les runs en échec / en revue restent exclus : reprise possible).
+  - #7 : **Intégration GitHub, brique 1 (lecture seule)** — bloc GitHub dans la Vue d'ensemble (branche, avance/retard sans fetch, PR ouvertes + CI, dernière CI de la branche) via le CLI `gh` de l'utilisateur, aucun jeton stocké. Validé dans l'exe sur ce dépôt réel.
+
 ## IN PROGRESS
 
-Branche `sec-p1e-codex-sandbox-audit`, poussée sur `github`, **non fusionnée dans `master`** (PR à relire/fusionner par le propriétaire du dépôt).
+Rien. `master` contient tout le travail du 2026-12-02 (PR #2 à #7).
 
 ISSUE-011 (perte intermittente de `stdout` d'un appel Git en test) reste **OPEN**, inchangé.
 
 ## NEXT
 
 - **Boucle adaptative de l'orchestration classique — décision de conception requise** : le maître exécute ses propres sous-tâches EN PARALLÈLE de l'esclave ; un CLI ne fait qu'une chose à la fois. Le faire relire après chaque sous-tâche supprimerait ce parallélisme et doublerait le coût en tokens. Options : (a) relecture seulement aux points de synchronisation (fin de chaque "vague"), (b) mode séquentiel optionnel avec relecture, (c) abandonner l'idée au profit du mode Équipe (qui a déjà QA + remédiation).
-- **Nettoyage des worktrees d'anciens runs** (antérieurs à cette fonctionnalité, ou runs `failed`/`stopped`) : action manuelle depuis l'UI, jamais automatique.
+- **Intégration GitHub, brique 2** : après un run Équipe réussi, proposer (sur confirmation explicite) de pousser la branche et d'ouvrir une PR via `gh`. À concevoir : portée des droits, texte de PR jamais repris brut d'un LLM, interaction avec l'intégration locale.
 - **Reprise de session CLI par agent** (`sessionIds.js` n'est utilisé aujourd'hui que pour la reprise de conversation) : à mesurer avant de câbler — voir ISSUE-004.
 
 ## LATER
@@ -66,4 +73,4 @@ Non conçues, non planifiées formellement — voir [`future/ideas.md`](./future
 
 - Provider Registry (remplacer la liste statique `PROVIDERS = ["claude", "codex"]` par quelque chose d'extensible).
 - Contrat de données partagé (schéma commun task/agent/run réutilisable par un futur outil externe).
-- **GitHub Integration** — voir [`future/github-integration.md`](./future/github-integration.md). **PLANNED — NOT IMPLEMENTED.** Inclurait : connexion GitHub, navigation repositories/dossiers/fichiers, création de repository, import/clone vers un Workspace, gestion de branches, push contrôlé, Pull Requests, statut CI. Rien de tout cela n'existe dans le code à ce jour — aucune route, aucun module, aucune dépendance liée à GitHub n'est présente dans `package.json` ou `orchestrator/`.
+- **GitHub Integration** — voir [`future/github-integration.md`](./future/github-integration.md). **Brique 1 (lecture seule) livrée le 2026-12-02** (`orchestrator/githubStatus.js`, `GET /api/github/status`). Restent à l'état d'idée : push contrôlé, création de PR, navigation/clone de dépôts, création de repository.
