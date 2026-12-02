@@ -38,6 +38,8 @@ const vmRunnerBridge = require("./orchestrator/vmRunnerBridge");
 const { createExecutionBackend } = require("./orchestrator/executionBackend");
 const shutdownDiagnostics = require("./orchestrator/shutdownDiagnostics");
 const { createClassicHistory } = require("./orchestrator/classicHistory");
+const { createGithubStatusService } = require("./orchestrator/githubStatus");
+const githubStatus = createGithubStatusService();
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -2392,6 +2394,18 @@ app.get("/api/team/state", (_req, res) => {
 // P1.3 — historique read-only : runs deja termines/interrompus du projet
 // courant uniquement, du plus recent au plus ancien. Ne mute rien, jamais
 // de rerun/reprise depuis ces routes.
+// Integration GitHub, premiere brique : etat LECTURE SEULE du projet actif
+// (voir orchestrator/githubStatus.js). Jamais de push/PR/jeton ici.
+app.get("/api/github/status", async (req, res) => {
+  try {
+    const status = await githubStatus.getStatus(projectDir, { refresh: req.query.refresh === "1" });
+    res.json({ ok: true, status });
+  } catch (err) {
+    logDebug("error", `Etat GitHub : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "GITHUB_STATUS_UNAVAILABLE" });
+  }
+});
+
 // Historique des orchestrations classiques (voir orchestrator/classicHistory.js).
 app.get("/api/classic/history", (_req, res) => {
   try {

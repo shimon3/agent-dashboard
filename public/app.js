@@ -329,6 +329,7 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     const view = btn.dataset.view;
     setView(view);
     if (view === "team" || view === "tasks") refreshTeamState();
+    if (view === "overview") refreshGithubStatus();
     if (view === "history") {
       refreshTeamHistory();
       refreshClassicHistory();
@@ -677,6 +678,7 @@ function connect() {
         // HIST-V1D POST-CLOSE FIX : fire-and-forget, ne bloque jamais le
         // traitement du message WS (voir refreshTimelineProjectsAfterWorkspaceSwitch).
         refreshTimelineProjectsAfterWorkspaceSwitch();
+        if (currentView === "overview") refreshGithubStatus();
         break;
       case "usage":
         renderUsage({ claude: msg.claude, codex: msg.codex });
@@ -2853,6 +2855,95 @@ function renderClassicHistoryDetail(entry) {
     classicHistoryDetail.append(heading, pre);
   }
 }
+
+
+// --- GitHub (lecture seule) ---------------------------------------------------
+// Donnees de GET /api/github/status (orchestrator/githubStatus.js). Tout texte
+// venant de GitHub (titres de PR...) est insere via textContent ; les liens
+// sont limites a https://github.com/ (filtres cote serveur) et s'ouvrent
+// dans un nouvel onglet sans acces a cette page (noopener).
+const githubStatusBody = document.getElementById("githubStatusBody");
+const githubRefreshBtn = document.getElementById("githubRefreshBtn");
+let githubStatusLoading = false;
+
+async function refreshGithubStatus({ refresh = false } = {}) {
+  if (!githubStatusBody || githubStatusLoading) return;
+  githubStatusLoading = true;
+  if (githubRefreshBtn) githubRefreshBtn.disabled = true;
+  if (!githubStatusBody.childNodes.length || refresh) {
+    githubStatusBody.textContent = t("github.loading");
+  }
+  try {
+    const res = await fetch(`/api/github/status${refresh ? "?refresh=1" : ""}`);
+    const data = await res.json();
+    renderGithubStatus(data.ok ? data.status : { ok: false, code: data.code || "GH_FAILED" });
+  } catch (err) {
+    renderGithubStatus({ ok: false, code: "GH_FAILED" });
+  } finally {
+    githubStatusLoading = false;
+    if (githubRefreshBtn) githubRefreshBtn.disabled = false;
+  }
+}
+
+function githubLine(text, muted = false) {
+  const div = document.createElement("div");
+  if (muted) div.className = "github-status-muted";
+  div.textContent = text;
+  return div;
+}
+
+function githubLink(url, text) {
+  if (!url || !/^https:\/\/github\.com\//.test(url)) return document.createTextNode(text);
+  const a = document.createElement("a");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.textContent = text;
+  return a;
+}
+
+function renderGithubStatus(status) {
+  githubStatusBody.innerHTML = "";
+  if (!status || !status.ok) {
+    githubStatusBody.appendChild(githubLine(t(`github.err.${(status && status.code) || "GH_FAILED"}`), true));
+    return;
+  }
+  githubStatusBody.appendChild(githubLine(status.branch ? t("github.branch", { branch: status.branch }) : t("github.detached")));
+  githubStatusBody.appendChild(
+    status.upstream && status.ahead !== null
+      ? githubLine(t("github.sync", { ahead: status.ahead, behind: status.behind, upstream: status.upstream }))
+      : githubLine(t("github.noUpstream"), true)
+  );
+  if (status.github) githubStatusBody.appendChild(githubLine(t("github.repo", { slug: status.github.slug })));
+
+  const side = status.githubSide || {};
+  if (!side.available) {
+    githubStatusBody.appendChild(githubLine(t(`github.err.${side.code || "GH_FAILED"}`), true));
+    return;
+  }
+  if (side.latestRun) {
+    const run = side.latestRun;
+    const state = run.status !== "completed" ? "pending" : run.conclusion === "success" ? "success" : "failure";
+    const line = document.createElement("div");
+    line.appendChild(githubLink(run.url, t("github.lastRun", { state: t(`github.checks.${state}`) })));
+    githubStatusBody.appendChild(line);
+  }
+  const prs = side.pullRequests || [];
+  githubStatusBody.appendChild(githubLine(prs.length ? t("github.openPrs", { n: prs.length }) : t("github.noPrs"), !prs.length));
+  if (prs.length) {
+    const list = document.createElement("ul");
+    list.className = "github-pr-list";
+    for (const pr of prs) {
+      const li = document.createElement("li");
+      li.appendChild(githubLink(pr.url, `#${pr.number} ${pr.title}`));
+      li.appendChild(document.createTextNode(` — ${pr.branch} · ${t(`github.checks.${pr.checks}`)}${pr.draft ? " · draft" : ""}`));
+      list.appendChild(li);
+    }
+    githubStatusBody.appendChild(list);
+  }
+}
+
+if (githubRefreshBtn) githubRefreshBtn.addEventListener("click", () => refreshGithubStatus({ refresh: true }));
 
 
 function formatDuration(ms) {
