@@ -3077,3 +3077,5 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .auth-gate-card p { margin: 0; color: #aeb6c4; }
 .auth-gate-card input { width: 100%; box-sizing: border-box; padding: 11px; border: 1px solid #3a4352; border-radius: 8px; background: #0f1115; color: inherit; font-family: "IBM Plex Mono", monospace; }
 .auth-gate-error { color: #ff8f8f !important; }
+
+.classic-history-review { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; background: var(--accent-subtle); padding: var(--space-2); border-radius: 8px; }

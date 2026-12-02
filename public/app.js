@@ -329,7 +329,10 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     const view = btn.dataset.view;
     setView(view);
     if (view === "team" || view === "tasks") refreshTeamState();
-    if (view === "history") refreshTeamHistory();
+    if (view === "history") {
+      refreshTeamHistory();
+      refreshClassicHistory();
+    }
     if (view === "timeline") initTimelineView();
     if (view === "templates") renderTemplatesGrid();
     if (view === "reports") loadReports();
@@ -659,6 +662,7 @@ function connect() {
         break;
       case "orchestration-status":
         handleOrchestrationStatus(msg);
+        if (["done", "failed", "stopped", "error"].includes(msg.status)) setTimeout(refreshClassicHistory, 300);
         break;
       case "review":
         reviewText.textContent = msg.text || t("runs.noMasterResponse");
@@ -2749,6 +2753,107 @@ function renderTeamHistory(history) {
     teamHistoryList.appendChild(row);
   }
 }
+
+// --- Historique des orchestrations classiques (lecture seule) --------------
+// Donnees reelles de GET /api/classic/history (orchestrator/classicHistory.js).
+// Tout le texte venant du serveur est insere via textContent, jamais en HTML.
+const classicHistorySection = document.getElementById("classicHistorySection");
+const classicHistoryList = document.getElementById("classicHistoryList");
+const classicHistoryDetail = document.getElementById("classicHistoryDetail");
+
+async function refreshClassicHistory() {
+  try {
+    const res = await fetch("/api/classic/history");
+    const data = await res.json();
+    if (data.ok) renderClassicHistory(data.history);
+  } catch (err) {
+    // Pas grave : le prochain affichage de la vue reessaiera.
+  }
+}
+
+function renderClassicHistory(history) {
+  classicHistorySection.hidden = !history.length;
+  classicHistoryList.innerHTML = "";
+  for (const entry of history) {
+    const row = document.createElement("div");
+    row.className = "team-history-row";
+    const status = document.createElement("span");
+    status.className = `team-history-cell team-history-status status-${entry.status}`;
+    status.textContent = statusLabel(entry.status);
+    const goal = document.createElement("span");
+    goal.className = "team-history-cell team-history-goal";
+    goal.textContent = entry.goal || t("history.noObjective");
+    goal.title = entry.goal || "";
+    const date = document.createElement("span");
+    date.className = "team-history-cell team-history-date";
+    date.textContent = new Date(entry.endedAt || entry.startedAt).toLocaleString(currentLocale());
+    const meta = document.createElement("span");
+    meta.className = "team-history-meta";
+    const duration = entry.endedAt ? Date.parse(entry.endedAt) - Date.parse(entry.startedAt) : null;
+    meta.textContent = [
+      t("history.classicRoles", { master: entry.master, slave: entry.slave }),
+      t("history.classicSubtasks", { done: entry.subtasksDone, total: entry.subtaskCount }),
+      duration !== null && duration >= 0 ? formatDuration(duration) : "—",
+    ].join(" · ");
+    row.append(status, goal, date, meta);
+    row.addEventListener("click", () => showClassicHistoryDetail(entry.id));
+    classicHistoryList.appendChild(row);
+  }
+}
+
+async function showClassicHistoryDetail(id) {
+  try {
+    const res = await fetch(`/api/classic/history/${encodeURIComponent(id)}`);
+    const data = await res.json();
+    if (!data.ok) {
+      showError(t("errors.historyDetailFailed"));
+      return;
+    }
+    renderClassicHistoryDetail(data.entry);
+  } catch (err) {
+    showError(t("errors.serverConnection"));
+  }
+}
+
+function renderClassicHistoryDetail(entry) {
+  classicHistoryDetail.innerHTML = "";
+  classicHistoryDetail.hidden = false;
+  const title = document.createElement("h4");
+  title.textContent = entry.goal || t("history.noObjective");
+  classicHistoryDetail.appendChild(title);
+  if (entry.projectRoot) {
+    const root = document.createElement("div");
+    root.className = "team-history-meta";
+    root.textContent = entry.projectRoot;
+    classicHistoryDetail.appendChild(root);
+  }
+  if (entry.error) {
+    const err = document.createElement("div");
+    err.className = "task-card-integration-message";
+    err.textContent = entry.error;
+    classicHistoryDetail.appendChild(err);
+  }
+  if (entry.subtasks && entry.subtasks.length) {
+    const list = document.createElement("ol");
+    for (const s of entry.subtasks) {
+      const li = document.createElement("li");
+      const who = s.assignee === "master" ? entry.master : entry.slave;
+      const files = s.files && s.files.length ? ` — ${s.files.join(", ")}` : "";
+      li.textContent = `[${statusLabel(s.status)}] (${who}) ${s.task}${files}`;
+      list.appendChild(li);
+    }
+    classicHistoryDetail.appendChild(list);
+  }
+  if (entry.review) {
+    const heading = document.createElement("h5");
+    heading.textContent = t("history.classicReview");
+    const pre = document.createElement("pre");
+    pre.className = "classic-history-review";
+    pre.textContent = entry.review;
+    classicHistoryDetail.append(heading, pre);
+  }
+}
+
 
 function formatDuration(ms) {
   const totalSeconds = Math.round(ms / 1000);

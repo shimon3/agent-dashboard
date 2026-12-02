@@ -640,6 +640,13 @@
         <div class="team-history-list" id="teamHistoryList"></div>
         <div class="team-history-detail" id="teamHistoryDetail" hidden></div>
       </section>
+      <!-- Historique des orchestrations classiques (maitre/esclave), persiste
+           cote serveur (orchestrator/classicHistory.js), lecture seule. -->
+      <section class="team-history panel-card" id="classicHistorySection" hidden>
+        <h3 data-i18n="history.classicTitle">Classic orchestrations</h3>
+        <div class="team-history-list" id="classicHistoryList"></div>
+        <div class="team-history-detail" id="classicHistoryDetail" hidden></div>
+      </section>
     </section>
 
     <!-- TIMELINE (HIST-V1D) — journal complet des evenements d'UN projet,
