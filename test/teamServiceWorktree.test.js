@@ -619,131 +619,108 @@ test("redemarrage : une tache 'working' avec worktree est reconciliee (failed+in
 // --- 14bis : P1.5D sous-etape 4 -- agent fantome apres redemarrage ----------
 // reconcileAfterRestart (taskManager.js) est pur : il ne recoit jamais les
 // agents et force la TACHE en "failed" sans jamais pouvoir toucher l'agent
-// qui l'executait. Reproduit le scenario reel de l'audit : A (working) crash
-// pendant qu'une AUTRE tache du run (B, via sa dependance C encore "ready",
-// jamais reellement dispatchee -- un seul slot "codex") est legitimement non
-// terminee -- le run ne conclut/n'escalade donc PAS, et seule une correction
-// DEDIEE dans teamService.js::init() peut nettoyer l'agent fantome.
+// qui l'executait. Scenario : deux taches codex independantes, un seul slot
+// codex. Celle que le dispatcher lance EN PREMIER (X, ordre non garanti --
+// voir cb16f07) reste "working" puis "crash" ; l'autre (Y) reste "ready",
+// jamais dispatchee. Apres redemarrage, Y garde le run "executing" : la
+// correction de l'agent de X ne doit donc JAMAIS dependre d'une escalade.
 
-function proposalThreeIndependentTasks() {
+function proposalTwoIndependentCodexTasks() {
   return JSON.stringify({
     complexity: "complex",
-    reason: "Trois taches pour reproduire precisement le scenario de l'audit P1.5D-4.",
+    reason: "Deux taches codex independantes pour le scenario P1.5D-4.",
     agents: [
       { id: "a1", role: "backend", provider: "codex" },
       { id: "a2", role: "backend", provider: "codex" },
-      { id: "a3", role: "backend", provider: "claude" },
     ],
     tasks: [
       { id: "tA", title: "A", assignedAgentId: "a1", dependencies: [], files: ["a.txt"], taskType: "create" },
       { id: "tC", title: "C", assignedAgentId: "a2", dependencies: [], files: ["c.txt"], taskType: "create" },
-      { id: "tB", title: "B", assignedAgentId: "a3", dependencies: ["tC"], files: ["b.txt"], taskType: "create" },
     ],
   });
 }
 
-test("P1.5D sous-etape 4 (test 1 -- reproduction) : agent fantome nettoye par la reconciliation ELLE-MEME, sans attendre une escalade", async () => {
-  const projectDir = tempGitProjectDir();
-  const proposal = proposalThreeIndependentTasks();
-  const hangA = deferred();
-  const hangC = deferred();
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    () => hangA.promise, // A : reste "working" -- simule le crash
-    () => hangC.promise, // C : ne doit normalement jamais etre appelee avant le crash (file codex pleine avec A)
-  ]);
-  const stateFile = tempStateFile();
-  const worktreesRoot = tempWorktreesRoot();
+// Lance le run, attend qu'UNE des deux taches soit "working" (jamais une
+// hypothese sur laquelle), et renvoie { X, Y } par titre.
+async function startAndCrashFirstDispatched({ projectDir, stateFile, worktreesRoot }) {
+  const proposal = proposalTwoIndependentCodexTasks();
+  const hang = deferred();
+  let initialDone = false;
+  const runOnce = async () => {
+    if (!initialDone) {
+      initialDone = true;
+      return { code: 0, output: proposal };
+    }
+    return hang.promise; // ne se termine jamais : simule le crash
+  };
   const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
-
   const byTitle = (title) => service.getState().tasks.find((t) => t.title === title);
-  const agentForTitle = (title) => {
-    const t = byTitle(title);
-    return service.getState().agents.find((a) => a.id === t.assignedAgentId);
-  };
-  await waitForCondition(() => byTitle("A")?.status === "working", { description: "A demarree avant redemarrage" });
-  assert.equal(byTitle("C").status, "ready", "C doit etre promue 'ready' par scheduleReadyTasks mais jamais reellement dispatchee (un seul slot codex, occupe par A)");
-  assert.equal(byTitle("B").status, "pending", "B reste 'pending' : sa dependance C n'est ni 'completed' ni 'failed' (non-satisfaite, pas insatisfiable)");
-  assert.equal(agentForTitle("A").status, "working");
-  assert.equal(agentForTitle("A").currentTaskId, byTitle("A").id);
+  await waitForCondition(() => ["A", "C"].some((title) => byTitle(title)?.status === "working"), { description: "une tache codex demarree avant redemarrage" });
+  const X = byTitle("A").status === "working" ? "A" : "C";
+  const Y = X === "A" ? "C" : "A";
+  assert.equal(byTitle(Y).status, "ready", "l'autre tache est promue 'ready' mais jamais dispatchee (un seul slot codex)");
+  const agentX = service.getState().agents.find((a) => a.id === byTitle(X).assignedAgentId);
+  assert.equal(agentX.status, "working");
+  assert.equal(agentX.currentTaskId, byTitle(X).id);
+  return { X, Y };
+}
+
+test("P1.5D sous-etape 4 (test 1 -- reproduction) : agent fantome nettoye par la reconciliation ELLE-MEME, sans attendre une escalade", async () => {
+  const projectDir = tempGitProjectDir();
+  const stateFile = tempStateFile();
+  const worktreesRoot = tempWorktreesRoot();
+  const { X, Y } = await startAndCrashFirstDispatched({ projectDir, stateFile, worktreesRoot });
 
   // "Redemarrage" : nouvelle instance sur le MEME stateFile.
   const service2 = createTeamService(baseDeps({ projectDir, runOnce: makeQueuedRunOnce([]), stateFile, worktreesRoot }));
   service2.init();
-
   const byTitle2 = (title) => service2.getState().tasks.find((t) => t.title === title);
-  const agentForTitle2 = (title) => {
-    const t = byTitle2(title);
-    return service2.getState().agents.find((a) => a.id === t.assignedAgentId);
-  };
+  const agentForTitle2 = (title) => service2.getState().agents.find((a) => a.id === byTitle2(title).assignedAgentId);
 
-  assert.equal(byTitle2("A").status, "failed");
-  assert.equal(byTitle2("B").status, "pending");
-  assert.equal(byTitle2("C").status, "ready");
-  // Le point central de la reproduction : le run reste "executing" (C/B
-  // encore non termines) -- la correction de l'agent ne doit donc JAMAIS
-  // dependre d'une escalade qui n'a pas lieu.
-  assert.equal(service2.getState().run.status, "executing");
+  assert.equal(byTitle2(X).status, "failed");
+  assert.equal(byTitle2(Y).status, "ready");
+  assert.equal(service2.getState().run.status, "executing", "Y encore 'ready' : le run ne conclut ni n'escalade");
 
-  const agentA = agentForTitle2("A");
-  assert.equal(agentA.status, "error", "nettoye par la reconciliation elle-meme, pas par une escalade ulterieure qui n'a pas lieu ici");
-  assert.equal(agentA.currentTaskId, null);
-
-  // Agents NON concernes par cette tache : jamais touches par le correctif.
-  // C.currentTaskId n'a jamais ete pose (jamais reellement dispatchee, donc
-  // jamais passee par executeTask) : agent2 reste a son defaut "idle".
-  assert.equal(agentForTitle2("C").status, "idle");
-  assert.equal(agentForTitle2("C").currentTaskId, null);
-  assert.equal(agentForTitle2("B").status, "idle");
-  assert.equal(agentForTitle2("B").currentTaskId, null);
+  const agentX = agentForTitle2(X);
+  assert.equal(agentX.status, "error", "nettoye par la reconciliation elle-meme, pas par une escalade qui n'a pas lieu ici");
+  assert.equal(agentX.currentTaskId, null);
+  // Agent NON concerne : jamais touche par le correctif.
+  assert.equal(agentForTitle2(Y).status, "idle");
+  assert.equal(agentForTitle2(Y).currentTaskId, null);
 });
 
-test("P1.5D sous-etape 4 (test 2 -- retry) : apres la reconciliation, retryTask(A) reutilise l'agent normalement, aucune regression du cycle normal", async () => {
+test("P1.5D sous-etape 4 (test 2 -- retry) : apres la reconciliation, retryTask(X) reutilise l'agent normalement, aucune regression du cycle normal", async () => {
   const projectDir = tempGitProjectDir();
-  const proposal = proposalThreeIndependentTasks();
-  const hangA = deferred();
-  const hangC = deferred();
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    () => hangA.promise,
-    () => hangC.promise,
-  ]);
   const stateFile = tempStateFile();
   const worktreesRoot = tempWorktreesRoot();
-  const service = createTeamService(baseDeps({ projectDir, runOnce, stateFile, worktreesRoot }));
-  const p = await service.analyze({ goal: "objectif" });
-  service.start({ proposalId: p.proposalId });
-  const byTitle = (title) => service.getState().tasks.find((t) => t.title === title);
-  await waitForCondition(() => byTitle("A")?.status === "working", { description: "A demarree avant redemarrage" });
+  const { X } = await startAndCrashFirstDispatched({ projectDir, stateFile, worktreesRoot });
 
-  const retryRunOnce = makeQueuedRunOnce([
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "a.txt"), "contenu retry", "utf8");
-      return { code: 0, output: "ok" };
-    },
-  ]);
+  // runOnce route PAR TITRE : retryTask peut aussi laisser le dispatcher
+  // lancer Y, dans un ordre non garanti -- chaque tache ecrit son fichier.
+  const retryRunOnce = async (provider, prompt, tools, continueSession, options) => {
+    const title = ["A", "C"].find((candidate) => prompt.includes(`) : ${candidate}.`));
+    if (!title) throw new Error("runOnce : tache non identifiable");
+    fs.writeFileSync(path.join(options.cwd, title === "A" ? "a.txt" : "c.txt"), `contenu ${title}`, "utf8");
+    return { code: 0, output: "ok" };
+  };
   const service2 = createTeamService(baseDeps({ projectDir, runOnce: retryRunOnce, stateFile, worktreesRoot }));
   service2.init();
   const byTitle2 = (title) => service2.getState().tasks.find((t) => t.title === title);
-  const agentForTitle2 = (title) => {
-    const t = byTitle2(title);
-    return service2.getState().agents.find((a) => a.id === t.assignedAgentId);
-  };
-  assert.equal(byTitle2("A").status, "failed");
-  assert.equal(agentForTitle2("A").status, "error");
-  assert.equal(agentForTitle2("A").currentTaskId, null);
+  const agentForTitle2 = (title) => service2.getState().agents.find((a) => a.id === byTitle2(title).assignedAgentId);
+  assert.equal(byTitle2(X).status, "failed");
+  assert.equal(agentForTitle2(X).status, "error");
+  assert.equal(agentForTitle2(X).currentTaskId, null);
 
-  const retried = service2.retryTask({ taskId: byTitle2("A").id });
+  const retried = service2.retryTask({ taskId: byTitle2(X).id });
   assert.equal(retried.retried, true);
-  await waitForCondition(() => byTitle2("A")?.status === "completed", { description: "A completee apres retry" });
+  await waitForCondition(() => byTitle2(X)?.status === "completed", { description: "X completee apres retry" });
 
-  const finalAgentA = agentForTitle2("A");
-  assert.equal(byTitle2("A").status, "completed", "le cycle normal fonctionne sans aucune regression apres ce correctif");
-  assert.equal(finalAgentA.status, "idle");
-  assert.equal(finalAgentA.currentTaskId, null, "currentTaskId correctement reattribue PENDANT l'execution puis vide a la completion, comme le cycle normal");
-  assert.ok(fs.existsSync(path.join(byTitle2("A").worktreePath, "a.txt")));
+  const finalAgentX = agentForTitle2(X);
+  assert.equal(finalAgentX.status, "idle", "le cycle normal fonctionne sans regression apres ce correctif");
+  assert.equal(finalAgentX.currentTaskId, null);
+  assert.ok(fs.existsSync(path.join(byTitle2(X).worktreePath, X === "A" ? "a.txt" : "c.txt")));
 });
 
 // --- 15 : STOP ALL conserve le worktree -------------------------------------
