@@ -760,6 +760,52 @@ test("inspectTaskWorktreeGitState : cherry-pick DEJA EN COURS dans le worktree -
 
 // --- commitWorktreeChanges ----------------------------------------------------
 
+// Bug reel 2026-12-02 : depot utilisateur SANS identite Git locale.
+// runSecureGit neutralise la config globale -> "Author identity unknown" au
+// commit d'integration. Le commit ET le cherry-pick doivent desormais
+// reussir avec une identite injectee (globale de l'utilisateur ou repli).
+test("depot SANS identite locale : commitWorktreeChanges puis cherryPickIntoMain reussissent (identite injectee)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-noident-repo-"));
+  git(["config", "--unset", "user.name"], projectDir);
+  git(["config", "--unset", "user.email"], projectDir);
+  assert.notEqual(git(["config", "--local", "--get", "user.email"], projectDir).code, 0, "pre-condition : aucune identite locale");
+
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "hello.txt"), "Bonjour", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(commit.ok, true, JSON.stringify(commit));
+  const author = git(["log", "-1", "--format=%an <%ae>", commit.commitSha], projectDir).stdout;
+  assert.match(author, /^.+ <.+@.+>$/, "auteur renseigne");
+
+  const pick = await worktreeService.cherryPickIntoMain({ projectDir, commitSha: commit.commitSha });
+  assert.equal(pick.ok, true, JSON.stringify(pick));
+  assert.equal(fs.readFileSync(path.join(projectDir, "hello.txt"), "utf8"), "Bonjour");
+  assert.notEqual(git(["config", "--local", "--get", "user.email"], projectDir).code, 0, "aucune config du depot n'est modifiee");
+});
+
+test("depot AVEC identite locale : elle est conservee (aucune identite injectee)", async (t) => {
+  const projectDir = initRepoWithCommit(tempDir("wt-localident-repo-"));
+  const wt = await makeTaskWorktree(projectDir, t);
+  fs.writeFileSync(path.join(wt.worktreePath, "x.txt"), "x", "utf8");
+  const commit = await worktreeService.commitWorktreeChanges({
+    projectDir,
+    worktreePath: wt.worktreePath,
+    branchName: wt.branchName,
+    baseCommit: wt.baseCommit,
+    taskId: crypto.randomUUID(),
+    worktreesRoot: t.worktreesRoot,
+  });
+  assert.equal(commit.ok, true);
+  assert.equal(git(["log", "-1", "--format=%an <%ae>", commit.commitSha], projectDir).stdout, "Test <test@example.com>");
+});
+
 test("commitWorktreeChanges : cree un commit reel, SHA verifie par Git, contenu exact, worktree clean ensuite", async (t) => {
   const projectDir = initRepoWithCommit(tempDir("wt-c1-repo-"));
   const wt = await makeTaskWorktree(projectDir, t);

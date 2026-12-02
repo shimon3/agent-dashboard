@@ -145,4 +145,75 @@ function runSecureGit(args, {
   });
 }
 
-module.exports = { DEFAULT_TIMEOUT_MS, BLOCKED_ENV_NAMES, buildSecureGitEnv, getTrustedHooksPath, safetyArguments, runSecureGit };
+// Identite Git (user.name/user.email) pour les commits faits par le
+// dashboard. runSecureGit remplace volontairement la config globale par un
+// fichier vide (aucun hook/filtre/alias global ne doit s'appliquer) : un
+// depot SANS identite locale ne peut alors plus committer ("Author identity
+// unknown"). On relit donc UNIQUEMENT ces deux cles de la config globale
+// reelle de l'utilisateur, en lecture seule : `git config --global --get`
+// n'execute aucun hook, filtre ni programme externe. Valeur rejetee si elle
+// contient un caractere de controle. Repli : identite neutre du dashboard.
+const FALLBACK_IDENTITY = Object.freeze({ name: "Agent Dashboard", email: "agent-dashboard@localhost", source: "fallback" });
+let cachedGlobalIdentity;
+
+function isSafeIdentityValue(value) {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 200 && !/[\u0000-\u001f\u007f<>]/.test(value);
+}
+
+function readGlobalConfigValue(key, { parentEnv, spawnImpl, resolveExecutable, timeoutMs }) {
+  return new Promise((resolve) => {
+    const env = { ...parentEnv };
+    for (const name of Object.keys(env)) {
+      if (BLOCKED_ENV_NAMES.has(name) || /^GIT_CONFIG_(KEY|VALUE)_/i.test(name)) delete env[name];
+    }
+    env.GIT_CONFIG_NOSYSTEM = "1";
+    env.GIT_TERMINAL_PROMPT = "0";
+    const gitPath = resolveExecutable("git", { env, pathEnv: env.PATH });
+    if (!gitPath || !path.isAbsolute(gitPath)) return resolve(null);
+    let child;
+    try {
+      child = spawnImpl(gitPath, ["config", "--global", "--get", key], { env, cwd: os.tmpdir(), stdio: ["ignore", "pipe", "ignore"], shell: false });
+    } catch {
+      return resolve(null);
+    }
+    let out = "";
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve(null);
+    }, timeoutMs);
+    child.stdout?.on("data", (data) => { out += data.toString("utf8"); });
+    child.on("error", () => { clearTimeout(timer); resolve(null); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const value = out.replace(/\r?\n$/, "");
+      resolve(code === 0 && isSafeIdentityValue(value) ? value : null);
+    });
+  });
+}
+
+async function readUserGlobalIdentity({
+  parentEnv,
+  spawnImpl = spawn,
+  resolveExecutable = resolveTrustedExecutable,
+  timeoutMs = 10000,
+} = {}) {
+  const useCache = parentEnv === undefined;
+  if (useCache && cachedGlobalIdentity) return cachedGlobalIdentity;
+  const opts = { parentEnv: parentEnv || process.env, spawnImpl, resolveExecutable, timeoutMs };
+  const [name, email] = await Promise.all([readGlobalConfigValue("user.name", opts), readGlobalConfigValue("user.email", opts)]);
+  const identity = name && email ? Object.freeze({ name, email, source: "global" }) : FALLBACK_IDENTITY;
+  if (useCache) cachedGlobalIdentity = identity;
+  return identity;
+}
+
+module.exports = {
+  DEFAULT_TIMEOUT_MS,
+  BLOCKED_ENV_NAMES,
+  FALLBACK_IDENTITY,
+  buildSecureGitEnv,
+  getTrustedHooksPath,
+  safetyArguments,
+  runSecureGit,
+  readUserGlobalIdentity,
+  isSafeIdentityValue,
+};

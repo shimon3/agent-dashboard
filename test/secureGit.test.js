@@ -183,3 +183,46 @@ test("Git operation has no insecure retry after a controlled failure", async () 
   assert.ok(captured.some((arg) => arg.startsWith("core.hooksPath=")));
   assert.ok(captured.includes("core.fsmonitor=false"));
 });
+
+// --- Identite Git pour les commits du dashboard (bug 2026-12-02) -----------
+const { readUserGlobalIdentity, isSafeIdentityValue, FALLBACK_IDENTITY } = require("../orchestrator/secureGit");
+
+function tempHomeWithGitconfig(content) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "secure-git-home-"));
+  if (content !== null) fs.writeFileSync(path.join(home, ".gitconfig"), content, "utf8");
+  return home;
+}
+
+function envWithHome(home) {
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  delete env.XDG_CONFIG_HOME;
+  return env;
+}
+
+test("readUserGlobalIdentity : lit user.name/user.email de la config globale reelle (lecture seule)", async () => {
+  const home = tempHomeWithGitconfig("[user]\n\tname = Alice Test\n\temail = alice@example.com\n");
+  const identity = await readUserGlobalIdentity({ parentEnv: envWithHome(home) });
+  assert.deepEqual({ ...identity }, { name: "Alice Test", email: "alice@example.com", source: "global" });
+});
+
+test("readUserGlobalIdentity : aucune identite globale -> repli neutre du dashboard", async () => {
+  const home = tempHomeWithGitconfig(null);
+  const identity = await readUserGlobalIdentity({ parentEnv: envWithHome(home) });
+  assert.equal(identity, FALLBACK_IDENTITY);
+});
+
+test("readUserGlobalIdentity : GIT_CONFIG_GLOBAL du parent ignore (jamais une config imposee par l'environnement)", async () => {
+  const home = tempHomeWithGitconfig("[user]\n\tname = Vrai\n\temail = vrai@example.com\n");
+  const hostile = path.join(home, "hostile.gitconfig");
+  fs.writeFileSync(hostile, "[user]\n\tname = Hostile\n\temail = hostile@example.com\n", "utf8");
+  const identity = await readUserGlobalIdentity({ parentEnv: { ...envWithHome(home), GIT_CONFIG_GLOBAL: hostile } });
+  assert.equal(identity.email, "vrai@example.com");
+});
+
+test("isSafeIdentityValue : refuse vide, caracteres de controle et chevrons", () => {
+  assert.equal(isSafeIdentityValue("Alice"), true);
+  assert.equal(isSafeIdentityValue(""), false);
+  assert.equal(isSafeIdentityValue("a\nb"), false);
+  assert.equal(isSafeIdentityValue("a <b>"), false);
+  assert.equal(isSafeIdentityValue("x".repeat(201)), false);
+});

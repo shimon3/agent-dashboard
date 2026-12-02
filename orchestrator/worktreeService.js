@@ -25,7 +25,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { runSecureGit } = require("./secureGit");
+const { runSecureGit, readUserGlobalIdentity } = require("./secureGit");
 const { inspectGitExecutionAttributes } = require("./gitAttributeGuard");
 
 function guardFailure(guard) {
@@ -83,6 +83,25 @@ function isValidBranchName(name) {
 
 function runGit(args, { cwd, input } = {}) {
   return runSecureGit(args, { cwd, input });
+}
+
+// Identite pour les commandes qui CREENT un commit (commit, cherry-pick).
+// runSecureGit neutralise la config globale : sans identite LOCALE au depot,
+// Git refuse de committer ("Author identity unknown"). Priorite :
+//  1. identite locale du depot (lue via la config visible en environnement
+//     securise = depot/worktree uniquement) : rien n'est injecte ;
+//  2. identite globale reelle de l'utilisateur (lecture seule, voir
+//     secureGit.readUserGlobalIdentity) ;
+//  3. identite neutre "Agent Dashboard".
+// Injectee via `-c user.name=... -c user.email=...` (portee : CETTE commande).
+async function commitIdentityArgs(cwd, { readIdentity = readUserGlobalIdentity } = {}) {
+  const [nameRes, emailRes] = await Promise.all([
+    runGit(["config", "--get", "user.name"], { cwd }),
+    runGit(["config", "--get", "user.email"], { cwd }),
+  ]);
+  if (nameRes.code === 0 && nameRes.stdout && emailRes.code === 0 && emailRes.stdout) return [];
+  const identity = await readIdentity();
+  return ["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`];
 }
 
 // --- Inspection (jamais de mutation) ----------------------------------------
@@ -825,7 +844,8 @@ async function commitWorktreeChanges({ projectDir, worktreePath, branchName, bas
   if (addRes.code !== 0) return { ok: false, code: "GIT_ADD_FAILED", message: addRes.stderr || addRes.stdout };
 
   const message = `Agent Dashboard task ${shortId(taskId)}`;
-  const commitRes = await runGit(["commit", "-m", message], { cwd: inspection.worktreePath });
+  const identityArgs = await commitIdentityArgs(inspection.worktreePath);
+  const commitRes = await runGit([...identityArgs, "commit", "-m", message], { cwd: inspection.worktreePath });
   if (commitRes.code !== 0) return { ok: false, code: "GIT_COMMIT_FAILED", message: commitRes.stderr || commitRes.stdout };
 
   // SHA reel RELU via Git (jamais parse depuis la sortie texte de "commit",
@@ -887,7 +907,8 @@ async function cherryPickIntoMain({ projectDir, commitSha, expectedBranch }) {
   const targetGuard = await inspectGitExecutionAttributes({ projectDir });
   if (!targetGuard.safe) return guardFailure(targetGuard);
 
-  const res = await runGit(["cherry-pick", "-x", commitSha], { cwd: projectDir });
+  const identityArgs = await commitIdentityArgs(projectDir);
+  const res = await runGit([...identityArgs, "cherry-pick", "-x", commitSha], { cwd: projectDir });
   if (res.code !== 0) {
     const gitDirRes = await runGit(["rev-parse", "--git-dir"], { cwd: projectDir });
     const gitDir = gitDirRes.code === 0 ? path.resolve(projectDir, gitDirRes.stdout) : null;
