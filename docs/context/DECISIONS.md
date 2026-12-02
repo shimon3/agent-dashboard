@@ -24,13 +24,13 @@ Décisions architecturales réellement confirmées par le code et son historique
 
 ---
 
-### Un worktree n'est jamais supprimé automatiquement
+### Un worktree n'est supprimé automatiquement qu'après intégration vérifiée d'un run réussi
 
-**Decision:** `removeWorktree` existe (`orchestrator/worktreeService.js`) mais n'est appelé **nulle part** dans `teamService.js` — ni sur échec, ni sur STOP ALL, ni sur redémarrage, ni après une intégration réussie.
+**Decision (2026-12-02, remplace "jamais supprimé automatiquement") :** à la fin d'un run Équipe `done`, `teamService.cleanupIntegratedWorktrees` supprime le DOSSIER de chaque worktree dont au moins une tâche est `integrated` et aucune tâche n'a un autre statut d'intégration que `integrated`/`none`. Passe par `worktreeService.removeWorktree` (confinement, worktree enregistré, garde d'attributs, `git worktree remove` **sans `--force`**). La branche est **conservée**. Runs `failed`/`stopped`/revue humaine : jamais nettoyés. Actif en production via `server.js` ; `AGENT_DASHBOARD_KEEP_WORKTREES=1` le désactive ; désactivé par défaut dans les deps de `createTeamService` (tests).
 
-**Reason:** Un worktree contient potentiellement du travail non récupérable si supprimé à tort. Tant qu'aucune politique de nettoyage fiable n'est conçue, la prudence l'emporte sur l'hygiène disque.
+**Reason:** le contenu d'un worktree intégré est déjà dans le dépôt principal ET sur sa branche ; Git refuse de supprimer un worktree contenant des modifications non commitées. Aucun travail ne peut donc être perdu, et l'accumulation disque sous `~/.agent-dashboard/worktrees/` cesse pour le cas nominal.
 
-**Status:** accepted, temporaire — voir [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md)/[`ROADMAP.md`](./ROADMAP.md) (nettoyage automatique = idée P1.5D, non conçue).
+**Status:** accepted.
 
 ---
 

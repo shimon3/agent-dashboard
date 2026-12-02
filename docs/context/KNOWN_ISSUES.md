@@ -74,7 +74,7 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 ## ISSUE-003 — `templates.js::buildAnalyzeGoal` est testé mais dupliqué côté frontend au lieu d'être appelé
 
-**Status:** OPEN — confirmé et reproduit à nouveau (re-vérifié par grep/lecture directe), duplication **délibérée et documentée dans le code**, pas un oversight — incohérence mineure, sans impact fonctionnel connu aujourd'hui.
+**Status:** CLOSED (2026-12-02) — duplication conservée (script navigateur sans `require()`), mais désormais vérifiée mécaniquement par `test/templatesFrontendParity.test.js`, qui extrait `composeTemplateGoal` de `public/app.js` et la compare à `buildAnalyzeGoal` pour chaque template : toute divergence future casse le test.
 **Severity:** Low
 
 **Description:** `orchestrator/templates.js::buildAnalyzeGoal(templateId, goal)` compose le texte d'objectif enrichi envoyé à `/api/team/analyze` quand un template est utilisé, et est couvert par `test/templates.test.js`. Mais **aucune route de `server.js` ne l'appelle** — le frontend (`public/app.js`, fonction `composeTemplateGoal`, ligne 3286) réimplémente indépendamment exactement la même composition de chaîne côté client, puis appelle `/api/team/analyze` avec le texte déjà composé. Le commentaire juste au-dessus de `composeTemplateGoal` (`app.js`, lignes 3280-3285) **explique lui-même** cette duplication : `public/app.js` est un script navigateur sans accès à `require()`, donc la logique de `orchestrator/templates.js` ne peut pas y être partagée telle quelle — la duplication est un choix assumé par l'auteur original, pas une omission.
@@ -91,7 +91,7 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 ## ISSUE-004 — `orchestrator/sessionIds.js` est construit et testé mais jamais câblé
 
-**Status:** OPEN — dette technique connue, documentée dans le code source lui-même
+**Status:** OPEN (mis à jour 2026-12-02) — `sessionIds.js` est désormais importé (`server.js`, `teamService.js`) pour la reprise **vérifiée** d'une conversation (Historique des conversations, Étape 2). La reprise de session **par agent** dans le mode Équipe reste non câblée, volontairement, tant que son gain n'est pas mesuré.
 **Severity:** Low (fonctionnalité d'optimisation, pas de correction)
 
 **Description:** Module complet (`detectCapabilities`, `issueClaudeSessionId`, `discoverCodexSessionId`) et testé (`test/sessionIds.test.js`, 12 tests) pour permettre une reprise de session CLI **par agent** (plutôt que le simple booléen `continueSession` actuellement utilisé, qui enchaîne sur la dernière session connue **par dossier de projet**, pas par agent). `teamService.js` ne l'importe ni ne l'appelle nulle part — un commentaire dans `teamService.js` (`buildTaskPrompt`, ~ligne 1339) le reconnaît explicitement comme "DETTE P1" dont l'intérêt réel n'a pas encore été mesuré.
@@ -355,8 +355,8 @@ Chacun explicitement analysé et classé pendant les revues finales/post-correct
 
 ## Limitations connues (pas des bugs — des choix ou des lacunes assumées)
 
-- **Aucun nettoyage automatique des worktrees** — accumulent sous `~/.agent-dashboard/worktrees/` indéfiniment (décision assumée, voir [`DECISIONS.md`](./DECISIONS.md)).
-- **Pas de vérification Git réelle au redémarrage** pour un run interrompu en pleine intégration (`integrating`) — toujours marqué `interrupted` et escaladé, jamais une tentative de déterminer si le cherry-pick a réellement abouti avant le crash. Conservateur par construction, pas une lacune de conception mais un choix P1.5C2 délibéré (P1.5D pourrait l'améliorer, non commencé).
-- **Pas d'`expectedBranch` explicite** suivi pour un run — `inspectMainIntegrationState`/`cherryPickIntoMain` sont appelés sans ce paramètre optionnel, donc un dépôt principal sur la "mauvaise branche" n'a pas de code d'erreur dédié (il est néanmoins bloqué comme tout autre état incohérent — juste sans diagnostic précis).
+- **Nettoyage des worktrees limité aux runs `done` entièrement intégrés** (depuis 2026-12-02) — les worktrees de runs `failed`/`stopped`/en revue humaine, ou antérieurs à cette fonctionnalité, s'accumulent toujours sous `~/.agent-dashboard/worktrees/` (voir [`DECISIONS.md`](./DECISIONS.md)).
+- ~~Pas de vérification Git réelle au redémarrage~~ — **résolu par P1.5D sous-étape 3** (`inspectIntegrationRecovery`) : une intégration interrompue dont le cherry-pick est prouvé abouti n'est plus escaladée.
+- ~~Pas d'`expectedBranch` explicite~~ — **résolu par P1.5D sous-étape 2**, diagnostic lisible (`expectedBranch`/`actualBranch`) depuis 2026-12-02.
 - **Une seule orchestration Classic à la fois** — documenté dans le README racine, limite MVP assumée.
 - **Aucune authentification sur le dashboard lui-même** — voir [`SECURITY.md`](./SECURITY.md), prévu pour un usage local uniquement.
