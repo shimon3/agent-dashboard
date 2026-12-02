@@ -107,11 +107,16 @@ Si une sous-tache echoue (code de sortie non nul), l'orchestration s'arrete et l
 - Le flag `--allowedTools` de Claude Code est fixe (`Read` pour le maitre, `Read,Write,Edit,Bash` pour l'esclave) — ajustable dans `server.js` (`AGENT_COMMANDS` et les appels a `runOnce`).
 - Pas d'authentification sur le dashboard lui-meme : il est prevu pour tourner en local (`localhost`), ne l'expose pas directement sur internet.
 
+## Historique et nettoyage (nouveau)
+
+- **Historique des orchestrations classiques** : chaque orchestration maitre/esclave (plan, statut de chaque sous-tache, compte-rendu du maitre, erreur eventuelle) est enregistree dans `~/.agent-dashboard/classic-history.json` (100 dernieres) et visible dans la vue **Historique**, meme apres un redemarrage.
+- **Nettoyage automatique des worktrees** (mode Equipe) : quand un run se termine avec succes, les worktrees dont le travail est deja integre dans ton depot sont supprimes (`git worktree remove`, jamais force : un worktree contenant du travail non commite est garde). Les branches sont conservees. Pour desactiver : variable d'environnement `AGENT_DASHBOARD_KEEP_WORKTREES=1`. Pour les anciens runs, un bouton "Nettoyer les worktrees integres" est disponible dans le detail du run (vue Historique).
+- **Integration Git visible** : chaque carte du Task Board affiche l'etat d'integration de la tache (a integrer, integree, conflit, echec) et le message d'erreur, par exemple quand ton depot est sur la mauvaise branche.
+
 ## Pour aller plus loin
 
 - Boucle adaptative : faire relire chaque resultat de sous-tache par le maitre avant de lancer la suivante, pour qu'il ajuste le plan en cours de route.
 - Verrou de fichiers partage si un jour plusieurs sous-taches tournent en parallele.
-- Historique persistant des orchestrations (actuellement en memoire, perdu au redemarrage).
 
 ## Application Windows (Electron)
 
