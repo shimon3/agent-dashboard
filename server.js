@@ -25,6 +25,8 @@ const sessionIds = require("./orchestrator/sessionIds");
 const workspaceService = require("./orchestrator/workspaceService");
 const templatesCatalog = require("./orchestrator/templates");
 const { createReportService } = require("./orchestrator/reportService");
+const { createTeamStopHandler } = require("./orchestrator/teamStopResponse");
+const codexSandboxAudit = require("./orchestrator/codexSandboxAudit");
 const worktreeService = require("./orchestrator/worktreeService");
 const projectContext = require("./orchestrator/projectContext");
 const { createLocalAuth, safeAuthEvent, SESSION_COOKIE } = require("./orchestrator/localAuth");
@@ -33,6 +35,9 @@ const { resolveProviderCapabilities } = require("./orchestrator/agentModel");
 const processTree = require("./orchestrator/processTree");
 const { createExecutionOwnershipController } = require("./orchestrator/executionOwnership");
 const vmRunnerBridge = require("./orchestrator/vmRunnerBridge");
+const { createExecutionBackend } = require("./orchestrator/executionBackend");
+const shutdownDiagnostics = require("./orchestrator/shutdownDiagnostics");
+const { createClassicHistory } = require("./orchestrator/classicHistory");
 
 // Persiste le token Claude recupere via la connexion in-app, pour qu'il
 // survive a un redemarrage de l'application (sinon il faudrait se reconnecter
@@ -194,6 +199,8 @@ if (workspaceState.activeProjectPath) {
 }
 let watcher = null;
 let orchestration = null; // { master, slave, goal, subtasks, currentIndex, status }
+const classicHistory = createClassicHistory();
+let activeClassicRecorder = null;
 
 // Toute route qui utilise un "agent" venu de la requete (req.body.agent,
 // req.params.agent) comme cle d'objet (agentControl[agent], chatHistory[agent]...)
@@ -304,6 +311,15 @@ const currentChild = { claude: null, codex: null };
 const stopRequested = { claude: false, codex: false };
 
 function broadcast(msg) {
+  // Historique classique : observe les evenements de l'orchestration en
+  // cours (voir orchestrator/classicHistory.js), jamais bloquant.
+  if (activeClassicRecorder) {
+    try {
+      activeClassicRecorder.observe(msg);
+    } catch {
+      /* l'historique ne doit jamais casser la diffusion */
+    }
+  }
   const payload = JSON.stringify(msg);
   wss.clients.forEach((client) => {
     if (client.readyState === 1) client.send(payload);
@@ -437,6 +453,15 @@ function getVmExchangeDir() {
     : "";
 }
 
+const executionBackend = createExecutionBackend({
+  // Cette frontiere prepare la selection future sans modifier les appels
+  // runOnce existants : en l'absence de backend demande, le meme runOnce
+  // local recoit exactement les memes champs.
+  executeLocal: ({ provider, prompt, tools, continueSession, options }) =>
+    runOnce(provider, prompt, tools, continueSession, options),
+  getVmExchangeDir,
+});
+
 function vmBridgeStatus(code) {
   if (code === "INVALID_JOB_ID" || code === "INVALID_JOB_INPUT") return 400;
   if (code === "JOB_INPUT_TOO_LARGE") return 413;
@@ -451,6 +476,39 @@ function vmBridgeStatus(code) {
     code === "OUTBOX_NOT_FOUND"
   ) return 503;
   return 500;
+}
+
+function vmExecutionStatus(code) {
+  if (code === "VM_CODEX_NOT_SUPPORTED") return 501;
+  if (code === "VM_RESULT_TIMEOUT" || code === "VM_EXECUTION_TIMEOUT") return 504;
+  if (code === "VM_PROJECT_CONTEXT_UNAVAILABLE") return 422;
+  if (
+    code === "INVALID_VM_PROVIDER" ||
+    code === "INVALID_VM_PROMPT" ||
+    code === "INVALID_VM_TIMEOUT" ||
+    code === "INVALID_VM_POLL_INTERVAL" ||
+    code === "INVALID_JOB_ID"
+  ) return 400;
+  if (code === "JOB_INPUT_TOO_LARGE" || code === "RESULT_TOO_LARGE") return 413;
+  if (code === "JOB_ALREADY_EXISTS") return 409;
+  if (
+    code === "VM_RUNNER_NOT_CONFIGURED" ||
+    code === "INVALID_EXCHANGE_DIR" ||
+    code === "EXCHANGE_DIR_NOT_ABSOLUTE" ||
+    code === "EXCHANGE_DIR_NOT_FOUND" ||
+    code === "EXCHANGE_DIR_NOT_DIRECTORY" ||
+    code === "INBOX_NOT_FOUND" ||
+    code === "OUTBOX_NOT_FOUND"
+  ) return 503;
+  return 502;
+}
+
+function publicVmExecutionResult(result) {
+  const response = { ok: result.ok === true };
+  for (const key of ["code", "status", "jobId", "mode", "rc", "output", "timeoutMs"]) {
+    if (result[key] !== undefined) response[key] = result[key];
+  }
+  return response;
 }
 
 app.post("/api/vm/jobs", (req, res) => {
@@ -501,6 +559,27 @@ app.get("/api/vm/jobs/:jobId/result", (req, res) => {
     jobId: result.jobId,
     content: result.content,
   });
+});
+
+// Probe Claude non mutatif. Le serveur choisit le jobId, le prompt fixe, le
+// wire protocol et le polling borne. Cette route ne prend aucun cwd/projet et
+// ne peut donc pas etre detournee pour executer une tache de code dans la VM.
+app.post("/api/vm/execution-probe", async (req, res) => {
+  try {
+    const provider = req.body && req.body.provider;
+    const jobId = `probe-${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}`;
+    const result = await executionBackend.execute({
+      backend: "vm",
+      provider,
+      jobId,
+      prompt: "Reply exactly: UI_CLAUDE_VM_OK",
+    });
+    const body = publicVmExecutionResult(result);
+
+    return res.status(result.ok ? 200 : vmExecutionStatus(result.code)).json(body);
+  } catch {
+    return res.status(502).json({ ok: false, code: "VM_EXECUTION_FAILED" });
+  }
 });
 
 // Verite terrain pour savoir si Claude/Codex sont vraiment connectes : on
@@ -1065,18 +1144,50 @@ app.post("/api/chat", async (req, res) => {
     assignSessionId,
   });
 
-  const authError = detectAuthError(agent, result.output);
+  const authError = detectAuthError(agent, providerResultText(result));
   if (authError) logDebug("error", `Chat ${agent === "claude" ? "Claude" : "Codex"} : ${authError}`);
   // `id` (Etape 1, correctif revue) : identifiant STABLE de ce tour, genere
   // UNE SEULE fois ici, jamais regenere par un re-essai — c'est cet id qui
   // permet a POST .../turns (ci-dessous) de re-sauvegarder ce MEME tour sans
   // jamais creer de doublon (voir teamService.appendConversationTurn).
+  const successfulFunctionalOutput = (result.output || "").trim() || "(pas de reponse)";
+  // SANDBOX-P1 : code 0 + pas d'erreur ne suffit plus seul a prouver un
+  // succes quand runOnce a lui-meme signale son repli (result.sandboxNotWritable,
+  // detecte sur la sortie du processus, jamais sur un fichier partage — voir
+  // runOnce). Le texte reel de l'agent reste affiche integralement (jamais
+  // masque), un avertissement explicite s'y ajoute plutot que de le
+  // remplacer. Si le processus a au contraire echoue bruyamment pour la
+  // meme cause (code != 0), le diagnostic existant continue de s'afficher
+  // tel quel ; seul le marqueur `reason` ci-dessous est ajoute, pour que
+  // l'UI puisse le distinguer sans changer le texte deja affiche.
+  const apparentSuccessButSandboxNotWritable =
+    result.sandboxNotWritable && result.code === 0 && !result.error && !result.stoppedByUser && !authError;
+  // SEC-P1E : diagnostic precis du sandbox reellement applique (voir
+  // auditCodexSandbox). Le marqueur SANDBOX_NOT_WRITABLE existant garde la
+  // priorite (meme sens qu'avant). Un UNVERIFIED sans autre indice (simple
+  // absence de metadonnees) n'est jamais affiche comme un probleme.
+  const sandboxReason = chatSandboxReason(result);
+  const apparentSuccessButSandboxDowngraded =
+    sandboxReason === codexSandboxAudit.CODES.DOWNGRADED && result.code === 0 && !result.error && !authError;
   const agentTurn = {
     id: crypto.randomUUID(),
     role: "agent",
-    text: result.stoppedByUser ? "(arrete par l'utilisateur)" : authError || (result.output || "").trim() || "(pas de reponse)",
+    text: result.stoppedByUser
+      ? "(arrete par l'utilisateur)"
+      : authError
+        ? authError
+        : apparentSuccessButSandboxNotWritable
+          ? `${successfulFunctionalOutput}\n\n[sandbox Windows non confirme en ecriture] Codex a repondu normalement, mais son sandbox n'a pas pu confirmer l'ecriture demandee (workspace-write) — verifie les fichiers avant de t'y fier.`
+          : apparentSuccessButSandboxDowngraded
+            ? `${successfulFunctionalOutput}\n\n[sandbox Codex restreint] Codex a applique ${result.codexSandbox.appliedMode} au lieu de ${result.codexSandbox.requestedMode} : aucune ecriture ni commande n'est garantie.`
+            : (result.code === 0 && !result.error ? successfulFunctionalOutput : providerFailureDiagnostic(result)),
     time: Date.now(),
   };
+  if (result.sandboxNotWritable) agentTurn.reason = "SANDBOX_NOT_WRITABLE";
+  else if (sandboxReason) {
+    agentTurn.reason = sandboxReason;
+    agentTurn.sandbox = { requested: result.codexSandbox.requestedMode, applied: result.codexSandbox.appliedMode || null };
+  }
   // Le tour est toujours montre a l'utilisateur immediatement (broadcast
   // "chat"), QUE sa sauvegarde reussisse ou non ci-dessous — c'est
   // precisement pour ca qu'un echec de sauvegarde doit rester VISIBLE
@@ -1187,6 +1298,92 @@ function writePromptFile(content, executionDir) {
   return file;
 }
 
+// SANDBOX-P1 : motif texte imprime par Codex (helper_unknown_error) quand le
+// rafraichissement ACL du sandbox Windows "elevated" echoue — observe aussi
+// bien en sortie de `codex exec` qu'en sortie de `codex sandbox`/`codex
+// doctor` lors de l'investigation. Deplace ici (au lieu de pres de
+// isCodexSetupRefreshFailure plus bas) pour que runOnce soit l'UNIQUE site de
+// detection : tous les appelants (chat, orchestration, equipe, VM/Exchange)
+// recoivent le resultat deja calcule via le champ sandboxNotWritable
+// ci-dessous, jamais une seconde analyse du texte ailleurs dans le fichier.
+// Applique UNIQUEMENT a la sortie du PROCESSUS que ce runOnce vient de
+// lancer (stdoutOutput/stderrOutput/result.error, tous accumules par les
+// callbacks onStdout/onStderr et executionOwnership ci-dessus) — jamais
+// setup_error.json ni un journal partage : ce fichier est reecrit par
+// n'importe quelle instance Codex utilisant le MEME CODEX_HOME (verifie
+// reellement : l'app ChatGPT Desktop et l'installation npm y ecrivent toutes
+// les deux) et n'est jamais nettoye par un succes ulterieur — une
+// comparaison avant/apres sur ce fichier attribuerait a tort l'echec (ou le
+// succes) d'un AUTRE processus a cette invocation.
+const CODEX_SETUP_REFRESH_PATTERN = /helper_unknown_error\s*:\s*setup refresh had errors/i;
+
+// SANDBOX-P1 : fonction PURE, exportee pour etre testee directement (voir
+// test/sandboxNotWritable.test.js) sans avoir a simuler tout un processus
+// Codex/executionOwnership. `processText` doit TOUJOURS provenir de la
+// sortie du processus deja lance par CET appel de runOnce (stdout+stderr+
+// error accumules localement) — jamais d'un fichier ou journal partage
+// entre plusieurs instances Codex (voir le commentaire plus haut sur
+// CODEX_SETUP_REFRESH_PATTERN). Gate explicite sur sandboxMode : si le
+// sandbox demande etait deja "read-only", aucune ecriture n'etait promise,
+// donc aucun "faux succes" possible a signaler ici.
+function detectSandboxNotWritable(cliAgent, sandboxMode, processText) {
+  return cliAgent === "codex" && sandboxMode === "workspace-write" && CODEX_SETUP_REFRESH_PATTERN.test(processText || "");
+}
+
+// SEC-P1E : sandbox REELLEMENT applique par CE processus Codex, compare au
+// mode demande (voir orchestrator/codexSandboxAudit.js). Lit uniquement le
+// stderr de CETTE execution (en-tete structure + lignes du routeur d'outils)
+// et, en recoupement, le fichier de session dont l'identifiant correspond
+// EXACTEMENT a l'en-tete, sous le CODEX_HOME effectif (jamais par date de
+// modification). N'agit sur rien : ni retry, ni elevation, ni bascule de
+// mode — les appelants decident (Chat : diagnostic ; Equipe : blocage fail-
+// closed ; Orchestration classique : diagnostic, son retry borne reste
+// reserve a sandboxNotWritable). Toute erreur interne donne UNVERIFIED,
+// jamais une confirmation.
+const CODEX_SESSION_READ_LIMIT = 512 * 1024;
+function readFileHead(file, limit) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(limit);
+    const n = fs.readSync(fd, buf, 0, limit, 0);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function auditCodexSandbox(cliAgent, requestedMode, stderrText, setupRefreshFailed) {
+  if (cliAgent !== "codex") return null;
+  let audit;
+  try {
+    const header = codexSandboxAudit.parseCodexExecHeader(stderrText);
+    const rejections = codexSandboxAudit.parseRouterRejections(stderrText);
+    let session = null;
+    if (header.found && header.sessionId) {
+      const file = sessionIds.findCodexSessionFileById(header.sessionId);
+      if (file) session = codexSandboxAudit.parseSessionTurnContext(readFileHead(file, CODEX_SESSION_READ_LIMIT), header.sessionId);
+    }
+    audit = codexSandboxAudit.classifyCodexSandbox({ provider: cliAgent, requestedMode, header, session, rejections, setupRefreshFailed });
+  } catch (err) {
+    audit = {
+      applicable: true,
+      code: codexSandboxAudit.CODES.UNVERIFIED,
+      configFailure: false,
+      verified: false,
+      requestedMode,
+      appliedMode: null,
+      rejections: [],
+      reasons: ["audit_error"],
+    };
+  }
+  if (audit.applicable && audit.code) {
+    logDebug(
+      audit.configFailure ? "error" : "info",
+      `Codex sandbox : ${audit.code} (demande=${audit.requestedMode}, applique=${audit.appliedMode || audit.appliedRaw || "inconnu"}, raisons=${(audit.reasons || []).join(",") || "-"}, refus=${(audit.rejections || []).length}).`
+    );
+  }
+  return audit;
+}
+
 // options.cwd (P1.5A, voir orchestrator/worktreeService.js) : absent -> le
 // comportement EXACT d'avant (projectDir global) ; present -> DOIT etre un
 // dossier absolu existant deja valide par l'appelant (ex: un worktree cree
@@ -1198,7 +1395,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
   return new Promise((resolve) => {
     const executionDir = worktreeService.resolveExecutionDir(options.cwd, projectDir);
     if (options.cwd !== undefined && !worktreeService.isValidExecutionDir(executionDir)) {
-      resolve({ code: -1, output: "", error: `Dossier d'execution invalide: ${executionDir}` });
+      resolve({ code: -1, output: "", error: `Dossier d'execution invalide: ${executionDir}`, sandboxNotWritable: false });
       return;
     }
 
@@ -1238,7 +1435,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       try {
         promptFile = writePromptFile(promptContent, executionDir);
       } catch (err) {
-        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
+        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}`, sandboxNotWritable: false });
         return;
       }
       effectivePrompt = `Lis le fichier ${promptFile} (encodage utf-8) : il contient ta tache ou le message a traiter. Traite-le comme si on te l'avait ecrit directement, et reponds en consequence, sans recopier le contenu du fichier.`;
@@ -1246,7 +1443,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       try {
         stdinFilePath = writePromptFile(promptContent, executionDir);
       } catch (err) {
-        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}` });
+        resolve({ code: -1, output: "", error: `Impossible d'ecrire le prompt temporaire: ${err.message}`, sandboxNotWritable: false });
         return;
       }
     }
@@ -1258,7 +1455,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     if (capabilities.compatible === false || (cliAgent === "codex" && !capabilities.sandboxMode)) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
-      resolve({ code: -1, output: "", error: `Permissions incompatibles avec le provider ${cliAgent}.` });
+      resolve({ code: -1, output: "", error: `Permissions incompatibles avec le provider ${cliAgent}.`, sandboxNotWritable: false });
       return;
     }
     const toolsWithRead = capabilities.effective.includes("Read")
@@ -1285,7 +1482,7 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     if (!resolvedPath) {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       if (stdinFilePath) try { fs.unlinkSync(stdinFilePath); } catch {}
-      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).` });
+      resolve({ code: -1, output: "", error: `${cmd} introuvable dans un repertoire de confiance (PATH).`, sandboxNotWritable: false });
       return;
     }
     // SEC-P0.7B-FIX1 : tout le cycle de vie trackee (reservation
@@ -1297,7 +1494,14 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
     // runOnce ne garde que la preparation specifique au CLI (deja faite
     // ci-dessus) et l'accumulation locale de la sortie texte pour son propre
     // appelant (executionOwnership ne connait, lui, que code/stoppedByUser).
-    let output = "";
+    // `codex exec` reserve stdout a la reponse finale et stderr a sa
+    // progression/aux diagnostics. Les fusionner faisait apparaitre dans le
+    // chat le preambule technique complet, puis une seconde copie de la
+    // reponse que Codex imprime aussi dans sa transcription stderr. On garde
+    // les deux flux et leurs broadcasts techniques, mais seul stdout devient
+    // la reponse utilisateur.
+    let stdoutOutput = "";
+    let stderrOutput = "";
     const cleanup = () => {
       if (promptFile) try { fs.unlinkSync(promptFile); } catch {}
       // SEC-P0.7 CRITICAL FIX : nettoyage APRES la fin de l'execution
@@ -1315,18 +1519,32 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
       .startExecution(cliAgent, resolvedPath, args, {
         cwd: executionDir,
         stdinFilePath,
+        // Identite opaque creee uniquement par teamService. Jamais lue dans
+        // req.body ni reconstruite ici ; executionOwnership refuse tout
+        // objet ressemblant mais non marque par la fabrique interne.
+        executionContext: options.executionContext,
         onStdout: (line) => {
           const text = `${line}\n`;
-          output += text;
+          stdoutOutput += text;
           broadcastLog(cliAgent, text, false);
         },
         onStderr: (line) => {
           const text = `${line}\n`;
-          output += text;
+          stderrOutput += text;
           broadcastLog(cliAgent, text, true);
         },
       })
-      .then((result) => {
+      .then(async (result) => {
+        // startExecution se resout volontairement des la sortie de la racine,
+        // pendant que la reconciliation securisee du Job Object se termine
+        // encore en arriere-plan. Une orchestration enchaine immediatement
+        // planification -> sous-tache (ou sous-tache -> retry) : sans cette
+        // attente BORNEE, le second appel du meme provider peut tomber dans
+        // cette courte fenetre et etre refuse par le garde-fou PROVIDER_BUSY.
+        // On attend uniquement la liberation de CET executionId ; on ne
+        // supprime jamais un record, on ne contourne jamais ownership_lost et
+        // on ne lance jamais un second processus avant verification.
+        await waitForExecutionRelease(cliAgent, result.executionId);
         // SEC-P0.7B : reference d'observation/compatibilite uniquement —
         // partage le MEME objet que executionOwnership.getExecution tant que
         // la reconciliation post-sortie n'est pas terminee (voir la note plus
@@ -1337,15 +1555,143 @@ function runOnce(cliAgent, promptContent, tools, continueSession, options = {}) 
           agentSessionStarted[cliAgent] = true;
           persistSessionState();
         }
+        // SANDBOX-P1 : detecte UNIQUEMENT sur la sortie du processus qu'on
+        // vient nous-memes de lancer (stdoutOutput/stderrOutput accumules
+        // par onStdout/onStderr ci-dessus, + result.error propre a CETTE
+        // execution) — jamais setup_error.json ni un journal partage avec
+        // d'autres instances Codex (voir le commentaire sur
+        // CODEX_SETUP_REFRESH_PATTERN plus haut). S'applique que le process
+        // ait reussi (code 0 : c'est precisement le "faux succes" a
+        // empecher) ou echoue bruyamment (code != 0 : meme cause, juste
+        // remontee differemment) — jamais pour Claude, jamais si le sandbox
+        // demande etait deja read-only (rien n'etait promis a ecrire).
+        const sandboxNotWritable = detectSandboxNotWritable(
+          cliAgent,
+          capabilities.sandboxMode,
+          `${stdoutOutput}\n${stderrOutput}\n${result.error || ""}`
+        );
+        // SEC-P1E : champ ADDITIF (null hors Codex) ; sandboxNotWritable et
+        // les autres champs gardent exactement leur sens precedent.
+        const codexSandbox = result.stoppedByUser ? null : auditCodexSandbox(cliAgent, capabilities.sandboxMode, stderrOutput, sandboxNotWritable);
         cleanup();
-        resolve({ code: result.code, output: result.error ? "" : output, error: result.error, stoppedByUser: result.stoppedByUser });
+        resolve({
+          code: result.code,
+          output: result.error ? "" : stdoutOutput,
+          diagnostics: stderrOutput,
+          error: result.error,
+          stoppedByUser: result.stoppedByUser,
+          sandboxNotWritable,
+          codexSandbox,
+        });
       })
       .catch((err) => {
         cleanup();
-        resolve({ code: -1, output: "", error: err.message });
+        resolve({ code: -1, output: "", diagnostics: stderrOutput, error: err.message, sandboxNotWritable: false });
       });
     currentChild[cliAgent] = executionOwnership.getExecution(cliAgent);
   });
+}
+
+async function waitForExecutionRelease(provider, executionId, timeoutMs = 5000) {
+  if (typeof executionId !== "string" || !executionId) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const current = executionOwnership.getExecution(provider);
+    if (!current || current.executionId !== executionId) return;
+    if (current.state === "ownership_lost" || current.state === "stop_unconfirmed") return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+function providerResultText(result) {
+  if (!result || typeof result !== "object") return "";
+  return [result.output, result.diagnostics, result.error]
+    .filter((part) => typeof part === "string" && part)
+    .join("\n");
+}
+
+// Sur un echec seulement, conserve les informations techniques que le CLI
+// peut avoir ecrites exclusivement sur stderr (diagnostics) ou exposees via
+// error. Sur succes, les consommateurs continuent d'afficher uniquement
+// stdout (result.output), sans reintroduire les preambules techniques Codex.
+function providerFailureDiagnostic(result, fallback = "Le CLI a echoue sans fournir de diagnostic.") {
+  if (!result || typeof result !== "object") return fallback;
+  const diagnostic = [result.output, result.diagnostics, result.error]
+    .filter((part) => typeof part === "string" && part.trim())
+    .map((part) => part.trim())
+    .join("\n")
+    .trim();
+  // SEC-P1E : un sandbox Codex plus restrictif que demande est la cause
+  // etablie la plus precise d'un echec : elle precede le texte brut (Chat,
+  // Orchestration classique), jamais a sa place.
+  const sandbox = result.codexSandbox;
+  const prefix =
+    sandbox && sandbox.code === codexSandboxAudit.CODES.DOWNGRADED
+      ? `[${sandbox.code}] Codex a applique le sandbox ${sandbox.appliedMode} au lieu de ${sandbox.requestedMode}.\n`
+      : "";
+  return prefix + (diagnostic || fallback).slice(-2000);
+}
+
+// SANDBOX-P1 : ne refait plus sa propre analyse de texte (CODEX_SETUP_REFRESH_PATTERN
+// a migre dans runOnce, seul site de detection desormais) — lit simplement le
+// champ deja calcule sur le resultat. Signature et comportement EXTERNE
+// inchanges : les 3 appelants existants (runWithCodexSetupRefreshRetry via
+// la planification/sous-tache/revue de l'Orchestration) continuent de
+// recevoir exactement le meme booleen qu'avant, sans modification de leur
+// nombre de tentatives ni de leur perimetre.
+// SEC-P1E : raison affichable dans le Chat a partir de result.codexSandbox.
+// null si rien d'etabli : un UNVERIFIED n'est signale que s'il s'accompagne
+// d'un indice concret (refus structure, sources contradictoires, mode plus
+// permissif que demande), jamais pour une simple absence d'en-tete.
+function chatSandboxReason(result) {
+  const audit = result && result.codexSandbox;
+  if (!audit || !audit.applicable || !audit.code || result.stoppedByUser || result.sandboxNotWritable) return null;
+  const { CODES } = codexSandboxAudit;
+  if (audit.code === CODES.DOWNGRADED || audit.code === CODES.SETUP_FAILED || audit.code === CODES.COMMAND_REJECTED) return audit.code;
+  if (audit.code === CODES.UNVERIFIED) {
+    const reasons = audit.reasons || [];
+    const concrete =
+      (audit.rejections || []).length > 0 ||
+      reasons.includes("sources_conflict") ||
+      reasons.includes("applied_more_permissive_than_requested");
+    return concrete ? audit.code : null;
+  }
+  return null;
+}
+
+function isCodexSetupRefreshFailure(cliAgent, result) {
+  return cliAgent === "codex" && !!(result && result.sandboxNotWritable);
+}
+
+const CODEX_SETUP_REFRESH_MESSAGE =
+  "Le sandbox Windows de Codex n'a pas pu etre initialise (helper_unknown_error: setup refresh had errors). " +
+  "Aucune commande de cette phase n'a demarre. Execute `codex doctor` puis repare ou reinstalle Codex avant de relancer.";
+
+const MAX_CODEX_SETUP_REFRESH_ATTEMPTS = 2;
+
+async function runWithCodexSetupRefreshRetry(cliAgent, run, phaseLabel) {
+  let result;
+  for (let attempt = 1; attempt <= MAX_CODEX_SETUP_REFRESH_ATTEMPTS; attempt++) {
+    result = await run();
+    const setupRefreshFailure = isCodexSetupRefreshFailure(cliAgent, result);
+    if (!setupRefreshFailure) return { result, attempts: attempt, setupRefreshFailure: false };
+    if (attempt === MAX_CODEX_SETUP_REFRESH_ATTEMPTS) {
+      return { result, attempts: attempt, setupRefreshFailure: true };
+    }
+    logDebug(
+      "info",
+      `${phaseLabel} : sandbox Windows Codex indisponible, nouvelle tentative bornee (${attempt + 1}/${MAX_CODEX_SETUP_REFRESH_ATTEMPTS}).`
+    );
+    // Laisse la reconciliation du Job Object de la racine terminee se
+    // conclure avant le second spawn. Delai court, fixe et strictement
+    // borne : jamais une boucle de disponibilite ni un contournement.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  return { result, attempts: MAX_CODEX_SETUP_REFRESH_ATTEMPTS, setupRefreshFailure: true };
+}
+
+function codexSetupRefreshFailureDiagnostic(result, phaseLabel, attempts) {
+  return `${CODEX_SETUP_REFRESH_MESSAGE} Phase : ${phaseLabel}. Echec persistant apres exactement ${attempts} appels. Diagnostic : ${providerFailureDiagnostic(result)}`;
 }
 
 function broadcastLog(cliAgent, chunk, isErr) {
@@ -1473,6 +1819,9 @@ function detectAuthError(agent, output) {
 // provider de tourner reellement en meme temps, sans dupliquer de verrou.
 const teamService = createTeamService({
   getProjectDir: () => projectDir,
+  // P1.5D (nettoyage) : worktrees integres supprimes a la fin d'un run
+  // reussi (branches conservees). AGENT_DASHBOARD_KEEP_WORKTREES=1 desactive.
+  autoCleanupWorktrees: process.env.AGENT_DASHBOARD_KEEP_WORKTREES !== "1",
   runOnce,
   detectAuthError,
   checkClaudeAuth,
@@ -1539,7 +1888,26 @@ if (restoredActiveProject) {
 // nouvel etat (voir orchestrator/reportService.js).
 const reportService = createReportService({ teamService });
 
+// Historique persistant des orchestrations classiques : enveloppe
+// runOrchestrationInner sans en toucher la logique. Le recorder observe les
+// evenements diffuses (voir broadcast) et l'entree est ecrite dans TOUS les
+// cas de sortie (finally).
 async function runOrchestration(goal, masterCli, slaveCli) {
+  const recorder = classicHistory.startRecording({ goal, master: masterCli, slave: slaveCli, projectRoot: projectDir });
+  activeClassicRecorder = recorder;
+  try {
+    await runOrchestrationInner(goal, masterCli, slaveCli);
+  } finally {
+    if (activeClassicRecorder === recorder) activeClassicRecorder = null;
+    try {
+      recorder.finish();
+    } catch (err) {
+      logDebug("error", `Historique classique non enregistre : ${err && err.message ? err.message : err}`);
+    }
+  }
+}
+
+async function runOrchestrationInner(goal, masterCli, slaveCli) {
   const orchestrationContext = projectContext.captureProjectContext(projectDir);
   if (!orchestrationContext.ok) {
     broadcast({ type: "orchestration-status", status: "error", error: orchestrationContext.code });
@@ -1578,11 +1946,37 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     '{"subtasks": [{"assignee": "master", "task": "sous-tache en une phrase claire et actionnable, avec noms de fichiers precis", "files": ["fichier1.ext"]}, {"assignee": "slave", "task": "...", "files": ["fichier2.ext"]}]}',
   ].join(" ");
 
-  const planRes = await module.exports.runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot });
-  const planAuthError = detectAuthError(masterCli, planRes.output);
+  const planAttempt = await runWithCodexSetupRefreshRetry(
+    masterCli,
+    () => module.exports.runOnce(masterCli, planPrompt, "Read", agentSessionStarted[masterCli], { cwd: executionRoot }),
+    "Planification"
+  );
+  const planRes = planAttempt.result;
+  const planAuthError = detectAuthError(masterCli, providerResultText(planRes));
   if (planAuthError) {
     logDebug("error", `Planification annulee : ${planAuthError}`);
     broadcast({ type: "orchestration-status", status: "error", error: planAuthError });
+    orchestration = null;
+    return;
+  }
+  if (planAttempt.setupRefreshFailure) {
+    const error = codexSetupRefreshFailureDiagnostic(planRes, "planification", planAttempt.attempts);
+    logDebug("error", `Planification annulee : ${error}`);
+    orchestration.status = "failed";
+    broadcast({ type: "orchestration-status", status: "failed", phase: "planning", attempts: planAttempt.attempts, error });
+    orchestration = null;
+    return;
+  }
+  if (planRes.stoppedByUser || planRes.code !== 0 || planRes.error) {
+    const error = planRes.stoppedByUser
+      ? "Planification arretee manuellement."
+      : `Planification en echec (code ${planRes.code}). Diagnostic : ${providerFailureDiagnostic(planRes)}`;
+    logDebug("error", error);
+    // Un arret volontaire (Stop-All/Stop) n'est jamais une "erreur" : voir
+    // abortedByUser plus bas pour la meme distinction sur les sous-taches.
+    const statusValue = planRes.stoppedByUser ? "stopped" : "failed";
+    orchestration.status = statusValue;
+    broadcast({ type: "orchestration-status", status: statusValue, phase: "planning", attempts: planAttempt.attempts, error });
     orchestration = null;
     return;
   }
@@ -1609,6 +2003,19 @@ async function runOrchestration(goal, masterCli, slaveCli) {
   // d'un plan dont une partie a echoue).
   let aborted = false;
   let abortError = null;
+  // Un arret demande par l'utilisateur (Stop-All, ou /api/agent/stop) et une
+  // VRAIE erreur technique sont deja distingues cote execution
+  // (res.stoppedByUser, voir executionOwnership.js) : ce drapeau reporte
+  // cette meme distinction jusqu'au statut final diffuse ci-dessous, pour
+  // ne JAMAIS afficher "erreur" (rouge) pour un arret volontaire. Initialise
+  // a `true` (neutre : aucun abandon constate encore) et combine par ET
+  // logique a chaque abandon rencontre — maitre ET esclave tournent EN
+  // PARALLELE (Promise.all ci-dessous) et peuvent chacun abandonner pour une
+  // raison DIFFERENTE : une seule vraie erreur technique parmi les deux
+  // suffit a ne JAMAIS presenter l'ensemble comme un simple arret volontaire
+  // (meme principe fail-closed que teamService.stopAll : jamais un faux
+  // succes/etat neutre global quand une partie a reellement echoue).
+  let abortedByUser = true;
 
   // Journal partage : a chaque sous-tache terminee, un resume est ajoute ici
   // et injecte dans le prochain prompt des DEUX agents (pas seulement celui
@@ -1661,7 +2068,7 @@ async function runOrchestration(goal, masterCli, slaveCli) {
       // plutot qu'a un vrai blocage systemique (sandbox, auth...), on
       // retente UNE fois avec un rappel explicite avant d'abandonner tout le
       // reste de l'orchestration pour ça.
-      let res, ok, failReason;
+      let res, ok, failReason, setupRefreshFailure, setupAttempts, sandboxDowngrade;
       const MAX_ATTEMPTS = 2;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         const retryNotice =
@@ -1684,9 +2091,29 @@ async function runOrchestration(goal, masterCli, slaveCli) {
             ].join(" ");
 
         const startedAt = Date.now();
-        res = await module.exports.runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot });
-        ok = res.code === 0;
-        failReason = null;
+        const setupAttempt = await runWithCodexSetupRefreshRetry(
+          cliAgent,
+          () => module.exports.runOnce(cliAgent, subtaskPrompt, "Read,Write,Edit,Bash", continueThis, { cwd: executionRoot }),
+          `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1}`
+        );
+        res = setupAttempt.result;
+        setupRefreshFailure = setupAttempt.setupRefreshFailure;
+        setupAttempts = setupAttempt.attempts;
+        // SEC-P1E : un sandbox Codex confirme plus restrictif que demande
+        // (res.codexSandbox.configFailure, voir auditCodexSandbox) n'est
+        // jamais un succes, meme avec un code 0 et sans fichier attendu — et
+        // jamais une raison de reessayer a l'identique (cause deterministe).
+        // Un arret utilisateur garde la priorite (voir abortError plus bas) ;
+        // un echec de setup reste traite par le retry borne ci-dessus ;
+        // CODEX_COMMAND_REJECTED et un UNVERIFIED sans preuve ne sont pas
+        // des configFailure.
+        sandboxDowngrade = !res.stoppedByUser && !setupRefreshFailure && !!(res.codexSandbox && res.codexSandbox.configFailure);
+        ok = res.code === 0 && !setupRefreshFailure && !sandboxDowngrade;
+        failReason = setupRefreshFailure
+          ? codexSetupRefreshFailureDiagnostic(res, `sous-tache ${i + 1}`, setupAttempts)
+          : sandboxDowngrade && res.code === 0
+            ? `[${res.codexSandbox.code}] Codex a applique le sandbox ${res.codexSandbox.appliedMode || "inconnu"} au lieu de ${res.codexSandbox.requestedMode} : sous-tache ${i + 1} non executee avec les permissions demandees.`
+            : null;
 
         if (ok && subtasks[i].files?.length) {
           const untouched = subtasks[i].files.filter((f) => {
@@ -1705,17 +2132,18 @@ async function runOrchestration(goal, masterCli, slaveCli) {
         // On ne retente QUE ce cas precis (reponse "ok" mais livrable
         // manquant) : une vraie erreur (auth, code non-zero, arret manuel)
         // ne se resoudra pas en insistant, autant s'arreter tout de suite.
-        if (ok || failReason === null || attempt === MAX_ATTEMPTS) break;
+        if (ok || failReason === null || setupRefreshFailure || sandboxDowngrade || attempt === MAX_ATTEMPTS) break;
         logDebug("info", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] Sous-tache ${i + 1} : fichier(s) manquant(s), nouvelle tentative (${attempt + 1}/${MAX_ATTEMPTS}).`);
       }
 
-      broadcast({ type: "subtask-status", index: i, status: ok ? "done" : "error", assignee: role });
+      broadcast({ type: "subtask-status", index: i, status: ok ? "done" : res.stoppedByUser ? "stopped" : "error", assignee: role });
 
       if (!ok) {
-        const authError = detectAuthError(cliAgent, res.output);
+        const authError = detectAuthError(cliAgent, providerResultText(res));
+        abortedByUser = abortedByUser && !!res.stoppedByUser;
         abortError = res.stoppedByUser
           ? `Sous-tache ${i + 1} arretee manuellement.`
-          : authError || failReason || `Sous-tache ${i + 1} en echec (code ${res.code}).`;
+          : authError || failReason || `Sous-tache ${i + 1} en echec (code ${res.code}). Diagnostic : ${providerFailureDiagnostic(res)}`;
         logDebug("error", `[${role === "master" ? "maitre" : "esclave"}/${cliAgent}] ${abortError}`);
         aborted = true;
       } else {
@@ -1729,7 +2157,8 @@ async function runOrchestration(goal, masterCli, slaveCli) {
   await Promise.all([runChain("master", masterCli), runChain("slave", slaveCli)]);
 
   if (aborted) {
-    broadcast({ type: "orchestration-status", status: "error", error: abortError });
+    orchestration.status = abortedByUser ? "stopped" : "failed";
+    broadcast({ type: "orchestration-status", status: abortedByUser ? "stopped" : "error", error: abortError });
     orchestration = null;
     return;
   }
@@ -1747,7 +2176,31 @@ async function runOrchestration(goal, masterCli, slaveCli) {
     "ce qui semble fait, si les fichiers produits par les deux agents s'integrent bien ensemble (ex: le HTML utilise bien les ids/classes attendus par le CSS ou le JS), si un agent a touche par erreur a un fichier assigne a l'autre, et ce qui manque ou pourrait etre incomplet.",
   ].join(" ");
 
-  const reviewRes = await module.exports.runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot });
+  const reviewAttempt = await runWithCodexSetupRefreshRetry(
+    masterCli,
+    () => module.exports.runOnce(masterCli, reviewPrompt, "Read,Bash", agentSessionStarted[masterCli], { cwd: executionRoot }),
+    "Revue finale"
+  );
+  const reviewRes = reviewAttempt.result;
+  const reviewAuthError = detectAuthError(masterCli, providerResultText(reviewRes));
+  const reviewFailed = reviewAttempt.setupRefreshFailure || reviewRes.stoppedByUser || reviewRes.code !== 0 || reviewRes.error || reviewAuthError;
+  if (reviewFailed) {
+    const error = reviewAttempt.setupRefreshFailure
+      ? codexSetupRefreshFailureDiagnostic(reviewRes, "revue finale", reviewAttempt.attempts)
+      : reviewRes.stoppedByUser
+        ? "Revue finale arretee manuellement."
+        : reviewAuthError || `Revue finale en echec (code ${reviewRes.code}). Diagnostic : ${providerFailureDiagnostic(reviewRes)}`;
+    // Un arret volontaire (Stop-All/Stop) n'est jamais une "erreur" : voir
+    // abortedByUser plus haut pour la meme distinction sur les sous-taches.
+    // setupRefreshFailure reste TOUJOURS une vraie erreur technique, meme si
+    // reviewRes.stoppedByUser etait aussi vrai par ailleurs.
+    const statusValue = !reviewAttempt.setupRefreshFailure && reviewRes.stoppedByUser ? "stopped" : "failed";
+    orchestration.status = statusValue;
+    logDebug("error", error);
+    broadcast({ type: "orchestration-status", status: statusValue, phase: "reviewing", attempts: reviewAttempt.attempts, error });
+    orchestration = null;
+    return;
+  }
   broadcast({ type: "review", text: reviewRes.output.trim() });
 
   orchestration.status = "done";
@@ -1812,10 +2265,20 @@ const TEAM_ERROR_STATUS = {
   MISSING_REASON: 400,
   PROJECT_DIR_INVALID: 400,
   PROVIDER_UNAVAILABLE: 409,
+  // Arret volontaire (Stop-All/Stop) pendant l'analyse : pas une erreur de
+  // requete (jamais 4xx "malforme"), juste pas le bon moment -- meme
+  // famille que PROVIDER_UNAVAILABLE/TEAM_ALREADY_RUNNING ci-dessous.
+  ANALYSIS_STOPPED: 409,
+  // Une analyse est deja en cours pour ce projet (verrou serveur par
+  // projectId, voir orchestrator/teamService.js:analyze()) -- meme famille
+  // que PROVIDER_UNAVAILABLE/TEAM_ALREADY_RUNNING ci-dessous, jamais un
+  // 4xx "requete malformee".
+  TEAM_ANALYSIS_IN_PROGRESS: 409,
   INVALID_PLAN: 422,
   PROPOSAL_NOT_FOUND: 409,
   TEAM_ALREADY_RUNNING: 409,
   RUN_NOT_FOUND: 404,
+  RUN_NOT_DONE: 409,
   AGENT_NOT_FOUND: 404,
   // HIST-V1C : GET /api/projects/:projectId/timeline.
   INVALID_PROJECT_ID: 400,
@@ -1929,6 +2392,29 @@ app.get("/api/team/state", (_req, res) => {
 // P1.3 — historique read-only : runs deja termines/interrompus du projet
 // courant uniquement, du plus recent au plus ancien. Ne mute rien, jamais
 // de rerun/reprise depuis ces routes.
+// Historique des orchestrations classiques (voir orchestrator/classicHistory.js).
+app.get("/api/classic/history", (_req, res) => {
+  try {
+    res.json({ ok: true, history: classicHistory.list() });
+  } catch (err) {
+    logDebug("error", `Lecture de l'historique classique : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "CLASSIC_HISTORY_UNAVAILABLE" });
+  }
+});
+
+app.get("/api/classic/history/:id", (req, res) => {
+  const id = String(req.params.id || "");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ ok: false, code: "INVALID_ID" });
+  try {
+    const entry = classicHistory.get(id);
+    if (!entry) return res.status(404).json({ ok: false, code: "NOT_FOUND" });
+    res.json({ ok: true, entry });
+  } catch (err) {
+    logDebug("error", `Lecture de l'historique classique : ${err && err.message ? err.message : err}`);
+    res.status(500).json({ ok: false, code: "CLASSIC_HISTORY_UNAVAILABLE" });
+  }
+});
+
 app.get("/api/team/history", (_req, res) => {
   try {
     res.json({ ok: true, history: teamService.getHistory() });
@@ -2072,16 +2558,15 @@ app.get("/api/projects/:projectId/conversations/:conversationId", (req, res) => 
   }
 });
 
-// Arrete uniquement le run Equipe courant (pas le chat, pas l'orchestration
-// classique) — idempotent : sans run actif, renvoie alreadyStopped=true.
-app.post("/api/team/stop", (req, res) => {
-  const requestId = crypto.randomUUID();
-  try {
-    res.json({ ok: true, ...teamService.stopRun({ requestId }) });
-  } catch (err) {
-    sendTeamError(res, err, requestId);
-  }
-});
+// Arrete uniquement le run Equipe NOMME (pas le chat, pas l'orchestration
+// classique). SEC-P1C : `runId` obligatoire, valide par stopRun() avant
+// tout effet (inconnu ou autre projet -> 404, sans aucun effet). La route
+// ATTEND le resultat verifie (SEC-P1B), que createTeamStopHandler
+// (orchestrator/teamStopResponse.js) traduit en code HTTP honnete :
+// ok:true uniquement si aucune terminaison requise n'est restee non
+// prouvee (200), 202 si encore en cours, 4xx/5xx sinon. /api/stop-all
+// reste l'arret global, inchange.
+app.post("/api/team/stop", createTeamStopHandler({ teamService, sendTeamError, logDebug, randomUUID: () => crypto.randomUUID() }));
 
 // Reprend un run en "needs_human_review" (bouton "Reprendre" du bandeau) —
 // idempotent : sans run en attente de revue, renvoie resumed=false.
@@ -2089,6 +2574,18 @@ app.post("/api/team/resume", (req, res) => {
   const requestId = crypto.randomUUID();
   try {
     res.json({ ok: true, ...teamService.resumeRun({ requestId }) });
+  } catch (err) {
+    sendTeamError(res, err, requestId);
+  }
+});
+
+// Nettoyage manuel des worktrees integres d'un run "done" (bouton dans le
+// detail de l'Historique). Memes gardes que le nettoyage automatique.
+app.post("/api/team/history/:runId/cleanup-worktrees", async (req, res) => {
+  const requestId = crypto.randomUUID();
+  try {
+    const result = await teamService.cleanupRunWorktrees(String(req.params.runId || ""));
+    res.json({ ok: true, removed: result.removed.length, skipped: result.skipped.length });
   } catch (err) {
     sendTeamError(res, err, requestId);
   }
@@ -2234,6 +2731,19 @@ function stopAllChildren() {
   return teamService.stopAll({ requestId: crypto.randomUUID() });
 }
 
+// SHUTDOWN-P2 : lecture SEULE de l'etat brut executionOwnership pour
+// chaque provider trackee — jamais une decision, jamais une terminaison,
+// uniquement ce qui est deja connu a l'instant de l'appel (voir
+// orchestrator/shutdownCoordinator.js::captureProviderSnapshot, interroge
+// UNIQUEMENT quand le delai global de fermeture est atteint). Reutilise
+// executionOwnership.getExecution — jamais une deuxieme source de verite.
+function getProviderStatesSnapshot() {
+  return {
+    claude: executionOwnership.getExecution("claude")?.state ?? null,
+    codex: executionOwnership.getExecution("codex")?.state ?? null,
+  };
+}
+
 // SEC-P0.7C : arret verifie egalement pour le mode web/CLI (`npm start` /
 // `node server.js`), qui n'a aucun evenement "before-quit" Electron pour
 // declencher orchestrator/shutdownCoordinator.js. Reutilise EXACTEMENT le
@@ -2283,6 +2793,13 @@ function wireWebShutdownSignals() {
     quit: () => process.exit(fatalObserved ? 1 : 0),
     deadlineMs: 5000,
     logDebug,
+    // SHUTDOWN-P1 : meme marqueur que le coordinateur Electron (main.js) —
+    // consomme et affiche en console au PROCHAIN demarrage de ce mode
+    // web/CLI, voir plus bas juste avant wireWebShutdownSignals().
+    persistShutdownDiagnostic: (payload) => shutdownDiagnostics.recordUnresolvedShutdown(payload),
+    // SHUTDOWN-P2 : meme instantane en lecture seule que le coordinateur
+    // Electron (main.js, via localServer.getProviderStatesSnapshot).
+    captureProviderSnapshot: getProviderStatesSnapshot,
   });
   const onShutdownSignal = (signal) => {
     logDebug("info", `SEC-P0.7C: signal ${signal} recu (mode web/CLI) — arret verifie en cours.`);
@@ -2357,6 +2874,35 @@ function wireWebShutdownSignals() {
 }
 if (require.main === module) {
   wireWebShutdownSignals();
+  // SHUTDOWN-P1 (correctif revue, defaut non bloquant #2) : consomme
+  // SEULEMENT une fois que CE process a reellement reussi a demarrer
+  // (serverReady resolu) — jamais avant, et JAMAIS si serverReady echoue
+  // (ex: EADDRINUSE, une autre instance detient deja le port). Dans ce
+  // dernier cas, ce process n'est pas la "vraie" instance utilisateur : le
+  // marqueur doit rester intact pour une instance qui demarrera reellement
+  // ensuite — consommer ici, avant meme de savoir si .listen() va reussir,
+  // privait a tort cette instance (vouee a l'echec) de l'avertissement
+  // destine a la bonne. L'echec lui-meme reste journalise par le .catch()
+  // deja pose sur serverReady plus haut dans ce fichier ; rien de plus a
+  // faire ici dans ce cas.
+  serverReady
+    .then(() => {
+      const pendingShutdownWarning = shutdownDiagnostics.consumePendingShutdownWarning({ logDebug });
+      if (pendingShutdownWarning) {
+        const providers = pendingShutdownWarning.unresolvedProviders.length
+          ? pendingShutdownWarning.unresolvedProviders.join(", ")
+          : null;
+        console.warn(
+          providers
+            ? `Agent Dashboard : la derniere fermeture n'a pas pu confirmer l'arret de : ${providers}. Verifiez le Gestionnaire des taches si necessaire.`
+            : `Agent Dashboard : la derniere fermeture n'a pas pu confirmer l'arret complet des agents (${pendingShutdownWarning.reasonCode}). Verifiez le Gestionnaire des taches si necessaire.`
+        );
+      }
+    })
+    .catch(() => {
+      // Deja journalise par le .catch() existant sur serverReady — ne
+      // JAMAIS consommer le marqueur ici.
+    });
 }
 
 // BETA TRUST PASS D : `busy` exporte tel quel (meme reference d'objet, zero
@@ -2376,4 +2922,4 @@ if (require.main === module) {
 // jamais spawner un vrai CLI/processus ni toucher au reseau. En usage reel
 // c'est TOUJOURS la meme fonction de production (module.exports.fn === fn
 // par defaut) : comportement strictement inchange hors tests.
-module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService };
+module.exports = { app, server, serverReady, createElectronSession, stopAllChildren, getProviderStatesSnapshot, wireWebShutdownSignals, localAuth, SESSION_COOKIE, logDebug, runOnce, checkClaudeAuth, checkCodexAuth, busy, teamService, detectSandboxNotWritable, auditCodexSandbox, chatSandboxReason };

@@ -37,12 +37,32 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const SERVER_PATH = require.resolve("../server");
 const SERVER_SOURCE = fs.readFileSync(SERVER_PATH, "utf8");
 
 function port() {
   return 49000 + (process.pid % 500);
+}
+
+// Isolation : jamais le vrai ~/.agent-dashboard/orchestrator-state.json de
+// la machine qui execute ces tests (voir test/vmExecutionRoutes.test.js,
+// meme modele). server.js ne passe jamais stateFile a createTeamService —
+// et ce fichier declenche REELLEMENT teamService.stopAll()/persistNow() via
+// wireWebShutdownSignals() : sans isolation, l'ecriture atteint le vrai
+// profil utilisateur (defaut demontre, voir le rapport).
+function tempHomeDir() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "web-shutdown-home-")));
+}
+
+// Supprime le home temporaire APRES la sortie reelle de l'enfant (deja
+// garantie ici : appelee uniquement depuis child.on("exit", ...) ou apres
+// child.kill() + attente, jamais avant) -- maxRetries/retryDelay restent un
+// filet de securite supplementaire pour un verrou Windows transitoire.
+function cleanupHome(home) {
+  if (home) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 // Cable server.js manuellement (require.main !== module ici, voir
@@ -70,6 +90,7 @@ const HARNESS_PRELUDE = `
 
 function spawnHarness(afterWireBody) {
   return new Promise((resolve, reject) => {
+    const home = tempHomeDir();
     const script = `
       process.env.PORT=${port()};
       (async () => {
@@ -82,7 +103,10 @@ function spawnHarness(afterWireBody) {
         process.exitCode = 1;
       });
     `;
-    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => { stdout += d.toString(); });
@@ -91,8 +115,12 @@ function spawnHarness(afterWireBody) {
       child.kill();
       reject(new Error(`harness timed out\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}`));
     }, 20000);
+    // L'enfant est deja REELLEMENT sorti a ce point (evenement "exit") --
+    // jamais de rmSync avant un kill() non confirme (meme motif Windows que
+    // test/classicOrchestration.test.js:stopServer).
     child.on("exit", (code, signal) => {
       clearTimeout(timer);
+      cleanupHome(home);
       resolve({ code, signal, stdout, stderr });
     });
     child.on("error", reject);
@@ -291,14 +319,18 @@ test("8. deux incidents fatals avec un Stop-All REELEMENT en cours : le second n
       process.exitCode = 1;
     });
   `;
+  const home = tempHomeDir();
   const { code, stdout, stderr } = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
     let out = "";
     let err = "";
     const timer = setTimeout(() => { child.kill(); reject(new Error(`harness timed out\nstdout:${out}\nstderr:${err}`)); }, 20000);
     child.stdout.on("data", (d) => { out += d.toString(); });
     child.stderr.on("data", (d) => { err += d.toString(); });
-    child.on("exit", (c) => { clearTimeout(timer); resolve({ code: c, stdout: out, stderr: err }); });
+    child.on("exit", (c) => { clearTimeout(timer); cleanupHome(home); resolve({ code: c, stdout: out, stderr: err }); });
     child.on("error", reject);
   });
 

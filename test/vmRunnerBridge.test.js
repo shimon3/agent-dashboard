@@ -7,6 +7,7 @@ const os = require("node:os");
 const {
   JOB_ID_RE,
   MAX_JOB_BYTES,
+  MAX_RESULT_BYTES,
   validateExchangeDir,
   validateJobId,
   getJobPaths,
@@ -355,6 +356,24 @@ test("readTextResult lit uniquement le resultat correspondant au job", () => {
     assert.equal(result.jobId, "202");
     assert.equal(result.resultPath, resultPath);
     assert.equal(result.content, content);
+  } finally {
+    cleanupDir(exchangeDir);
+  }
+});
+
+test("readTextResult refuse un resultat qui depasse la limite", () => {
+  const exchangeDir = createExchange("large-result");
+
+  try {
+    fs.writeFileSync(
+      path.join(exchangeDir, "outbox", "result-203.txt"),
+      "x".repeat(MAX_RESULT_BYTES + 1),
+      "utf8"
+    );
+
+    const result = readTextResult({ exchangeDir, jobId: "203" });
+
+    assert.deepEqual(result, { ok: false, code: "RESULT_TOO_LARGE" });
   } finally {
     cleanupDir(exchangeDir);
   }

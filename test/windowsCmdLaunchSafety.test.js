@@ -154,6 +154,29 @@ test(
   }
 );
 
+test(
+  "G. stdin absent : le processus recoit EOF immediatement, jamais un pipe parent garde ouvert",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const dir = tempDir();
+    const outputPath = path.join(dir, "stdin-eof.txt");
+    const readerScript =
+      "const fs=require('fs');let d='';process.stdin.setEncoding('utf8');" +
+      "process.stdin.on('data',c=>{d+=c;});" +
+      "process.stdin.on('end',()=>{fs.writeFileSync(process.argv[1],`EOF:${d.length}`,'utf8');});";
+
+    const spawned = track(
+      await processTree.spawnTracked(process.execPath, ["-e", readerScript, outputPath], {})
+    );
+    const wrote = await waitUntil(() => fs.existsSync(outputPath), { timeoutMs: 5000 });
+    assert.equal(wrote, true, "sans stdinFilePath, le parent doit fermer son writer et livrer EOF sans attendre");
+    assert.equal(fs.readFileSync(outputPath, "utf8"), "EOF:0", "aucune donnee parasite ne doit etre injectee sur stdin");
+
+    const stopped = await processTree.stopTracked(spawned.ownershipId);
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+  }
+);
+
 // --- B. Fail-closed : argument dangereux vers une cible .cmd REELLE -------
 
 test(

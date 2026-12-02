@@ -111,12 +111,39 @@ test.beforeEach(() => {
   exactFixturesThisTest = [];
 });
 
-test.afterEach(async () => {
-  for (const fixture of exactFixturesThisTest) {
+// CORRECTIF (diagnostic P2-3) : chaque tentative de nettoyage est desormais
+// encadree INDIVIDUELLEMENT -- l'echec de terminateExactFixture pour une
+// fixture (assertion d'ownership qui echoue AVANT tout process.kill, comme
+// observe reellement en CI) ne doit jamais empecher la TENTATIVE de
+// nettoyage des fixtures suivantes de la meme liste. Les erreurs sont
+// accumulees puis rapportees ensemble a la fin -- jamais masquees, jamais
+// transformees en succes : s'il y a eu au moins un echec, cette fonction
+// rejette toujours, listant precisement quelle(s) fixture(s) peuvent etre
+// restees actives. Cette boucle ne garantit PAS l'absence de processus
+// residuel (voir le message d'erreur) -- elle garantit seulement qu'un
+// echec sur une fixture ne prive plus les autres de leur propre tentative.
+async function cleanupTrackedFixtures(fixtures) {
+  const failures = [];
+  for (const fixture of fixtures) {
     // eslint-disable-next-line no-await-in-loop
-    await terminateExactFixture(fixture);
+    try {
+      await terminateExactFixture(fixture);
+    } catch (err) {
+      failures.push({ label: fixture.label, pid: fixture.pid, error: err });
+    }
   }
+  if (failures.length > 0) {
+    const details = failures.map((f) => `${f.label} (PID ${f.pid}) : ${f.error && f.error.message}`).join("\n");
+    throw new Error(
+      `${failures.length} fixture(s) non confirmee(s) terminee(s) par le nettoyage -- PEUT/PEUVENT rester active(s) :\n${details}`
+    );
+  }
+}
+
+test.afterEach(async () => {
+  const fixtures = exactFixturesThisTest;
   exactFixturesThisTest = [];
+  await cleanupTrackedFixtures(fixtures);
 });
 
 // Meme remarque que test/processTreeServerIntegration.test.js : "start /b"
@@ -292,7 +319,21 @@ test(
     await waitFor(() => ctrl.getExecution("claude")?.state === "running" && ctrl.getExecution("codex")?.state === "running", 5000);
     const rootClaude = ctrl.getExecution("claude").rootPid;
     const rootCodex = ctrl.getExecution("codex").rootPid;
+    const claudeOwnershipId = ctrl.getExecution("claude").ownershipId;
     const codexOwnershipId = ctrl.getExecution("codex").ownershipId;
+    // CORRECTIF (diagnostic run CI #22, "processus de test actifs au
+    // nettoyage") : les DEUX racines sont desormais enregistrees ICI, AVANT
+    // la moindre assertion — afterEach (trackExactFixture/terminateExactFixture,
+    // meme mecanisme que test A/L/M/M2/P2-3, jamais une deuxieme
+    // implementation) garantit leur nettoyage meme si une assertion plus
+    // bas echoue et interrompt le test avant les `await pClaude`/
+    // `await Promise.race([pCodex, ...])` d'origine. Avant ce correctif,
+    // seule la racine codex etait suivie : un echec d'assertion AVANT ces
+    // lignes laissait la racine claude totalement non suivie. Chaque
+    // terminaison de secours reste gardee par la propriete reelle
+    // (ownershipId verifie dans terminateExactFixture) — jamais un kill par
+    // PID nu ni par nom.
+    trackExactFixture(rootClaude, { ownershipId: claudeOwnershipId, label: "test B racine claude" });
     trackExactFixture(rootCodex, { ownershipId: codexOwnershipId, label: "test B racine codex ownership_lost" });
     const codexHarnessPid = processTree.getOwnershipState(codexOwnershipId).harnessPid;
 
@@ -316,6 +357,107 @@ test(
     // jamais compensee par un repli PID/nom).
     await pClaude;
     await Promise.race([pCodex, sleep(500)]); // pCodex ne se resoudra jamais seul (racine jamais relayee, voir le rapport) ; borne le test
+  }
+);
+
+// --- B-regression. non-regression du nettoyage (diagnostic run CI #22) ---
+// Reproduit la sequence exacte qui laissait la racine claude non suivie
+// dans test B : un processus reellement trackee via trackExactFixture, puis
+// le corps du test interrompu AVANT toute ligne de nettoyage explicite
+// (`await pClaude`, etc.) — ici simule par une assertion qui echoue
+// reellement, capturee pour que CE test reste PASS tout en prouvant que
+// seul afterEach (jamais une ligne de nettoyage du corps du test) termine
+// le processus. Si ce test echouait, cela signifierait que le correctif de
+// test B ne protege plus rien.
+test(
+  "B-regression. un processus trackee reste nettoye par afterEach meme si le corps du test est interrompu avant tout nettoyage explicite",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { ctrl } = makeStopAllHarness();
+    const pClaude = ctrl.startExecution("claude", CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"]);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootClaude = ctrl.getExecution("claude").rootPid;
+    const claudeOwnershipId = ctrl.getExecution("claude").ownershipId;
+    trackExactFixture(rootClaude, { ownershipId: claudeOwnershipId, label: "test B-regression racine claude" });
+
+    // Echec REEL (pas simule par un simple booleen) capture immediatement :
+    // reproduit fidelement "une assertion echoue avant les lignes de
+    // nettoyage d'origine", sans faire echouer CE test (qui doit rester
+    // PASS pour verifier honnetement le mecanisme, jamais masquer un echec
+    // attendu comme un succes artificiel).
+    let threw = false;
+    try {
+      assert.fail("echec simule : reproduit exactement le point d'interruption corrige dans test B");
+    } catch {
+      threw = true;
+    }
+    assert.equal(threw, true, "precondition : l'echec simule doit reellement se produire, sinon ce test ne prouve rien");
+
+    // Aucune ligne de nettoyage explicite ici (pas de `await pClaude`,
+    // pas de kill manuel) -- le processus doit etre encore vivant a cet
+    // instant precis : seul afterEach (deja declenche pour CHAQUE test,
+    // succes ou echec) peut encore le recuperer.
+    assert.equal(isAlive(rootClaude), true, "precondition : encore vivant ici, pour prouver que c'est bien afterEach qui le termine, jamais une ligne de ce corps de test");
+    void pClaude; // jamais attendue ici, volontairement -- c'est le point teste
+  }
+);
+
+// --- afterEach-regression. isolation du nettoyage par fixture (diagnostic
+// P2-3) --------------------------------------------------------------------
+// Reproduit le point d'echec reel observe en CI : une PREMIERE fixture dont
+// le nettoyage echoue (assertion d'ownership de terminateExactFixture, pas
+// un booleen simule) ne doit JAMAIS empecher la TENTATIVE de nettoyage de
+// la fixture SUIVANTE. Appelle cleanupTrackedFixtures directement (jamais
+// via le tableau partage exactFixturesThisTest) pour isoler ce test de
+// l'afterEach automatique et verifier precisement son comportement.
+test(
+  "afterEach-regression. l'echec de nettoyage d'une PREMIERE fixture n'empeche jamais la tentative de nettoyage de la fixture SUIVANTE",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { ctrl } = makeStopAllHarness();
+
+    // Fixture 1 : echec REEL et deterministe de terminateExactFixture --
+    // ownershipId volontairement absent de tout suivi processTree, donc
+    // assert.ok(state, ...) echoue AVANT tout process.kill (voir le
+    // mecanisme exact qui a laisse une racine orpheline en CI). Le PID nu
+    // (999999) n'est jamais interroge ni tue : l'assertion jette avant
+    // d'atteindre isAlive/process.kill dans terminateExactFixture.
+    const brokenFixture = {
+      pid: 999999,
+      ownershipId: `afterEach-regression-bogus-ownership-${Date.now()}`,
+      label: "fixture 1 (echec volontaire et reel)",
+    };
+
+    // Fixture 2 : un VRAI processus trackee par un VRAI ownershipId --
+    // doit malgre tout etre reellement termine par le nettoyage, meme si
+    // la fixture 1 (traitee avant elle dans la meme liste) a echoue.
+    const pReal = ctrl.startExecution("claude", CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"]);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootReal = ctrl.getExecution("claude").rootPid;
+    const realOwnershipId = ctrl.getExecution("claude").ownershipId;
+    const realFixture = {
+      pid: rootReal,
+      ownershipId: realOwnershipId,
+      label: "fixture 2 (reelle, doit survivre a l'echec de la fixture 1)",
+    };
+    assert.equal(isAlive(rootReal), true, "precondition : la fixture 2 doit etre reellement vivante avant le nettoyage");
+
+    let thrown = null;
+    try {
+      await cleanupTrackedFixtures([brokenFixture, realFixture]);
+    } catch (err) {
+      thrown = err;
+    }
+
+    assert.ok(thrown, "l'echec de la fixture 1 doit etre rapporte, jamais masque en succes");
+    assert.match(thrown.message, /fixture 1/, "le rapport d'echec doit identifier precisement la fixture fautive");
+    assert.equal(
+      isAlive(rootReal),
+      false,
+      "la fixture 2 (reelle) doit malgre tout avoir ete terminee, meme si la fixture 1 (traitee avant elle) a echoue"
+    );
+
+    await Promise.race([pReal, sleep(500)]);
   }
 );
 
@@ -606,12 +748,16 @@ test(
     const logs = [];
     const { quit, calls: quitCalls } = makeFakeQuit();
     const { closeServer, calls: closeCalls } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
+    let snapshotCalls = 0;
     const coordinator = createShutdownCoordinator({
       stopAllChildren: () => service.stopAll({ requestId: "electron-quit-K" }),
       closeServer,
       quit,
       deadlineMs: 5000,
       logDebug: (level, msg) => logs.push({ level, msg }),
+      persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+      captureProviderSnapshot: () => { snapshotCalls += 1; return {}; },
     });
 
     let prevented = false;
@@ -623,6 +769,13 @@ test(
     assert.equal(quitCalls.length, 1, "quit() doit etre appele exactement une fois");
     assert.equal(closeCalls.length, 1, "le serveur doit etre ferme exactement une fois, APRES le Stop-All verifie");
     assert.ok(logs.some((l) => /confirmees arretees/.test(l.msg)), "doit journaliser un succes verifie");
+    // SHUTDOWN-P1 : chemin propre -> jamais de marqueur de diagnostic ecrit
+    // (non-regression du comportement de fermeture rapide deja valide).
+    assert.deepEqual(shutdownDiagnosticCalls, [], "le chemin propre ne doit jamais ecrire de marqueur de fermeture non confirmee");
+    // SHUTDOWN-P2 : le chemin propre (delai jamais atteint) ne doit JAMAIS
+    // interroger l'instantane des providers -- zero surcout/changement de
+    // comportement sur le chemin deja valide.
+    assert.equal(snapshotCalls, 0, "captureProviderSnapshot ne doit jamais etre appele quand le delai n'est pas atteint");
     await p;
   }
 );
@@ -685,12 +838,14 @@ test(
     const logs = [];
     const { quit, calls: quitCalls } = makeFakeQuit();
     const { closeServer } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
     const coordinator = createShutdownCoordinator({
       stopAllChildren: () => service.stopAll({ requestId: "electron-quit-M" }),
       closeServer,
       quit,
       deadlineMs: 300, // volontairement plus court que la sequence de retry forcee
       logDebug: (level, msg) => logs.push({ level, msg }),
+      persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
     });
     const t0 = Date.now();
     coordinator.handleBeforeQuit({ preventDefault: () => {} });
@@ -702,10 +857,267 @@ test(
     assert.ok(elapsed < 3000, `le delai borne doit empecher un blocage prolonge (elapsed=${elapsed}ms)`);
     assert.ok(logs.some((l) => /delai borne/.test(l.msg)), "doit journaliser que le delai a ete atteint, jamais un faux succes");
     assert.ok(!logs.some((l) => /confirmees arretees/.test(l.msg)), "jamais de confirmation de terminaison alors que le delai a coupe court");
+    // SHUTDOWN-P1 : le marqueur doit etre ecrit exactement une fois, avec le
+    // reasonCode du delai — jamais de providers inventes (on ne sait pas
+    // encore lesquels a cet instant, voir shutdownCoordinator.js).
+    assert.equal(shutdownDiagnosticCalls.length, 1, "le marqueur doit etre ecrit exactement une fois sur la branche delai atteint");
+    assert.equal(shutdownDiagnosticCalls[0].reasonCode, "deadline_exceeded");
+    assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, []);
+    assert.equal(shutdownDiagnosticCalls[0].deadlineMs, 300);
 
     await Promise.race([p, sleep(500)]);
   }
 );
+
+test(
+  "M2. Electron shutdown : ownership non resolue mais resolue AVANT le delai global (pas deadlineHit) -> marqueur avec les providers reels",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { service, ctrl } = makeStopAllHarness({ retryDelaysMs: [30, 30, 30] });
+    const p = ctrl.startExecution("claude", process.execPath, DIRECT_LONG_RUNNING_ARGS);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootPid = ctrl.getExecution("claude").rootPid;
+    const ownershipId = ctrl.getExecution("claude").ownershipId;
+    trackExactFixture(rootPid, { ownershipId, label: "test M2 racine STOP_TIMEOUT force (resolu avant le delai)" });
+
+    const original = processTree.stopTracked;
+    processTree.stopTracked = async (id) => ({ ok: false, reasonCode: "PROCESS_TREE_STOP_TIMEOUT", ownershipId: id, message: "reviewer-forced-slow" });
+
+    const logs = [];
+    const { quit, calls: quitCalls } = makeFakeQuit();
+    const { closeServer } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
+    const coordinator = createShutdownCoordinator({
+      stopAllChildren: () => service.stopAll({ requestId: "electron-quit-M2" }),
+      closeServer,
+      quit,
+      // Delai global LARGE (reel) : la sequence de retry forcee (3 x 30ms +
+      // 4 appels stopTracked quasi instantanes car mockes) se termine bien
+      // avant lui -> cette branche n'est JAMAIS deadlineHit, c'est bien
+      // "unresolved_ownership" qui doit se declencher.
+      deadlineMs: 5000,
+      logDebug: (level, msg) => logs.push({ level, msg }),
+      persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+    });
+    coordinator.handleBeforeQuit({ preventDefault: () => {} });
+    await coordinator.waitForShutdown();
+
+    processTree.stopTracked = original;
+    assert.equal(quitCalls.length, 1);
+    assert.ok(!logs.some((l) => /delai borne/.test(l.msg)), "ne doit jamais etre confondu avec la branche deadlineHit");
+    assert.ok(logs.some((l) => /ownership non resolue/.test(l.msg)));
+    assert.equal(shutdownDiagnosticCalls.length, 1);
+    assert.equal(shutdownDiagnosticCalls[0].reasonCode, "unresolved_ownership");
+    assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, ["claude"], "les providers reellement connus doivent apparaitre, jamais une liste vide par defaut ici");
+
+    await Promise.race([p, sleep(500)]);
+  }
+);
+
+test("M3. Electron shutdown : stopAllChildren() rejette -> marqueur reasonCode stopAllChildren_error, jamais de providers inventes", async () => {
+  const logs = [];
+  const { quit, calls: quitCalls } = makeFakeQuit();
+  const { closeServer } = makeFakeCloseServer();
+  const shutdownDiagnosticCalls = [];
+  const coordinator = createShutdownCoordinator({
+    stopAllChildren: () => Promise.reject(new Error("boom-test-only")),
+    closeServer,
+    quit,
+    deadlineMs: 5000,
+    logDebug: (level, msg) => logs.push({ level, msg }),
+    persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+  });
+  coordinator.handleBeforeQuit({ preventDefault: () => {} });
+  await coordinator.waitForShutdown();
+
+  assert.equal(quitCalls.length, 1, "la fermeture doit quand meme aboutir malgre l'erreur");
+  assert.equal(shutdownDiagnosticCalls.length, 1);
+  assert.equal(shutdownDiagnosticCalls[0].reasonCode, "stopAllChildren_error");
+  assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, []);
+});
+
+// --- SHUTDOWN-P2 : options A (confirmation tardive pendant la fermeture du
+// serveur deja en cours) et B (instantane immediat des etats connus) ------
+
+test("P2-1a. confirmation tardive PENDANT une fermeture serveur deja en cours : succes complet -> aucun diagnostic conserve", async () => {
+  const logs = [];
+  const { quit, calls: quitCalls } = makeFakeQuit();
+  // closeServer prend 300ms (deja une attente REELLE et EXISTANTE, jamais
+  // ajoutee par ce correctif) : stopAllChildren se resout a 100ms, donc
+  // BIEN AVANT que closeServerBounded() ne termine -- la confirmation
+  // tardive est observee sans la moindre attente supplementaire.
+  const { closeServer } = makeFakeCloseServer(300);
+  const shutdownDiagnosticCalls = [];
+  const coordinator = createShutdownCoordinator({
+    stopAllChildren: () => new Promise((resolve) => setTimeout(() => resolve({ terminated: ["claude", "codex"], ownershipLost: [], unconfirmed: [], pending: [], notRunning: [] }), 100)),
+    closeServer,
+    quit,
+    deadlineMs: 50, // delai global atteint tres vite, AVANT la resolution de stopAllChildren
+    logDebug: (level, msg) => logs.push({ level, msg }),
+    persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+    captureProviderSnapshot: () => ({ claude: "stopping", codex: "stopping" }),
+  });
+  coordinator.handleBeforeQuit({ preventDefault: () => {} });
+  await coordinator.waitForShutdown();
+
+  assert.equal(quitCalls.length, 1);
+  assert.ok(logs.some((l) => /confirmation tardive/.test(l.msg) && /finalement confirmees arretees/.test(l.msg)));
+  assert.deepEqual(shutdownDiagnosticCalls, [], "une confirmation tardive totalement reussie ne doit laisser AUCUN diagnostic (rien n'est reellement reste non resolu)");
+});
+
+test("P2-1b. confirmation tardive PENDANT une fermeture serveur deja en cours : toujours non resolu -> diagnostic avec les providers REELS, jamais inventes", async () => {
+  const logs = [];
+  const { quit, calls: quitCalls } = makeFakeQuit();
+  const { closeServer } = makeFakeCloseServer(300);
+  const shutdownDiagnosticCalls = [];
+  const coordinator = createShutdownCoordinator({
+    stopAllChildren: () => new Promise((resolve) => setTimeout(() => resolve({ terminated: ["claude"], ownershipLost: [], unconfirmed: ["codex"], pending: [], notRunning: [] }), 100)),
+    closeServer,
+    quit,
+    deadlineMs: 50,
+    logDebug: (level, msg) => logs.push({ level, msg }),
+    persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+    captureProviderSnapshot: () => ({ claude: "stopping", codex: "stopping" }),
+  });
+  coordinator.handleBeforeQuit({ preventDefault: () => {} });
+  await coordinator.waitForShutdown();
+
+  assert.equal(quitCalls.length, 1);
+  assert.ok(logs.some((l) => /confirmation tardive/.test(l.msg) && /codex/.test(l.msg)));
+  assert.equal(shutdownDiagnosticCalls.length, 1, "doit persister exactement une fois, avec le resultat REEL tardif, pas l'instantane initial");
+  assert.equal(shutdownDiagnosticCalls[0].reasonCode, "unresolved_ownership");
+  assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, ["codex"]);
+});
+
+test("P2-2. fermeture immediate du serveur (closeServer synchrone) : quit() n'attend JAMAIS la confirmation tardive, aucune attente ajoutee", async () => {
+  const { quit, calls: quitCalls } = makeFakeQuit();
+  const { closeServer } = makeFakeCloseServer(0); // synchrone, aucun delai
+  const shutdownDiagnosticCalls = [];
+  let strayResolvedAt = null;
+  const coordinator = createShutdownCoordinator({
+    stopAllChildren: () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          strayResolvedAt = Date.now();
+          resolve({ terminated: ["claude"], ownershipLost: [], unconfirmed: [], pending: [], notRunning: [] });
+        }, 300); // bien APRES deadlineMs ET apres la fermeture (immediate) du serveur
+      }),
+    closeServer,
+    quit,
+    deadlineMs: 50,
+    logDebug: () => {},
+    persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+    captureProviderSnapshot: () => ({ claude: "stopping" }),
+  });
+  const t0 = Date.now();
+  coordinator.handleBeforeQuit({ preventDefault: () => {} });
+  await coordinator.waitForShutdown();
+  const quitAt = Date.now();
+
+  assert.equal(quitCalls.length, 1);
+  assert.ok(quitAt - t0 < 250, `quit() doit survenir bien avant la resolution tardive (300ms), observe=${quitAt - t0}ms`);
+  assert.ok(strayResolvedAt === null || quitAt <= strayResolvedAt, "quit() ne doit jamais attendre la promesse orpheline quand la fermeture serveur est deja immediate");
+  // Rien de confirme a cet instant (l'instantane initial dit "stopping",
+  // jamais "confirme non resolu") -> reasonCode generique, provider absent.
+  assert.equal(shutdownDiagnosticCalls.length, 1);
+  assert.equal(shutdownDiagnosticCalls[0].reasonCode, "deadline_exceeded");
+  assert.deepEqual(shutdownDiagnosticCalls[0].unresolvedProviders, []);
+});
+
+test(
+  "P2-3. deux providers reels avec des etats DIFFERENTS au moment du delai : un confirme non-resolu (ownership_lost), un toujours en verification (stopping) -- jamais confondus",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const { service, ctrl } = makeStopAllHarness({ retryDelaysMs: [300, 300, 300] });
+
+    // claude : harnais tue reellement AVANT toute demande de Stop -> au
+    // moment ou stopAll() le lira, il sera deja ownership_lost (confirme).
+    const pClaude = ctrl.startExecution("claude", process.execPath, DIRECT_LONG_RUNNING_ARGS);
+    await waitFor(() => ctrl.getExecution("claude")?.state === "running", 5000);
+    const rootClaude = ctrl.getExecution("claude").rootPid;
+    const ownershipIdClaude = ctrl.getExecution("claude").ownershipId;
+    trackExactFixture(rootClaude, { ownershipId: ownershipIdClaude, label: "test P2-3 racine claude ownership_lost" });
+    const harnessPidClaude = processTree.getOwnershipState(ownershipIdClaude).harnessPid;
+    process.kill(harnessPidClaude, "SIGKILL");
+    await waitFor(() => !isAlive(harnessPidClaude), 3000);
+
+    // codex : genuinement en cours d'arret (stopTracked ralenti), encore
+    // "stopping" au moment du delai -- jamais confirme dans un sens ou l'autre.
+    const pCodex = ctrl.startExecution("codex", CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"]);
+    await waitFor(() => ctrl.getExecution("codex")?.state === "running", 5000);
+    const rootCodex = ctrl.getExecution("codex").rootPid;
+    const ownershipIdCodex = ctrl.getExecution("codex").ownershipId;
+    trackExactFixture(rootCodex, { ownershipId: ownershipIdCodex, label: "test P2-3 racine codex" });
+
+    const original = processTree.stopTracked;
+    processTree.stopTracked = async (id) => {
+      if (id === ownershipIdCodex) {
+        await sleep(800); // plus long que le deadlineMs du test ci-dessous
+      }
+      return original(id);
+    };
+
+    const logs = [];
+    const { quit, calls: quitCalls } = makeFakeQuit();
+    const { closeServer } = makeFakeCloseServer();
+    const shutdownDiagnosticCalls = [];
+    try {
+      const coordinator = createShutdownCoordinator({
+        stopAllChildren: () => service.stopAll({ requestId: "electron-quit-P2-3" }),
+        closeServer,
+        quit,
+        deadlineMs: 300, // claude deja ownership_lost depuis longtemps ; codex encore "stopping" a cet instant
+        logDebug: (level, msg) => logs.push({ level, msg }),
+        persistShutdownDiagnostic: (payload) => shutdownDiagnosticCalls.push(payload),
+        captureProviderSnapshot: () => ({
+          claude: ctrl.getExecution("claude")?.state ?? null,
+          codex: ctrl.getExecution("codex")?.state ?? null,
+        }),
+      });
+      coordinator.handleBeforeQuit({ preventDefault: () => {} });
+      await coordinator.waitForShutdown();
+
+      assert.equal(quitCalls.length, 1);
+      assert.ok(
+        logs.some((l) => /verification toujours en cours/.test(l.msg) && /codex/.test(l.msg)),
+        "codex (encore stopping) doit etre journalise comme en verification, jamais comme confirme"
+      );
+      assert.equal(shutdownDiagnosticCalls.length, 1);
+      assert.equal(shutdownDiagnosticCalls[0].reasonCode, "unresolved_ownership", "claude (ownership_lost, confirme) doit faire basculer le reasonCode");
+      assert.deepEqual(
+        shutdownDiagnosticCalls[0].unresolvedProviders,
+        ["claude"],
+        "SEUL claude (confirme) doit apparaitre -- jamais codex, dont rien n'est encore confirme a cet instant"
+      );
+    } finally {
+      processTree.stopTracked = original;
+      await Promise.race([pCodex, sleep(2000)]);
+      await Promise.race([pClaude, sleep(500)]);
+    }
+  }
+);
+
+// --- SHUTDOWN-P2, point 7 : non-regression structurelle des protections
+// Windows -- aucune cancellation n'est jamais introduite -----------------
+
+test("P2-4. aucun AbortController/AbortSignal n'est jamais introduit dans processTree.js ou executionOwnership.js (aucune cancellation de l'autorite de terminaison)", () => {
+  const fsSync = require("node:fs");
+  const processTreeSource = fsSync.readFileSync(require.resolve("../orchestrator/processTree"), "utf8");
+  const executionOwnershipSource = fsSync.readFileSync(require.resolve("../orchestrator/executionOwnership"), "utf8");
+  assert.doesNotMatch(processTreeSource, /AbortController|AbortSignal/);
+  assert.doesNotMatch(executionOwnershipSource, /AbortController|AbortSignal/);
+});
+
+test("P2-5. les valeurs par defaut deadlineMs=5000 et serverCloseFallbackMs=2000 n'ont pas change (aucun changement de timeout)", () => {
+  const fsSync = require("node:fs");
+  const coordinatorSource = fsSync.readFileSync(require.resolve("../orchestrator/shutdownCoordinator"), "utf8");
+  assert.match(coordinatorSource, /deadlineMs\s*=\s*5000/);
+  assert.match(coordinatorSource, /serverCloseFallbackMs\s*=\s*2000/);
+  const mainJsSource = fsSync.readFileSync(require.resolve("../main"), "utf8");
+  const serverJsSource = fsSync.readFileSync(require.resolve("../server"), "utf8");
+  assert.ok((mainJsSource.match(/deadlineMs:\s*5000/g) || []).length >= 1);
+  assert.ok((serverJsSource.match(/deadlineMs:\s*5000/g) || []).length >= 1);
+});
 
 test("N. Electron before-quit reentrant : aucune boucle recursive, une seule sequence d'arret reellement executee", async () => {
   let stopAllCalls = 0;

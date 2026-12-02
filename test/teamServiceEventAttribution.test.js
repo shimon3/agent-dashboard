@@ -95,6 +95,12 @@ function baseDeps(overrides = {}) {
     logDebug: () => {},
     stateFile: tempStateFile(),
     dispatcherRetryIntervalMs: 10,
+    // Isole createWorktree/removeWorktree/... du VRAI ~/.agent-dashboard :
+    // sans ca, worktreeService.js retombe sur defaultWorktreesRoot()
+    // (os.homedir()/.agent-dashboard/worktrees) des que le vrai module est
+    // injecte (voir hangingWorktreeService ci-dessous, qui spread le vrai
+    // worktreeService) — meme convention que les autres fichiers de test.
+    worktreesRoot: tempDir("hist-v1b1-worktrees-"),
     worktreeService: makeFakeWorktreeService(),
     ...overrides,
   };
@@ -132,6 +138,26 @@ test("plan_rejected (via analyze() reel, plan invalide) porte le projectId reel 
   // payload explicite, jamais via runId.
   assert.equal(rejected.runId, null);
   assert.equal(resolveEventProjectId(rejected, []), rejected.payload.projectId);
+});
+
+test("analysis_stopped (via analyze() reel, arret volontaire stoppedByUser=true) porte le projectId reel dans son payload", async () => {
+  const projectDir = tempProjectDir();
+  const runOnce = makeQueuedRunOnce([async () => ({ code: -1, output: "", stoppedByUser: true })]);
+  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  await assert.rejects(service.analyze({ goal: "objectif" }), (err) => err.apiCode === "ANALYSIS_STOPPED");
+
+  const events = decisions.getEvents();
+  const stopped = events.find((e) => e.type === "analysis_stopped");
+  assert.ok(stopped, "analysis_stopped doit avoir ete journalise");
+  assert.equal(typeof stopped.payload.projectId, "string", "projectId doit etre une chaine non vide");
+  assert.ok(stopped.payload.projectId.length > 0);
+  // Aucun run n'existe encore : le resolveur ne peut resoudre que via ce
+  // payload explicite (voir PROJECT_SCOPED_WITHOUT_RUN), jamais via runId --
+  // EXACTEMENT la meme preuve que plan_rejected ci-dessus, pour le nouveau
+  // type ajoute a la whitelist.
+  assert.equal(stopped.runId, null);
+  assert.equal(resolveEventProjectId(stopped, []), stopped.payload.projectId);
+  assert.equal(events.some((e) => e.type === "plan_rejected"), false, "un arret volontaire ne doit jamais journaliser plan_rejected");
 });
 
 test("team_analysis (via analyze() reel, plan valide) porte le projectId reel dans son payload", async () => {

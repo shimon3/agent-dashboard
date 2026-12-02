@@ -256,7 +256,8 @@ test("buildWorktreePath : chemin court, confine sous la racine, jamais l'UUID co
   const taskId = crypto.randomUUID();
   const result = worktreeService.buildWorktreePath({ worktreesRoot: t.worktreesRoot, projectId, runId, taskId });
   assert.equal(result.ok, true);
-  assert.ok(result.path.startsWith(path.resolve(t.worktreesRoot) + path.sep));
+  const canonicalRoot = fs.realpathSync.native(t.worktreesRoot);
+  assert.ok(result.path.startsWith(canonicalRoot + path.sep));
   assert.ok(!result.path.includes(runId), "l'UUID complet ne doit jamais apparaitre dans le chemin (risque MAX_PATH Windows)");
   assert.ok(result.path.includes(worktreeService.shortId(runId)));
 });
@@ -564,6 +565,27 @@ test("removeWorktree : refuse un chemin strictement exterieur a la racine", asyn
   assert.equal(result.ok, false);
   assert.equal(result.code, "PATH_OUTSIDE_ROOT");
 });
+
+test(
+  "isPathContained : Linux conserve la casse et refuse un repertoire frere qui differe seulement par la casse",
+  { skip: process.platform === "linux" ? false : "test specifique aux systemes Linux sensibles a la casse" },
+  async () => {
+    const parent = tempDir("wt-linux-case-");
+    const root = path.join(parent, "Root");
+    const caseSibling = path.join(parent, "root");
+    const outside = path.join(caseSibling, "aaaaaaaaaaaaaaaa", "11111111", "22222222");
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const result = await worktreeService.removeWorktree({
+      projectDir: parent,
+      worktreePath: outside,
+      worktreesRoot: root,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "PATH_OUTSIDE_ROOT");
+  }
+);
 
 test("isPathContained (via buildWorktreePath) : un segment intermediaire remplace par une jonction Windows est detecte", async (t) => {
   const projectId = randomProjectId();

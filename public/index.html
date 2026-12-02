@@ -640,6 +640,13 @@
         <div class="team-history-list" id="teamHistoryList"></div>
         <div class="team-history-detail" id="teamHistoryDetail" hidden></div>
       </section>
+      <!-- Historique des orchestrations classiques (maitre/esclave), persiste
+           cote serveur (orchestrator/classicHistory.js), lecture seule. -->
+      <section class="team-history panel-card" id="classicHistorySection" hidden>
+        <h3 data-i18n="history.classicTitle">Classic orchestrations</h3>
+        <div class="team-history-list" id="classicHistoryList"></div>
+        <div class="team-history-detail" id="classicHistoryDetail" hidden></div>
+      </section>
     </section>
 
     <!-- TIMELINE (HIST-V1D) — journal complet des evenements d'UN projet,
@@ -746,9 +753,10 @@
     <section class="view-page" id="view-providers" hidden>
       <div class="view-page-header"><div><h2 data-i18n="nav.providers">Providers</h2><p data-i18n="providers.subtitle">Claude et Codex — les deux seuls providers supportes</p></div></div>
       <div class="accounts-bar">
-        <button type="button" class="stop-all-btn" id="stopAllBtn" data-i18n-title="providers.stopAllTitle">
-          <span class="icon icon-sm" data-icon="stop-circle"></span><span data-i18n="providers.stopAll">STOP ALL</span>
+        <button type="button" class="stop-all-btn" id="stopAllBtn" data-i18n-title="providers.stopAllTitle" aria-describedby="stopAllStatus">
+          <span class="icon icon-sm" data-icon="stop-circle" aria-hidden="true"></span><span id="stopAllBtnLabel" data-i18n="providers.stopAll">STOP ALL</span>
         </button>
+        <p class="stop-all-status" id="stopAllStatus" role="status" aria-live="polite" hidden></p>
 
         <div class="provider-card panel-card">
           <div class="provider-card-head">
@@ -931,8 +939,11 @@
       <span class="run-panel-goal-label" data-i18n="run.objective">Objective</span>
       <p class="run-panel-goal" id="runPanelGoal"></p>
       <div class="run-panel-actions" id="runPanelActions">
-        <button id="teamStopBtn" class="btn-ghost btn-small" data-i18n="run.stopTeam">Arreter l'equipe</button>
+        <button id="teamStopBtn" class="btn-ghost btn-small" data-i18n="run.stopTeam" aria-describedby="teamStopStatus">Arreter l'equipe</button>
       </div>
+      <!-- SEC-P1C : resultat de l'arret du run, HORS de #runPanelActions (masque
+           des que le run est arrete) pour rester lisible apres l'interruption. -->
+      <p class="stop-all-status team-stop-status" id="teamStopStatus" role="status" aria-live="polite" hidden></p>
     </section>
 
     <!-- Acceptance Criteria : agregation cote frontend de task.acceptanceCriteria
@@ -1025,6 +1036,8 @@
 <script src="icons.js"></script>
 <script src="timelineHelpers.js"></script>
 <script src="chatHelpers.js"></script>
+<script src="stopAllOutcome.js"></script>
+<script src="teamStopOutcome.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

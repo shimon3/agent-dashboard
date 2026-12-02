@@ -102,9 +102,9 @@ test("eventKey distingue un evenement logDecision (type=decision, categorie dans
   assert.equal(eventKey({ type: "decision", payload: {} }), "decision");
 });
 
-test("PROJECT_SCOPED_WITHOUT_RUN contient exactement les 3 types attendus, ni plus ni moins", () => {
+test("PROJECT_SCOPED_WITHOUT_RUN contient exactement les 4 types attendus, ni plus ni moins", () => {
   assert.deepEqual(
     [...PROJECT_SCOPED_WITHOUT_RUN].sort(),
-    ["decision:team_analysis", "decision:team_proposal_edit", "plan_rejected"].sort()
+    ["analysis_stopped", "decision:team_analysis", "decision:team_proposal_edit", "plan_rejected"].sort()
   );
 });

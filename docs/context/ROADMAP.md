@@ -32,29 +32,32 @@ Sépare strictement ce qui est **fait** (vérifié dans le code, testé) de ce q
 
 **Précision (pour éviter toute confusion avec HIST-V1/V2 ci-dessus) :** la ligne "Chat direct... historique par agent" en tête de cette liste désigne trois choses distinctes, à ne jamais confondre : (a) l'ancien fil `chatHistory` de `server.js`, en mémoire uniquement — **désormais remplacé** par la persistance par projet ci-dessus (Étape 1) ; (b) le simple indicateur booléen de continuité de session CLI (`session-state.json`, `--continue`/`resume --last`), qui permet d'enchaîner les appels CLI sans tout réexpliquer mais ne restaure pas l'historique affiché ; (c) la reprise **explicite et vérifiée** d'une session CLI associée à une discussion précise (Étape 2 ci-dessus), distincte de (b) car scopée à une conversation, jamais automatique, et refusée si l'id de session ne peut pas être vérifié sur disque. Aucune des trois n'est la Timeline HIST-V1/V2 (registre de projets + événements + jalons, persistée séparément). **Ceci met à jour une affirmation antérieure de ce fichier** ("il n'existe aujourd'hui aucune sauvegarde/reprise du contenu des conversations de chat à travers un redémarrage") qui était exacte au 2026-09-30 mais ne l'est plus depuis le commit `7be52ee` (2026-10-01, désormais sur `origin/master`).
 
+## DONE — session du 2026-12-02 (branche `sec-p1e-codex-sandbox-audit`)
+
+- **SEC-P1A → SEC-P1F** (avant cette session, déjà sur la branche) : identité d'exécution, arrêt ciblé d'un run Équipe (HTTP + UI), audit du sandbox Codex (downgrade jamais présenté comme un succès), lancements Windows tardifs (`processTree`/`executionOwnership`).
+- **P1.5D sous-étapes 1 à 3** (déjà présentes dans le code, la doc était en retard) : `expectedBranch` capturée à la création du worktree et transmise à `inspectMainIntegrationState`/`cherryPickIntoMain`, métadonnées de reprise persistées atomiquement, recovery Git réel au redémarrage (`inspectIntegrationRecovery`).
+- **P1.5D sous-étape 4** : l'agent "fantôme" d'une tâche forcée `failed` au redémarrage est remis en `error`/`currentTaskId=null` (portage de la WIP `44c2e41` + 2 tests).
+- **Nettoyage automatique des worktrees intégrés** : à la fin d'un run `done`, `git worktree remove` (jamais `--force`, un worktree sale est conservé) ; la branche est conservée. Actif en production (`server.js`), désactivable avec `AGENT_DASHBOARD_KEEP_WORKTREES=1`. Voir [`DECISIONS.md`](./DECISIONS.md).
+- **Diagnostic `UNEXPECTED_BRANCH`** : branche attendue/réelle et message lisible dans `task.integrationError` et dans la raison d'escalade.
+- **Badge d'intégration Git** sur les cartes du Task Board (à intégrer / intégrée / conflit / échec / interrompue + message d'erreur), FR/EN/HE.
+- **Historique persistant de l'orchestration classique** : `orchestrator/classicHistory.js` (`~/.agent-dashboard/classic-history.json`, 100 entrées max, écriture atomique), routes `GET /api/classic/history[/:id]`, section dans la vue Historique.
+- **ISSUE-003** : test croisé `test/templatesFrontendParity.test.js` (le frontend et le serveur composent exactement le même objectif de template).
+
 ## IN PROGRESS
 
-Rien n'est en cours d'implémentation ni en attente de push. **Checkpoint actuel : `HEAD` local = `origin/master` = `d39b0d7`, 0 commit ahead / 0 behind**, vérifié le 2026-10-01 par un vrai `git fetch origin` suivi d'une comparaison directe des hash (pas seulement la ref locale avant fetch). Les 6 commits précédemment documentés ici comme "locaux, non poussés" (`5c759be`, `7be52ee`, `a8e9913`, `bc99a44`, `b5ca019`, `069a22e`) ainsi que `28bf162` et `d39b0d7` sont tous confirmés sur `origin/master` — voir [`CURRENT_STATE.md`](./CURRENT_STATE.md), section "Current checkpoint", pour le détail de la vérification. `git status --porcelain` ne montre que les 5 mêmes éléments non suivis de longue date (`backups/`, 3× `.bak-secp06-electron`, `package-lock.json`) — aucun fichier suivi modifié.
+Branche `sec-p1e-codex-sandbox-audit`, poussée sur `github`, **non fusionnée dans `master`** (PR à relire/fusionner par le propriétaire du dépôt).
 
-Un diagnostic ouvert (non un correctif) reste actif, **statut inchangé, aucun correctif tenté ni proposé** : [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md) ISSUE-011, un échec de test intermittent localisé structurellement (`listWorktrees`/`git worktree list --porcelain`, avant tout appel au contrôle d'attributs) mais dont la cause exacte n'a pas été établie malgré plusieurs tentatives de reproduction, y compris sous charge délibérément accrue. **OPEN.**
+ISSUE-011 (perte intermittente de `stdout` d'un appel Git en test) reste **OPEN**, inchangé.
 
 ## NEXT
 
-Pas encore commencé, mais directement suggéré par les limitations notées à la fin de P1.5C2 (voir [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md)) :
-
-- **P1.5D — recovery intelligent au redémarrage** : aujourd'hui, une intégration interrompue en plein vol (`integrating`) au moment d'un crash est toujours marquée conservativement `interrupted` + escaladée. Une vérification Git réelle post-crash pourrait distinguer "le cherry-pick a réellement abouti juste avant le crash" de "rien ne s'est passé", et lever l'escalade dans le premier cas.
-- **Suivi d'un `expectedBranch` par run** pour un diagnostic plus précis quand le dépôt principal est sur la mauvaise branche au moment de l'intégration.
-- **Nettoyage automatique des worktrees** intégrés (aujourd'hui aucun n'est jamais supprimé automatiquement).
-
-Aucun de ces points n'est un plan agréé — ce sont des pistes déduites des limitations documentées, à valider explicitement avant tout début d'implémentation.
-
-**HIST-V2E :** recherché explicitement (code source et documentation) au 2026-09-30 — **aucune trace**. HIST-V2 s'arrête à V2D (`33bf9cb`, mode Tous/Jalons/Événements dans l'UI Timeline). Aucune étape suivante n'est définie ; rien n'est inventé ici tant qu'une décision explicite n'est pas prise.
+- **Boucle adaptative de l'orchestration classique — décision de conception requise** : le maître exécute ses propres sous-tâches EN PARALLÈLE de l'esclave ; un CLI ne fait qu'une chose à la fois. Le faire relire après chaque sous-tâche supprimerait ce parallélisme et doublerait le coût en tokens. Options : (a) relecture seulement aux points de synchronisation (fin de chaque "vague"), (b) mode séquentiel optionnel avec relecture, (c) abandonner l'idée au profit du mode Équipe (qui a déjà QA + remédiation).
+- **Nettoyage des worktrees d'anciens runs** (antérieurs à cette fonctionnalité, ou runs `failed`/`stopped`) : action manuelle depuis l'UI, jamais automatique.
+- **Reprise de session CLI par agent** (`sessionIds.js` n'est utilisé aujourd'hui que pour la reprise de conversation) : à mesurer avant de câbler — voir ISSUE-004.
 
 ## LATER
 
-- Boucle adaptative pour Classic Orchestration : faire relire chaque résultat de sous-tâche par le maître avant de lancer la suivante (aujourd'hui : planification unique au début, revue seulement à la toute fin).
-- Verrou de fichiers partagé pour Classic Orchestration si plusieurs sous-tâches devaient un jour tourner en parallèle (aujourd'hui : toujours séquentiel).
-- Historique persistant pour Classic Orchestration (aujourd'hui : en mémoire uniquement, perdu au redémarrage — contrairement au mode Équipe, déjà persisté).
+- Verrou de fichiers partagé pour Classic Orchestration si plusieurs sous-tâches d'un même agent devaient un jour tourner en parallèle.
 - Mesurer l'intérêt réel de brancher `orchestrator/sessionIds.js` (reprise de session CLI par agent, pas seulement par dossier de projet) avant de l'intégrer — voir [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md) ISSUE-004.
 
 ## IDEAS

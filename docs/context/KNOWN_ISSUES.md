@@ -74,7 +74,7 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 ## ISSUE-003 — `templates.js::buildAnalyzeGoal` est testé mais dupliqué côté frontend au lieu d'être appelé
 
-**Status:** OPEN — confirmé et reproduit à nouveau (re-vérifié par grep/lecture directe), duplication **délibérée et documentée dans le code**, pas un oversight — incohérence mineure, sans impact fonctionnel connu aujourd'hui.
+**Status:** CLOSED (2026-12-02) — duplication conservée (script navigateur sans `require()`), mais désormais vérifiée mécaniquement par `test/templatesFrontendParity.test.js`, qui extrait `composeTemplateGoal` de `public/app.js` et la compare à `buildAnalyzeGoal` pour chaque template : toute divergence future casse le test.
 **Severity:** Low
 
 **Description:** `orchestrator/templates.js::buildAnalyzeGoal(templateId, goal)` compose le texte d'objectif enrichi envoyé à `/api/team/analyze` quand un template est utilisé, et est couvert par `test/templates.test.js`. Mais **aucune route de `server.js` ne l'appelle** — le frontend (`public/app.js`, fonction `composeTemplateGoal`, ligne 3286) réimplémente indépendamment exactement la même composition de chaîne côté client, puis appelle `/api/team/analyze` avec le texte déjà composé. Le commentaire juste au-dessus de `composeTemplateGoal` (`app.js`, lignes 3280-3285) **explique lui-même** cette duplication : `public/app.js` est un script navigateur sans accès à `require()`, donc la logique de `orchestrator/templates.js` ne peut pas y être partagée telle quelle — la duplication est un choix assumé par l'auteur original, pas une omission.
@@ -91,7 +91,7 @@ Preuves compactes déjà acquises : tests adversariaux Blocker #1, intégration 
 
 ## ISSUE-004 — `orchestrator/sessionIds.js` est construit et testé mais jamais câblé
 
-**Status:** OPEN — dette technique connue, documentée dans le code source lui-même
+**Status:** OPEN (mis à jour 2026-12-02) — `sessionIds.js` est désormais importé (`server.js`, `teamService.js`) pour la reprise **vérifiée** d'une conversation (Historique des conversations, Étape 2). La reprise de session **par agent** dans le mode Équipe reste non câblée, volontairement, tant que son gain n'est pas mesuré.
 **Severity:** Low (fonctionnalité d'optimisation, pas de correction)
 
 **Description:** Module complet (`detectCapabilities`, `issueClaudeSessionId`, `discoverCodexSessionId`) et testé (`test/sessionIds.test.js`, 12 tests) pour permettre une reprise de session CLI **par agent** (plutôt que le simple booléen `continueSession` actuellement utilisé, qui enchaîne sur la dernière session connue **par dossier de projet**, pas par agent). `teamService.js` ne l'importe ni ne l'appelle nulle part — un commentaire dans `teamService.js` (`buildTaskPrompt`, ~ligne 1339) le reconnaît explicitement comme "DETTE P1" dont l'intérêt réel n'a pas encore été mesuré.
@@ -341,6 +341,23 @@ Deux tentatives de capture ETW (`Microsoft-Windows-Kernel-File`, PowerShell éle
 
 ---
 
+## ISSUE-012 — `test/processTree.test.js` « SEC-P1F R3 » échoue systématiquement sur cette machine (2026-12-02)
+
+**Status:** OPEN — environnemental, pas une régression du code.
+**Severity:** Low (comportement observé = fail-closed, jamais un faux succès)
+
+**Observation :** le test attend qu'un lancement tardif annulé (`lateSpawnDeadlineMs: 300`, hook `delayBeforeSpawnMs: 2500`) soit **prouvé** non démarré (`state: "stopped"`, `spawnPhase: "not_started"`). Sur la machine de développement, le 2026-12-02, l'état final est `launch_unresolved` (harnais vivant, `rootPid: null`) : la preuve d'annulation n'arrive pas dans le délai, l'ownership reste donc retenue (fail-closed). 3 échecs sur 3 en isolé (`--test-name-pattern="SEC-P1F R3"`).
+
+**Pas une régression :** échoue à l'identique sur `81e87d3` (le commit qui l'a introduit et validé vert le 2026-11-17, worktree détaché dédié). Aucun commit depuis ne touche `processTree.js`/`windowsJobLauncher.cs`. Le reste de `processTree.test.js` passe (35/37, 1 skip plateforme).
+
+**Hypothèse (non prouvée) :** délai de démarrage/réponse du harnais PowerShell plus long aujourd'hui (état machine, mise à jour Windows/Defender) que la marge du test (300 ms).
+
+**Direction proposée :** mesurer le temps d'aller-retour réel de la commande d'annulation du harnais avant de toucher au code ; si la marge du test est seule en cause, l'élargir (le comportement produit reste fail-closed dans tous les cas).
+
+**Also observed le même jour, sous charge uniquement :** `processTree.test.js` « SEC-P0.7 blocker #2 C/D », `teamServiceIntegration.test.js` « A -> B, remediation… » (ENOENT sur `b.txt`), `teamServiceWorktree.test.js` « objectif sum » (délai) ont échoué pendant un `npm test` lancé en parallèle d'autres processus lourds. `teamServiceWorktree.test.js` relancé seul : 23/23.
+
+---
+
 ## Éléments non-bloquants identifiés pendant les revues SEC-P0.7 (2026-09-23)
 
 Chacun explicitement analysé et classé pendant les revues finales/post-correctif — aucun ne constitue un blocker SEC-P0.7 ni un défaut de sécurité/correction actuellement atteignable.
@@ -355,8 +372,8 @@ Chacun explicitement analysé et classé pendant les revues finales/post-correct
 
 ## Limitations connues (pas des bugs — des choix ou des lacunes assumées)
 
-- **Aucun nettoyage automatique des worktrees** — accumulent sous `~/.agent-dashboard/worktrees/` indéfiniment (décision assumée, voir [`DECISIONS.md`](./DECISIONS.md)).
-- **Pas de vérification Git réelle au redémarrage** pour un run interrompu en pleine intégration (`integrating`) — toujours marqué `interrupted` et escaladé, jamais une tentative de déterminer si le cherry-pick a réellement abouti avant le crash. Conservateur par construction, pas une lacune de conception mais un choix P1.5C2 délibéré (P1.5D pourrait l'améliorer, non commencé).
-- **Pas d'`expectedBranch` explicite** suivi pour un run — `inspectMainIntegrationState`/`cherryPickIntoMain` sont appelés sans ce paramètre optionnel, donc un dépôt principal sur la "mauvaise branche" n'a pas de code d'erreur dédié (il est néanmoins bloqué comme tout autre état incohérent — juste sans diagnostic précis).
+- **Nettoyage des worktrees limité aux runs `done` entièrement intégrés** (depuis 2026-12-02) — les worktrees de runs `failed`/`stopped`/en revue humaine, ou antérieurs à cette fonctionnalité, s'accumulent toujours sous `~/.agent-dashboard/worktrees/` (voir [`DECISIONS.md`](./DECISIONS.md)).
+- ~~Pas de vérification Git réelle au redémarrage~~ — **résolu par P1.5D sous-étape 3** (`inspectIntegrationRecovery`) : une intégration interrompue dont le cherry-pick est prouvé abouti n'est plus escaladée.
+- ~~Pas d'`expectedBranch` explicite~~ — **résolu par P1.5D sous-étape 2**, diagnostic lisible (`expectedBranch`/`actualBranch`) depuis 2026-12-02.
 - **Une seule orchestration Classic à la fois** — documenté dans le README racine, limite MVP assumée.
 - **Aucune authentification sur le dashboard lui-même** — voir [`SECURITY.md`](./SECURITY.md), prévu pour un usage local uniquement.

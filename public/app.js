@@ -86,8 +86,14 @@ document.getElementById("errorBannerClose").addEventListener("click", () => {
   errorBanner.hidden = true;
 });
 
-function showError(message) {
+// `tone` optionnel ("error" par defaut, inchange pour tous les appels
+// existants) : "neutral" pour un arret VOLONTAIRE (ex. analyse interrompue
+// par Stop-All) qui ne doit jamais avoir l'air d'une vraie erreur technique
+// (meme principe que le ton neutre du bouton TOUT ARRETER, voir
+// public/stopAllOutcome.js).
+function showError(message, tone = "error") {
   errorBannerText.textContent = message;
+  errorBanner.classList.toggle("is-neutral", tone === "neutral");
   errorBanner.hidden = false;
 }
 
@@ -323,7 +329,10 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
     const view = btn.dataset.view;
     setView(view);
     if (view === "team" || view === "tasks") refreshTeamState();
-    if (view === "history") refreshTeamHistory();
+    if (view === "history") {
+      refreshTeamHistory();
+      refreshClassicHistory();
+    }
     if (view === "timeline") initTimelineView();
     if (view === "templates") renderTemplatesGrid();
     if (view === "reports") loadReports();
@@ -424,7 +433,7 @@ function setState(agent, status) {
   const el = states[agent];
   const lane = lanes[agent];
   if (!el || !lane) return;
-  lane.classList.remove("busy", "error");
+  lane.classList.remove("busy", "error", "stopped");
   if (status === "running") {
     el.textContent = t("status.running");
     lane.classList.add("busy");
@@ -433,6 +442,11 @@ function setState(agent, status) {
   } else if (status === "error") {
     el.textContent = t("status.error");
     lane.classList.add("error");
+  } else if (status === "stopped") {
+    // Arret VOLONTAIRE (Stop-All / Stop manuel) : jamais la meme
+    // presentation qu'une vraie erreur technique (voir handleOrchestrationStatus).
+    el.textContent = t("status.stopped");
+    lane.classList.add("stopped");
   } else if (status === "") {
     el.textContent = t("status.waiting");
   } else {
@@ -513,7 +527,7 @@ function addHandoffEntry(entry) {
 function setSubtaskStatus(index, status, assignee) {
   const li = planList.children[index];
   if (li) {
-    li.classList.remove("running", "done", "error", "skipped");
+    li.classList.remove("running", "done", "error", "skipped", "stopped");
     li.classList.add(status);
   }
   if (assignee) updateLaneFromSubtasks(assignee);
@@ -526,6 +540,9 @@ function updateLaneFromSubtasks(agent) {
     setState(agent, "running");
   } else if (items.some((li) => li.classList.contains("error"))) {
     setState(agent, "error");
+  } else if (items.some((li) => li.classList.contains("stopped"))) {
+    // Arret volontaire : jamais confondu avec une erreur (voir setState).
+    setState(agent, "stopped");
   } else if (items.every((li) => li.classList.contains("done"))) {
     setState(agent, "done");
   }
@@ -645,6 +662,7 @@ function connect() {
         break;
       case "orchestration-status":
         handleOrchestrationStatus(msg);
+        if (["done", "failed", "stopped", "error"].includes(msg.status)) setTimeout(refreshClassicHistory, 300);
         break;
       case "review":
         reviewText.textContent = msg.text || t("runs.noMasterResponse");
@@ -792,6 +810,29 @@ function setAuthStatus(agent, status, error, email) {
   const el = document.getElementById(`authStatus-${agent}`);
   const btn = document.getElementById(`authBtn-${agent}`);
   if (!el) return;
+
+  // Le serveur (evenements WebSocket "auth-status", voir
+  // orchestrator/localAuth.js::safeAuthEvent) parle "authenticated"/
+  // "failed"/"timeout"/"started"/"waiting-for-user" ; cette fonction ne
+  // connaissait que "connecting"/"connected"/"error" (vocabulaire du
+  // polling HTTP demarre au clic). Sans cette normalisation,
+  // "authenticated" ET "failed" tombaient dans le "else" generique
+  // ci-dessous : le bouton restait desactive indefiniment, succes comme
+  // echec.
+  if (status === "authenticated") status = "connected";
+  else if (status === "failed" || status === "timeout") status = "error";
+
+  // Garde anti-regression : un evenement non terminal en retard (ex:
+  // "waiting-for-user" d'une tentative deja close) ne doit jamais effacer
+  // un resultat terminal deja affiche. Seul un nouveau clic ("connecting",
+  // voir plus bas) peut faire quitter un etat terminal.
+  if (
+    (status === "started" || status === "waiting-for-user") &&
+    (authState[agent] === "connected" || authState[agent] === "error")
+  ) {
+    return;
+  }
+
   el.classList.remove("connecting", "connected", "error");
   if (status === "connecting") {
     el.textContent = t("providers.connectingHint");
@@ -1286,7 +1327,72 @@ function buildBubble(turn) {
     warn.appendChild(retryBtn);
     div.appendChild(warn);
   }
+  // SANDBOX-P1 : meme esprit que msg-save-failed ci-dessus — le texte de
+  // l'agent (deja construit cote serveur, voir server.js:POST /api/chat)
+  // reste affiche integralement au-dessus, jamais masque ; ce badge ajoute
+  // seulement un signal visuel distinct. Pas de bouton de reessai : rien a
+  // reessayer automatiquement (voir server.js, jamais de bascule vers un
+  // mode moins securise).
+  // SEC-P1E : raisons issues de l'audit du sandbox Codex (voir server.js
+  // chatSandboxReason). Table locale : buildBubble reste autonome.
+  const codexSandboxKeys = {
+    CODEX_SANDBOX_DOWNGRADED: "chat.codexSandboxDowngraded",
+    CODEX_SANDBOX_SETUP_FAILED: "chat.sandboxNotWritable",
+    CODEX_SANDBOX_UNVERIFIED: "chat.codexSandboxUnverified",
+    CODEX_COMMAND_REJECTED: "chat.codexCommandRejected",
+  };
+  const codexSandboxKey = Object.prototype.hasOwnProperty.call(codexSandboxKeys, turn.reason) ? codexSandboxKeys[turn.reason] : null;
+  if (turn.reason === "SANDBOX_NOT_WRITABLE") {
+    const warn = document.createElement("div");
+    warn.className = "msg-sandbox-warning";
+    const icon = document.createElement("span");
+    icon.className = "icon icon-sm";
+    icon.dataset.icon = "alert-triangle";
+    const label = document.createElement("span");
+    label.textContent = t("chat.sandboxNotWritable");
+    warn.appendChild(icon);
+    warn.appendChild(label);
+    div.appendChild(warn);
+  } else if (codexSandboxKey) {
+    // SEC-P1E : sandbox Codex reellement applique (voir server.js
+    // chatSandboxReason) — meme badge, message precis, texte de l'agent
+    // toujours affiche au-dessus. Aucun bouton : jamais d'elevation ni de
+    // nouvelle tentative proposee.
+    const warn = document.createElement("div");
+    warn.className = "msg-sandbox-warning";
+    warn.dataset.reason = turn.reason;
+    const icon = document.createElement("span");
+    icon.className = "icon icon-sm";
+    icon.dataset.icon = "alert-triangle";
+    const label = document.createElement("span");
+    const sandbox = turn.sandbox || {};
+    label.textContent = t(codexSandboxKey, { requested: sandbox.requested || "?", applied: sandbox.applied || "?" });
+    warn.appendChild(icon);
+    warn.appendChild(label);
+    div.appendChild(warn);
+  }
   return div;
+}
+
+// SEC-P1E : tache Equipe bloquee par l'audit du sandbox Codex — message
+// traduit a partir du code STRUCTURE (result.blockedReason), jamais du texte
+// serveur ni du texte du modele.
+const TEAM_CODEX_SANDBOX_KEYS = {
+  CODEX_SANDBOX_DOWNGRADED: "run.codexSandboxDowngraded",
+  CODEX_SANDBOX_SETUP_FAILED: "run.codexSandboxSetupFailed",
+  CODEX_SANDBOX_UNVERIFIED: "run.codexSandboxUnverified",
+};
+
+function taskResultNotes(result) {
+  if (!result) return "";
+  const key = Object.prototype.hasOwnProperty.call(TEAM_CODEX_SANDBOX_KEYS, result.blockedReason)
+    ? TEAM_CODEX_SANDBOX_KEYS[result.blockedReason]
+    : null;
+  if (key) {
+    const sandbox = result.codexSandbox || {};
+    return t(key, { requested: sandbox.requestedMode || "?", applied: sandbox.appliedMode || "?" });
+  }
+  return result.agentNotes || "";
 }
 
 // Marque un tour deja affiche comme non sauvegarde (websocket
@@ -1502,6 +1608,14 @@ function handleOrchestrationStatus(msg) {
     setState("claude", "done");
     setState("codex", "done");
     btn.disabled = false;
+  } else if (msg.status === "stopped") {
+    // Arret VOLONTAIRE (Stop-All / Stop manuel) : jamais le badge rouge
+    // "erreur" ni la banniere d'erreur globale — l'utilisateur sait deja
+    // qu'il vient de demander cet arret (voir le bouton TOUT ARRETER,
+    // public/stopAllOutcome.js, qui affiche deja sa propre confirmation).
+    setState("claude", "stopped");
+    setState("codex", "stopped");
+    btn.disabled = false;
   } else if (msg.status === "error") {
     setState("claude", "error");
     setState("codex", "error");
@@ -1704,55 +1818,33 @@ onLanguageChange(renderVmClaudeStatus);
 
 async function testVmClaudeRoundTrip() {
   if (!vmClaudeTestBtn) return;
-  const jobId = `ui-claude-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   vmClaudeStatusState = "testing";
   renderVmClaudeStatus();
   vmClaudeTestBtn.disabled = true;
 
   try {
-    const submitResponse = await fetch("/api/vm/jobs", {
+    const response = await fetch("/api/vm/execution-probe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jobId,
-        input: "MODE=claude\nReply exactly: UI_CLAUDE_VM_OK\n",
-      }),
+      body: JSON.stringify({ provider: "claude" }),
     });
-    const submitData = await submitResponse.json().catch(() => ({}));
+    const data = await response.json().catch(() => ({}));
 
-    if (!submitResponse.ok) {
-      vmClaudeStatusState = submitData.code === "VM_RUNNER_NOT_CONFIGURED"
-        ? "notConfigured"
-        : "error";
+    if (!response.ok) {
+      if (data.code === "VM_RUNNER_NOT_CONFIGURED") vmClaudeStatusState = "notConfigured";
+      else if (data.code === "VM_RESULT_TIMEOUT" || data.code === "VM_EXECUTION_TIMEOUT") vmClaudeStatusState = "timeout";
+      else vmClaudeStatusState = "error";
       return;
     }
 
-    const deadline = Date.now() + 135000;
-    while (Date.now() < deadline) {
-      await vmRunnerDelay(1000);
-      const resultResponse = await fetch(`/api/vm/jobs/${encodeURIComponent(jobId)}/result`);
-      if (resultResponse.status === 404) continue;
-
-      const resultData = await resultResponse.json().catch(() => ({}));
-      const content = typeof resultData.content === "string" ? resultData.content : "";
-      if (
-        resultResponse.ok &&
-        resultData.ok === true &&
-        content.includes("STATUS=OK") &&
-        content.includes(`JOB_ID=${jobId}`) &&
-        content.includes("MODE=claude") &&
-        content.includes("RC=0") &&
-        content.includes("UI_CLAUDE_VM_OK")
-      ) {
-        vmClaudeStatusState = "ok";
-        return;
-      }
-
-      vmClaudeStatusState = "error";
-      return;
-    }
-
-    vmClaudeStatusState = "timeout";
+    vmClaudeStatusState = data.ok === true &&
+      data.status === "OK" &&
+      data.mode === "claude" &&
+      data.rc === 0 &&
+      typeof data.output === "string" &&
+      data.output.includes("UI_CLAUDE_VM_OK")
+      ? "ok"
+      : "error";
   } catch {
     vmClaudeStatusState = "error";
   } finally {
@@ -1983,6 +2075,25 @@ function normalizeProjectPathClient(dir) {
 let plannerProvider = "claude";
 let currentProposal = null; // { proposalId, proposal }
 let teamConfig = { roles: [], providers: ["claude", "codex"] };
+// Auto-scroll vers la proposition (voir renderTeamProposal) : marque
+// UNIQUEMENT quand un scroll a reellement eu lieu (jamais sur un
+// simple changement de page) -- une notification restante (HTTP ou
+// WS) pour ce meme proposalId peut donc encore scroller plus tard si
+// l'utilisateur revient sur Equipe entre-temps, sans jamais doubler le
+// scroll une fois le marquage fait (dedup HTTP+WS, et pas de re-scroll
+// sur une simple edition de la meme proposition).
+let lastRenderedProposalId = null;
+// Vrai pendant toute la duree de l'appel /api/team/analyze lance par CET
+// onglet (voir le handler de clic de teamAnalyzeBtn). Comble le trou de
+// renderTeamState() : celle-ci ne desactive teamAnalyzeBtn que via
+// run.status (planning/executing), or analyze() ne cree aucun run tant que
+// /api/team/start n'a pas ete appele -- sans ce flag, tout rafraichissement
+// (navigation, evenement WS team-status/task-update/agent-update/decision/
+// stop-all) reactiverait prematurement le bouton pendant que l'analyse de
+// CET onglet tourne encore. Ne protege que cet onglet : la protection
+// reelle entre onglets/fenetres est le verrou serveur (voir
+// orchestrator/teamService.js, TEAM_ANALYSIS_IN_PROGRESS).
+let teamAnalysisInFlight = false;
 
 async function loadTeamConfig() {
   try {
@@ -2154,6 +2265,7 @@ const ACTIVITY_ICONS = {
   run_resumed: "play-circle",
   stop_requested: "stop-circle",
   plan_rejected: "x-circle",
+  analysis_stopped: "stop-circle",
   state_corrupted: "alert-triangle",
 };
 
@@ -2200,6 +2312,9 @@ const EVENT_TYPE_SEVERITY = {
   run_resumed: "success",
   stop_requested: "warning",
   plan_rejected: "failure",
+  // Arret volontaire : meme ton que stop_requested/run_interrupted, JAMAIS
+  // "failure" (voir le correctif Stop-All — un arret n'est pas une erreur).
+  analysis_stopped: "warning",
   state_corrupted: "failure",
 };
 function severityForEntry(entry) {
@@ -2232,6 +2347,7 @@ teamAnalyzeBtn.addEventListener("click", async () => {
   const goal = teamGoalInputEl.value.trim();
   if (!goal) return;
   teamAnalyzeBtn.disabled = true;
+  teamAnalysisInFlight = true;
   teamProposalSection.hidden = true;
   try {
     const res = await fetch("/api/team/analyze", {
@@ -2241,13 +2357,24 @@ teamAnalyzeBtn.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!data.ok) {
-      showError(data.message || t("errors.analyzeFailed"));
+      // ANALYSIS_STOPPED : arret VOLONTAIRE (Stop-All/Stop) pendant
+      // l'analyse -- jamais presente comme une erreur rouge (meme principe
+      // que le correctif Stop-All sur l'orchestration classique). fetch()
+      // ne rejette JAMAIS sur un statut HTTP non-2xx (ici 409) : res.json()
+      // lit donc bien ce corps quel que soit le code, cette branche est
+      // reellement atteinte.
+      if (data.code === "ANALYSIS_STOPPED") {
+        showError(t("team.analyzeStopped", null, data.message), "neutral");
+      } else {
+        showError(data.message || t("errors.analyzeFailed"));
+      }
     } else {
       renderTeamProposal(data.proposalId, data.proposal);
     }
   } catch (err) {
     showError(t("errors.serverConnection"));
   } finally {
+    teamAnalysisInFlight = false;
     // Ne reactive jamais un envoi qui doit rester bloque (run devenu actif
     // entre-temps) — voir isComposerLocked().
     teamAnalyzeBtn.disabled = isComposerLocked();
@@ -2338,6 +2465,18 @@ function renderTeamProposal(proposalId, proposal) {
     teamProposalAgents.appendChild(row);
   });
   teamProposalSection.hidden = false;
+
+  // Scroll auto vers la proposition (voir diagnostic : elle apparait
+  // structurellement sous "Activite recente", hors zone visible sur la
+  // plupart des resolutions). Ne scroll QUE si la page Equipe est
+  // reellement affichee (jamais pendant que l'utilisateur consulte une
+  // autre page) ET seulement une fois par proposalId (dedup HTTP+WS +
+  // pas de re-scroll a chaque edition de la meme proposition) -- voir
+  // lastRenderedProposalId ci-dessus.
+  if (proposalId !== lastRenderedProposalId && !modeViews.team.hidden) {
+    teamProposalSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    lastRenderedProposalId = proposalId;
+  }
 }
 
 async function editProposalRequest(agentId, patch) {
@@ -2389,13 +2528,61 @@ document.getElementById("teamLaunchBtn").addEventListener("click", async () => {
   }
 });
 
+// SEC-P1C : arret CIBLE du run affiche. Le runId exact est lu au clic (jamais
+// devine cote serveur) ; la reponse HTTP est reellement lue et classee par
+// classifyTeamStopOutcome (public/teamStopOutcome.js, pure et testee) —
+// succes UNIQUEMENT si la terminaison est confirmee ou non necessaire, jamais
+// sur la seule foi d'un arret logique du run. Meme garde anti-double-clic
+// que stopAllBtn (flag verifie EN PREMIER).
+const teamStopStatusEl = document.getElementById("teamStopStatus");
+let teamStopInFlight = false;
+// Run auquel se rapporte le dernier message : masque des que le run affiche
+// change (voir renderRunPanelCurrentRun), jamais attribue a un autre run.
+let teamStopStatusRunId = null;
+
+function setTeamStopStatus(tone, text, runId) {
+  teamStopStatusRunId = text ? runId : null;
+  teamStopStatusEl.textContent = text;
+  teamStopStatusEl.hidden = !text;
+  teamStopStatusEl.classList.remove("is-busy", "is-success", "is-neutral", "is-error");
+  if (tone) teamStopStatusEl.classList.add(`is-${tone}`);
+}
+
+function teamStopOutcomeMessage(outcome) {
+  const agents = outcome.agents && outcome.agents.length ? outcome.agents.join(", ") : "—";
+  return { tone: outcome.tone, text: t(outcome.key, { agents }) };
+}
+
 teamStopBtn.addEventListener("click", async () => {
+  if (teamStopInFlight) return;
+  const runId = latestTeamState && latestTeamState.run ? latestTeamState.run.id : null;
+  if (!runId) return;
+  teamStopInFlight = true;
+  teamStopBtn.disabled = true;
+  teamStopBtn.setAttribute("aria-busy", "true");
+  setTeamStopStatus("busy", t("run.stopBusy"), runId);
   try {
-    await fetch("/api/team/stop", { method: "POST" });
+    const res = await fetch("/api/team/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runId }),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    const message = teamStopOutcomeMessage(classifyTeamStopOutcome(res.status, data));
+    setTeamStopStatus(message.tone, message.text, runId);
   } catch (err) {
-    showError(t("errors.serverConnection"));
+    setTeamStopStatus("error", t("errors.serverConnection"), runId);
+  } finally {
+    teamStopBtn.disabled = false;
+    teamStopBtn.removeAttribute("aria-busy");
+    teamStopInFlight = false;
+    refreshTeamState();
   }
-  refreshTeamState();
 });
 
 teamResumeBtn.addEventListener("click", async () => {
@@ -2412,27 +2599,71 @@ teamResumeBtn.addEventListener("click", async () => {
   refreshTeamState();
 });
 
-document.getElementById("stopAllBtn").addEventListener("click", async () => {
+// Bouton "TOUT ARRETER" (providers.stopAll) : UX corrigee apres remontee
+// manuelle (chevauchement icone/texte, aucun retour visuel au clic, effet
+// backend non confirme). La classification succes/neutre/erreur vient de
+// classifyStopAllOutcome (public/stopAllOutcome.js, pure et testee) —
+// jamais recalculee ici a la main, pour ne jamais diverger du fail-closed
+// deja en place cote backend (SEC-P0.7C : un arret partiel/non confirme
+// n'est jamais presente comme un succes complet).
+const stopAllBtn = document.getElementById("stopAllBtn");
+const stopAllBtnLabel = document.getElementById("stopAllBtnLabel");
+const stopAllStatusEl = document.getElementById("stopAllStatus");
+// Garde anti-double-clic explicite : `disabled` seul ne suffit pas (un
+// second `click` synthetique ou tres rapproche peut arriver avant que le
+// rendu du DOM n'ait applique l'attribut) — ce flag est verifie AVANT toute
+// autre action, jamais apres.
+let stopAllInFlight = false;
+
+function setStopAllStatus(tone, text) {
+  stopAllStatusEl.textContent = text;
+  stopAllStatusEl.hidden = !text;
+  stopAllStatusEl.classList.remove("is-busy", "is-success", "is-neutral", "is-error");
+  if (tone) stopAllStatusEl.classList.add(`is-${tone}`);
+}
+
+function stopAllOutcomeMessage(outcome) {
+  if (outcome.reason === "none-active") return { tone: "neutral", text: t("providers.stopAllNoneActive") };
+  if (outcome.reason === "stopped") return { tone: "success", text: t("providers.stopAllSuccess") };
+  // "partial-or-failed" : jamais un succes, un diagnostic par categorie
+  // reelle (jamais fusionnes en un seul message vague).
+  const parts = [];
+  if (outcome.ownershipLost.length) parts.push(t("status.stopAllOwnershipLost", { agents: outcome.ownershipLost.join(", ") }));
+  if (outcome.unconfirmed.length) parts.push(t("status.stopAllUnconfirmed", { agents: outcome.unconfirmed.join(", ") }));
+  if (outcome.pending.length) parts.push(t("status.stopAllPending", { agents: outcome.pending.join(", ") }));
+  if (outcome.stopErrors.length) {
+    const detail = outcome.stopErrors.map((e) => `${e.provider}: ${e.error}`).join(" / ");
+    parts.push(t("status.stopAllError", { detail }));
+  }
+  return { tone: "error", text: parts.join(" ") };
+}
+
+stopAllBtn.addEventListener("click", async () => {
+  if (stopAllInFlight) return;
+  stopAllInFlight = true;
+  stopAllBtn.disabled = true;
+  stopAllBtn.setAttribute("aria-busy", "true");
+  stopAllBtnLabel.textContent = t("providers.stopAllBusy");
+  setStopAllStatus("busy", t("providers.stopAllBusy"));
   try {
     const res = await fetch("/api/stop-all", { method: "POST" });
     const data = await res.json();
-    // SEC-P0.7C : un Stop All partiel (une ownership perdue ou non
-    // confirmee) ne doit jamais avoir l'air d'un succes complet — le
-    // reste (taches/runs Equipe, file du dispatcher) est bien arrete de
-    // facon fiable, mais un provider tracke peut rester dans un etat qui
-    // demande une attention explicite.
-    const ownershipLost = data.ownershipLost || [];
-    const unconfirmed = data.unconfirmed || [];
-    if (ownershipLost.length || unconfirmed.length) {
-      const parts = [];
-      if (ownershipLost.length) parts.push(t("status.stopAllOwnershipLost", { agents: ownershipLost.join(", ") }));
-      if (unconfirmed.length) parts.push(t("status.stopAllUnconfirmed", { agents: unconfirmed.join(", ") }));
-      showError(parts.join(" "));
-    }
+    const outcome = classifyStopAllOutcome(data);
+    const message = stopAllOutcomeMessage(outcome);
+    setStopAllStatus(message.tone, message.text);
   } catch (err) {
-    showError(t("errors.serverConnection"));
+    setStopAllStatus("error", t("errors.serverConnection"));
+  } finally {
+    stopAllBtn.disabled = false;
+    stopAllBtn.removeAttribute("aria-busy");
+    stopAllBtnLabel.textContent = t("providers.stopAll");
+    stopAllInFlight = false;
+    // Actualise immediatement les etats Claude/Codex (auth, taches/agents
+    // Equipe) plutot que d'attendre le prochain poll — succes ET echec :
+    // meme apres un echec partiel, l'etat reel cote serveur a pu changer
+    // (ex: un provider bien arrete pendant qu'un autre reste ownership_lost).
+    refreshTeamState();
   }
-  refreshTeamState();
 });
 
 async function refreshTeamState() {
@@ -2523,6 +2754,107 @@ function renderTeamHistory(history) {
   }
 }
 
+// --- Historique des orchestrations classiques (lecture seule) --------------
+// Donnees reelles de GET /api/classic/history (orchestrator/classicHistory.js).
+// Tout le texte venant du serveur est insere via textContent, jamais en HTML.
+const classicHistorySection = document.getElementById("classicHistorySection");
+const classicHistoryList = document.getElementById("classicHistoryList");
+const classicHistoryDetail = document.getElementById("classicHistoryDetail");
+
+async function refreshClassicHistory() {
+  try {
+    const res = await fetch("/api/classic/history");
+    const data = await res.json();
+    if (data.ok) renderClassicHistory(data.history);
+  } catch (err) {
+    // Pas grave : le prochain affichage de la vue reessaiera.
+  }
+}
+
+function renderClassicHistory(history) {
+  classicHistorySection.hidden = !history.length;
+  classicHistoryList.innerHTML = "";
+  for (const entry of history) {
+    const row = document.createElement("div");
+    row.className = "team-history-row";
+    const status = document.createElement("span");
+    status.className = `team-history-cell team-history-status status-${entry.status}`;
+    status.textContent = statusLabel(entry.status);
+    const goal = document.createElement("span");
+    goal.className = "team-history-cell team-history-goal";
+    goal.textContent = entry.goal || t("history.noObjective");
+    goal.title = entry.goal || "";
+    const date = document.createElement("span");
+    date.className = "team-history-cell team-history-date";
+    date.textContent = new Date(entry.endedAt || entry.startedAt).toLocaleString(currentLocale());
+    const meta = document.createElement("span");
+    meta.className = "team-history-meta";
+    const duration = entry.endedAt ? Date.parse(entry.endedAt) - Date.parse(entry.startedAt) : null;
+    meta.textContent = [
+      t("history.classicRoles", { master: entry.master, slave: entry.slave }),
+      t("history.classicSubtasks", { done: entry.subtasksDone, total: entry.subtaskCount }),
+      duration !== null && duration >= 0 ? formatDuration(duration) : "—",
+    ].join(" · ");
+    row.append(status, goal, date, meta);
+    row.addEventListener("click", () => showClassicHistoryDetail(entry.id));
+    classicHistoryList.appendChild(row);
+  }
+}
+
+async function showClassicHistoryDetail(id) {
+  try {
+    const res = await fetch(`/api/classic/history/${encodeURIComponent(id)}`);
+    const data = await res.json();
+    if (!data.ok) {
+      showError(t("errors.historyDetailFailed"));
+      return;
+    }
+    renderClassicHistoryDetail(data.entry);
+  } catch (err) {
+    showError(t("errors.serverConnection"));
+  }
+}
+
+function renderClassicHistoryDetail(entry) {
+  classicHistoryDetail.innerHTML = "";
+  classicHistoryDetail.hidden = false;
+  const title = document.createElement("h4");
+  title.textContent = entry.goal || t("history.noObjective");
+  classicHistoryDetail.appendChild(title);
+  if (entry.projectRoot) {
+    const root = document.createElement("div");
+    root.className = "team-history-meta";
+    root.textContent = entry.projectRoot;
+    classicHistoryDetail.appendChild(root);
+  }
+  if (entry.error) {
+    const err = document.createElement("div");
+    err.className = "task-card-integration-message";
+    err.textContent = entry.error;
+    classicHistoryDetail.appendChild(err);
+  }
+  if (entry.subtasks && entry.subtasks.length) {
+    const list = document.createElement("ol");
+    for (const s of entry.subtasks) {
+      const li = document.createElement("li");
+      const who = s.assignee === "master" ? entry.master : entry.slave;
+      const files = s.files && s.files.length ? ` — ${s.files.join(", ")}` : "";
+      li.textContent = `[${statusLabel(s.status)}] (${who}) ${s.task}${files}`;
+      list.appendChild(li);
+    }
+    classicHistoryDetail.appendChild(list);
+  }
+  if (entry.review) {
+    const heading = document.createElement("h5");
+    heading.textContent = t("history.classicReview");
+    const pre = document.createElement("pre");
+    pre.className = "classic-history-review";
+    pre.textContent = entry.review;
+    classicHistoryDetail.append(heading, pre);
+  }
+}
+
+
 function formatDuration(ms) {
   const totalSeconds = Math.round(ms / 1000);
   const hours = Math.floor(totalSeconds / 3600);
@@ -2569,6 +2901,33 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
   });
   teamHistoryDetail.appendChild(meta);
 
+  // Nettoyage manuel des worktrees integres (run "done" uniquement) : le
+  // serveur reverifie tout (integration, worktree propre, branche conservee).
+  const cleanable = run.status === "done" && tasks.some((tk) => tk.worktreePath && !tk.worktreeRemovedAt && tk.integrationStatus === "integrated");
+  if (cleanable) {
+    const cleanupBtn = document.createElement("button");
+    cleanupBtn.type = "button";
+    cleanupBtn.className = "btn-ghost btn-small";
+    cleanupBtn.textContent = t("history.cleanupWorktrees");
+    cleanupBtn.addEventListener("click", async () => {
+      cleanupBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/team/history/${encodeURIComponent(run.id)}/cleanup-worktrees`, { method: "POST" });
+        const data = await res.json();
+        if (!data.ok) {
+          showError(data.message || t("errors.historyDetailFailed"));
+          cleanupBtn.disabled = false;
+          return;
+        }
+        cleanupBtn.textContent = t("history.cleanupWorktreesDone", { removed: data.removed, skipped: data.skipped });
+      } catch (err) {
+        showError(t("errors.serverConnection"));
+        cleanupBtn.disabled = false;
+      }
+    });
+    teamHistoryDetail.appendChild(cleanupBtn);
+  }
+
   const agentsList = document.createElement("ul");
   agentsList.className = "team-history-detail-agents";
   for (const agent of agents) {
@@ -2587,7 +2946,7 @@ function renderTeamHistoryDetail({ run, agents, tasks, decisions, usage, remedia
     if (historyTask.result) {
       const resultLine = document.createElement("div");
       resultLine.className = "team-history-detail-task-result";
-      resultLine.textContent = historyTask.result.agentNotes || "";
+      resultLine.textContent = taskResultNotes(historyTask.result);
       li.appendChild(resultLine);
     }
     tasksList.appendChild(li);
@@ -2992,7 +3351,12 @@ function renderTeamState(state) {
   // qu'on ne pourrait de toute facon pas lancer. Memes statuts EXACTS que
   // ACTIVE_RUN_STATUSES cote serveur — jamais une regle inventee ici.
   const runLocksComposer = hasRun && ["planning", "executing"].includes(run.status);
-  teamAnalyzeBtn.disabled = runLocksComposer;
+  // teamAnalysisInFlight (voir sa declaration) : analyze() ne cree aucun
+  // run, donc runLocksComposer seul ne protege pas une analyse de CET
+  // onglet encore en vol au moment d'un rafraichissement (navigation,
+  // evenement WS) -- jamais une reactivation prematuree du bouton pendant
+  // que l'envoi en cours n'est pas termine.
+  teamAnalyzeBtn.disabled = runLocksComposer || teamAnalysisInFlight;
   composerLockedHint.hidden = !runLocksComposer;
 
   renderTeamMetrics(state);
@@ -4159,7 +4523,14 @@ function renderRunPanelCurrentRun(run, tasks) {
   // Le bouton Stop ne s'affiche que pour un run reellement arretable — pas
   // seulement disabled (evite un bouton mort visible sur un run termine/en
   // revue, voir diagnostic layout §9 "pas de boutons Stop/Pause inutiles").
-  runPanelActions.hidden = !["planning", "executing"].includes(run.status);
+  // SEC-P1C : un run "needs_human_review" peut encore posseder une execution
+  // (voir teamService.stopRun) — l'arret explicite y reste donc possible ;
+  // sans execution, le serveur repond "not_required" et le run garde son
+  // etat de revue.
+  runPanelActions.hidden = !["planning", "executing", "needs_human_review"].includes(run.status);
+  // Le message d'arret reste visible apres l'interruption (bouton masque)
+  // tant que c'est le meme run ; jamais attribue a un autre run.
+  if (teamStopStatusRunId && teamStopStatusRunId !== run.id) setTeamStopStatus(null, "", null);
 }
 
 // --- Run Panel : Acceptance Criteria (etape 5) ------------------------------
@@ -4476,6 +4847,34 @@ function renderTaskBoardView() {
   else renderTaskBoardBoard(latestTaskBoardTasks, latestTaskBoardAgents);
 }
 
+// Etat d'integration Git REEL de la tache (task.integrationStatus, pose par
+// teamService) — "none"/absent : rien n'est affiche. Le message d'erreur
+// (ex. mauvaise branche) est rendu en texte, jamais en HTML.
+const INTEGRATION_BADGE = {
+  awaiting_integration: { key: "board.integration.awaiting", tone: "pending" },
+  integrating: { key: "board.integration.integrating", tone: "pending" },
+  integrated: { key: "board.integration.integrated", tone: "ok" },
+  conflict: { key: "board.integration.conflict", tone: "error" },
+  failed: { key: "board.integration.failed", tone: "error" },
+  interrupted: { key: "board.integration.interrupted", tone: "warn" },
+};
+function appendIntegrationInfo(card, task) {
+  const spec = INTEGRATION_BADGE[task.integrationStatus];
+  if (!spec) return;
+  const badge = document.createElement("span");
+  badge.className = `task-card-integration task-card-integration-${spec.tone}`;
+  badge.textContent = t(spec.key);
+  const err = task.integrationError;
+  if (err && err.code) badge.title = err.code;
+  card.appendChild(badge);
+  if (err && err.message && (spec.tone === "error" || spec.tone === "warn")) {
+    const msg = document.createElement("div");
+    msg.className = "task-card-integration-message";
+    msg.textContent = err.message;
+    card.appendChild(msg);
+  }
+}
+
 function renderTaskBoardBoard(tasks, agents) {
   taskBoardColumns.innerHTML = "";
   BOARD_COLUMNS.forEach((col) => {
@@ -4573,6 +4972,7 @@ function renderTaskBoardBoard(tasks, agents) {
         statusBadge.textContent = t(TASK_STATUS_BADGE_LABELS[task.status]);
         card.appendChild(statusBadge);
       }
+      appendIntegrationInfo(card, task);
       // Le bouton Reprendre se base sur le VRAI statut (failed/blocked),
       // jamais sur la cle de colonne visuelle.
       if (task.status === "failed" || task.status === "blocked") {

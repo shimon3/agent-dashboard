@@ -3,7 +3,7 @@
 // reels (voir le plan) : Claude accepte --session-id <uuid> a la creation et
 // --resume <uuid> ensuite ; Codex n'assigne pas d'id a la creation mais son
 // session_id est lisible en clair sur la 1ere ligne de son fichier
-// ~/.codex/sessions/**/*.jsonl.
+// $CODEX_HOME/sessions/**/*.jsonl (~/.codex par defaut, voir codexSessionsDir).
 //
 // La detection des flags est DYNAMIQUE et mise en cache en memoire (jamais
 // persistee) : une CLI installee peut changer de version pendant que le
@@ -58,6 +58,36 @@ function issueClaudeSessionId() {
   return crypto.randomUUID();
 }
 
+// SEC-P1E : dossier des sessions Codex du profil REELLEMENT utilise. Codex
+// lit et ecrit sous $CODEX_HOME quand cette variable est definie (verifie en
+// laboratoire : sessions et journaux ecrits dans le CODEX_HOME isole, jamais
+// sous ~/.codex) ; ~/.codex n'est que la valeur par defaut de Codex lui-meme.
+// Les processus Codex lances par Agent Dashboard heritent de l'environnement
+// du serveur : c'est donc CE process.env qui fait foi par defaut.
+function codexSessionsDir(env = process.env) {
+  const home = env && typeof env.CODEX_HOME === "string" ? env.CODEX_HOME.trim() : "";
+  return home ? path.join(path.resolve(home), "sessions") : path.join(os.homedir(), ".codex", "sessions");
+}
+
+const CODEX_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// SEC-P1E : fichier de session Codex d'un identifiant EXACT. Codex nomme ses
+// fichiers `rollout-<horodatage>-<session id>.jsonl` (verifie en
+// laboratoire, Codex 0.162.1). Jamais de recherche par date de modification
+// ni par correspondance approximative : identifiant invalide, aucun fichier,
+// ou PLUSIEURS fichiers pour ce meme identifiant -> null (jamais un choix).
+function findCodexSessionFileById(sessionId, { sessionsDir, listSessionFiles } = {}) {
+  if (typeof sessionId !== "string" || !CODEX_SESSION_ID.test(sessionId)) return null;
+  const dir = sessionsDir || codexSessionsDir();
+  const list = listSessionFiles || defaultListSessionFiles;
+  const suffix = `-${sessionId.toLowerCase()}.jsonl`;
+  const matches = list(dir).filter((file) => {
+    const base = path.basename(file).toLowerCase();
+    return base.startsWith("rollout-") && base.endsWith(suffix);
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function defaultListSessionFiles(dir) {
   const out = [];
   function walk(d) {
@@ -89,7 +119,7 @@ function discoverCodexSessionId(
   projectDir,
   { since, sessionsDir, listSessionFiles, readFile, statFile } = {}
 ) {
-  const dir = sessionsDir || path.join(os.homedir(), ".codex", "sessions");
+  const dir = sessionsDir || codexSessionsDir();
   const list = listSessionFiles || defaultListSessionFiles;
   const read = readFile || ((f) => fs.readFileSync(f, "utf8"));
   const stat = statFile || ((f) => fs.statSync(f));
@@ -184,7 +214,7 @@ function verifyCodexSessionExists(
   { sessionsDir, listSessionFiles, readFile } = {}
 ) {
   if (typeof sessionId !== "string" || !sessionId) return false;
-  const dir = sessionsDir || path.join(os.homedir(), ".codex", "sessions");
+  const dir = sessionsDir || codexSessionsDir();
   const list = listSessionFiles || defaultListSessionFiles;
   const read = readFile || ((f) => fs.readFileSync(f, "utf8"));
   const root = path.resolve(projectDir);
@@ -217,4 +247,6 @@ module.exports = {
   defaultListSessionFiles,
   verifyClaudeSessionExists,
   verifyCodexSessionExists,
+  codexSessionsDir,
+  findCodexSessionFileById,
 };

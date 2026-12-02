@@ -26,6 +26,7 @@
 // formes sont donc distinguees explicitement ici, jamais confondues.
 const PROJECT_SCOPED_WITHOUT_RUN = new Set([
   "plan_rejected", // decisions.logEvent direct, type = le nom semantique
+  "analysis_stopped", // decisions.logEvent direct (analyze() interrompu par un Stop-All/Stop), meme forme que plan_rejected
   "decision:team_analysis", // decisions.logDecision, categorie = team_analysis
   "decision:team_proposal_edit", // decisions.logDecision, categorie = team_proposal_edit
 ]);

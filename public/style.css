@@ -1436,6 +1436,24 @@ body {
   color: var(--accent);
 }
 
+/* Etat d'integration Git de la tache (voir appendIntegrationInfo). */
+.task-card-integration {
+  display: inline-block;
+  margin-top: 4px;
+  margin-inline-start: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.task-card-integration-ok { background: var(--success-subtle); color: var(--success); }
+.task-card-integration-warn { background: var(--warning-subtle); color: var(--warning); }
+.task-card-integration-error { background: var(--danger-subtle, var(--warning-subtle)); color: var(--danger); }
+.task-card-integration-message { color: var(--danger); font-size: 0.7rem; margin-top: 4px; overflow-wrap: anywhere; }
+
 /* --- Task Board : vue List --- */
 
 .task-board-list { display: flex; flex-direction: column; gap: var(--space-2); }
@@ -1891,6 +1909,11 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .plan-list li.done::marker { color: var(--success-legacy); }
 .plan-list li.error::marker { color: var(--danger-legacy); }
 .plan-list li.skipped { opacity: 0.5; }
+/* Arret volontaire (Stop-All/Stop) : jamais la meme couleur qu'une vraie
+   erreur technique (li.error ci-dessus) — voir setSubtaskStatus/setState
+   dans app.js. */
+.plan-list li.stopped { color: var(--text); }
+.plan-list li.stopped::marker { color: var(--text-tertiary); }
 
 .subtask-tag {
   display: inline-block;
@@ -1945,6 +1968,9 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 
 .lane.busy .dot { background: var(--success-strong); box-shadow: 0 0 0 3px var(--success-subtle); }
 .lane.error .dot { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-subtle); }
+/* Arret volontaire (Stop-All/Stop) : neutre, jamais la couleur d'une
+   erreur reelle (voir setState dans app.js et le rapport Stop-All). */
+.lane.stopped .dot { background: var(--text-tertiary); box-shadow: 0 0 0 3px var(--surface-secondary); }
 
 .lane-state { margin-inline-start: auto; font-size: 0.75rem; color: var(--muted); font-family: var(--font-mono); }
 
@@ -2027,6 +2053,20 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .msg-save-failed .icon { flex-shrink: 0; }
 .msg-save-failed .btn-small { margin-inline-start: auto; }
 
+/* SANDBOX-P1 : meme traitement visuel que .msg-save-failed ci-dessus (texte
+   de l'agent deja affiche au-dessus, jamais masque), sans bouton de reessai. */
+.msg-sandbox-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--warning);
+  font-size: 0.72rem;
+  color: var(--warning);
+}
+.msg-sandbox-warning .icon { flex-shrink: 0; }
+
 .chat-input-row { display: flex; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--border-legacy); }
 .chat-input-row textarea {
   flex: 1;
@@ -2072,6 +2112,10 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .stop-btn:hover { border-color: var(--danger); color: var(--danger); }
 
 .stop-all-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   border: 1px solid var(--danger);
   background: var(--danger-subtle);
   color: var(--danger);
@@ -2084,7 +2128,31 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
   cursor: pointer;
   width: 100%;
 }
-.stop-all-btn:hover { filter: brightness(0.97); }
+/* L'icone injectee par applyStaticIcons (icons.js) n'herite PAS la classe
+   de taille (icon-sm) du <span> qui la contient — voir icons.js:icon(),
+   qui ne pose que la classe "icon" de base (18px) sur le <svg> genere.
+   Sans cette regle, l'icone (18px) depasse le conteneur icon-sm (14px) et
+   chevauche visuellement le texte du bouton (defaut rapporte). Fixee ICI,
+   scopee au bouton Stop All — pas une correction globale d'icons.js. */
+.stop-all-btn .icon { width: 14px; height: 14px; }
+.stop-all-btn:hover:not(:disabled) { filter: brightness(0.97); }
+.stop-all-btn:active:not(:disabled) { filter: brightness(0.92); transform: translateY(1px); }
+.stop-all-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--danger); }
+.stop-all-btn:disabled { opacity: 0.6; cursor: not-allowed; filter: none; transform: none; }
+/* Indicateur visible pendant l'arret (aria-busy="true" pose par app.js) :
+   rotation de l'icone existante plutot qu'une seconde icone dediee. */
+.stop-all-btn[aria-busy="true"] .icon { animation: stop-all-spin 0.8s linear infinite; }
+@keyframes stop-all-spin { to { transform: rotate(360deg); } }
+
+.stop-all-status {
+  margin: 6px 0 0;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  line-height: 1.4;
+}
+.stop-all-status.is-busy, .stop-all-status.is-neutral { color: var(--text-tertiary); }
+.stop-all-status.is-success { color: var(--success); }
+.stop-all-status.is-error { color: var(--danger); }
 
 /* --- Activity / debug --- */
 
@@ -2274,6 +2342,11 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
   font-size: 0.85rem;
 }
 .error-banner button { background: none; border: none; color: var(--danger); font-size: 1.1rem; cursor: pointer; line-height: 1; padding: 0 4px; }
+/* Arret volontaire (ex. analyse interrompue par Stop-All) : jamais la
+   meme presentation rouge qu'une vraie erreur technique -- voir
+   showError(message, "neutral") dans app.js. */
+.error-banner.is-neutral { background: var(--surface-secondary); border-bottom-color: var(--border-strong); color: var(--text-primary); }
+.error-banner.is-neutral button { color: var(--text-primary); }
 
 /* ============================================================================
    PANEL CARD — carte generique partagee par les vues restylees a l'etape 7
@@ -3004,3 +3077,5 @@ html[dir="rtl"] .template-modal { transform: translateX(50%); }
 .auth-gate-card p { margin: 0; color: #aeb6c4; }
 .auth-gate-card input { width: 100%; box-sizing: border-box; padding: 11px; border: 1px solid #3a4352; border-radius: 8px; background: #0f1115; color: inherit; font-family: "IBM Plex Mono", monospace; }
 .auth-gate-error { color: #ff8f8f !important; }
+
+.classic-history-review { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; background: var(--accent-subtle); padding: var(--space-2); border-radius: 8px; }

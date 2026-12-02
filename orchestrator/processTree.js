@@ -83,6 +83,8 @@
 // correspond a aucune commande encore en attente est silencieusement
 // ignoree (jamais traitee comme confusion de protocole).
 
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const readline = require("readline");
@@ -103,10 +105,40 @@ const REASON_CODES = {
   NOT_STARTED: "PROCESS_TREE_NOT_STARTED",
   HARNESS_LOST: "PROCESS_TREE_HARNESS_LOST",
   INVALID_COMMAND: "PROCESS_TREE_INVALID_COMMAND",
+  // SEC-P1F : lancement tardif jamais resolu dans ses bornes (harnais encore
+  // vivant mais muet) — distinct de HARNESS_LOST (mort reelle du harnais).
+  LAUNCH_UNRESOLVED: "PROCESS_TREE_LAUNCH_UNRESOLVED",
+  // SEC-P1F : Stop recu pendant un lancement tardif — annulation demandee,
+  // resultat verifie pas encore disponible (jamais un succes).
+  STOP_DEFERRED: "PROCESS_TREE_STOP_DEFERRED",
 };
 
+// SEC-P1F : lancement tardif. Quand `spawned` n'arrive pas dans
+// spawnTimeoutMs alors que le harnais est vivant (ex. premier demarrage sur
+// une machine froide : compilations Add-Type), l'ownership passe en
+// "spawn_late" (non terminal) au lieu d'etre perdue :
+//   - un `spawned` tardif n'est adopte qu'apres confirmation par le harnais
+//     (`status`) que ce PID est bien dans SON Job Object ;
+//   - un Stop, ou l'expiration de lateSpawnDeadlineMs, fait passer en
+//     "spawn_abandoning" : marqueur d'annulation PRIVE (dossier temporaire
+//     propre a cette ownership, jamais expose) verifie par le harnais AVANT
+//     CreateProcess, puis EOF sur SON stdin prive (le harnais termine alors
+//     son propre Job Object des qu'il atteint sa boucle) ;
+//   - seuls une preuve "not_started" du harnais ou une terminaison verifiee
+//     (Job vide + PIDs morts cote Node) concluent avec succes ;
+//   - sans conclusion dans les bornes : "launch_unresolved" (terminal pour
+//     Node, ressources liberees, jamais un succes, jamais confondu avec une
+//     mort du harnais).
+// Aucun nouveau mecanisme de terminaison : uniquement TerminateJobObject du
+// harnais proprietaire. Aucun kill par PID ou par nom.
+const DEFAULT_LATE_SPAWN_DEADLINE_MS = 60000;
+// Borne de confirmation apres EOF/annulation : meme valeur que le budget
+// par defaut existant de stopTracked/verifyTerminated (5000 ms).
+const DEFAULT_LAUNCH_CONFIRM_MS = 5000;
+const LATE_SPAWN_STATES = new Set(["spawn_late", "spawn_abandoning"]);
+
 // Etats terminaux : plus aucune commande n'est jamais envoyee au harnais.
-const TERMINAL_STATES = new Set(["stopped", "ownership_lost"]);
+const TERMINAL_STATES = new Set(["stopped", "ownership_lost", "launch_unresolved"]);
 const SPAWN_PHASES = new Set(["not_started", "owned_suspended", "owned_running", "spawn_reconciling", "terminated_verified", "ownership_lost"]);
 
 // SEC-P0.7 Blocker #3 : bornes de retention memoire des enregistrements
@@ -344,8 +376,10 @@ try {
   $hooks = $request.testHooks
   $readyPath = if ($null -ne $hooks) { [string]$hooks.preResumeReadyPath } else { $null }
   $releasePath = if ($null -ne $hooks) { [string]$hooks.preResumeReleasePath } else { $null }
-  $forceAssociationFailure = $false; $forceResumeFailure = $false; $dropSpawned = $false; $delaySpawnedMs = 0; $exitBeforeSpawned = $false; $forceNotStarted = $false
-  if ($null -ne $hooks) { $forceAssociationFailure=[bool]$hooks.forceAssociationFailure; $forceResumeFailure=[bool]$hooks.forceResumeFailure; $dropSpawned=[bool]$hooks.dropSpawned; $delaySpawnedMs=[int]$hooks.delaySpawnedMs; $exitBeforeSpawned=[bool]$hooks.exitBeforeSpawned; $forceNotStarted=[bool]$hooks.forceNotStarted }
+  $forceAssociationFailure = $false; $forceResumeFailure = $false; $dropSpawned = $false; $delaySpawnedMs = 0; $exitBeforeSpawned = $false; $forceNotStarted = $false; $dbs = 0
+  if ($null -ne $hooks) { $forceAssociationFailure=[bool]$hooks.forceAssociationFailure; $forceResumeFailure=[bool]$hooks.forceResumeFailure; $dropSpawned=[bool]$hooks.dropSpawned; $delaySpawnedMs=[int]$hooks.delaySpawnedMs; $exitBeforeSpawned=[bool]$hooks.exitBeforeSpawned; $forceNotStarted=[bool]$hooks.forceNotStarted; $dbs=[int]$hooks.delayBeforeSpawnMs }
+  if ($dbs -gt 0) { Start-Sleep -Milliseconds $dbs }
+  if ($request.cancelPath -and [IO.File]::Exists([string]$request.cancelPath)) { $forceNotStarted = $true }
   if ($forceNotStarted) { throw [InvalidOperationException]::new("injected pre-CreateProcess failure") }
   [void]$tracked.Start($job, [string]$request.command, @($request.args), [string]$request.cwd, $overrides, $readyPath, $releasePath, $forceAssociationFailure, $forceResumeFailure, [string]$request.stdinFilePath)
 } catch {
@@ -641,7 +675,7 @@ function pruneSafeTombstones(now = Date.now()) {
 
 function adoptSpawnedRecord(record, msg) {
   if (!record || !msg || !msg.ok || !Number.isFinite(Number(msg.pid))) return false;
-  if (record.spawnPhase === "terminated_verified" || record.state === "stopped" || record.state === "ownership_lost") return false;
+  if (record.spawnPhase === "terminated_verified" || TERMINAL_STATES.has(record.state)) return false;
   if (record.rootPid !== null && record.rootPid !== Number(msg.pid)) return false;
   record.rootPid = Number(msg.pid);
   record.knownPids = record.knownPids.length ? record.knownPids : [record.rootPid];
@@ -702,6 +736,18 @@ async function spawnTracked(command, args = [], options = {}) {
     throw err;
   }
 
+  // SEC-P1F : bornes du lancement tardif (options internes : jamais relayees
+  // par executionOwnership/runOnce, qui ne transmettent qu'une liste fermee
+  // d'options) et marqueur d'annulation PRIVE a cette ownership. Le dossier
+  // est cree par Node (mkdtemp, nom aleatoire, profil utilisateur) ; son
+  // chemin ne sort jamais de ce module (ni getOwnershipState, ni resultats).
+  const lateSpawnDeadlineMs =
+    Number.isFinite(options.lateSpawnDeadlineMs) && options.lateSpawnDeadlineMs > 0 ? options.lateSpawnDeadlineMs : DEFAULT_LATE_SPAWN_DEADLINE_MS;
+  const launchConfirmMs =
+    Number.isFinite(options.launchConfirmMs) && options.launchConfirmMs > 0 ? options.launchConfirmMs : DEFAULT_LAUNCH_CONFIRM_MS;
+  const cancelDir = fs.mkdtempSync(path.join(os.tmpdir(), "ad-pt-launch-"));
+  const cancelPath = path.join(cancelDir, "cancel");
+
   const encoded = Buffer.from(HARNESS_SCRIPT, "utf16le").toString("base64");
   const harnessProcess = spawn(
     powershellPath,
@@ -742,11 +788,29 @@ async function spawnTracked(command, args = [], options = {}) {
     onStderr: typeof options.onStderr === "function" ? options.onStderr : null,
     onExit: typeof options.onExit === "function" ? options.onExit : null,
     rl: readline.createInterface({ input: harnessProcess.stdout }),
+    // SEC-P1F : etat du lancement tardif (voir enterSpawnLate/abandonLaunch).
+    launch: {
+      cancelDir,
+      cancelPath,
+      lateSpawnDeadlineMs,
+      launchConfirmMs,
+      deadlineAt: null,
+      deadlineTimer: null,
+      unresolvedTimer: null,
+      cancelRequested: false,
+      eofSent: false,
+      lateSpawnedPid: null,
+      waiters: [],
+    },
   };
   trees.set(ownershipId, record);
   attachStderrDrain(record);
 
-  record.rl.on("line", (line) => {
+  // SEC-P1F : le traitement d'une ligne est une fonction nommee du record,
+  // pour que les tests puissent soumettre des messages forges au VRAI
+  // traitement (__injectHarnessLineForTests) ; en production, seul le flux
+  // stdout prive du harnais proprietaire l'alimente.
+  record.handleLine = (line) => {
     let msg;
     try {
       msg = JSON.parse(line);
@@ -773,14 +837,25 @@ async function spawnTracked(command, args = [], options = {}) {
       return;
     }
     const key = msg && msg.id !== undefined && msg.id !== null ? String(msg.id) : null;
-    if (key === null) return;
+    if (key === null) {
+      // SEC-P1F : seul `terminated` sans id (boucle du harnais apres EOF)
+      // est examine, sous conditions strictes (voir handleEofTerminated).
+      if (msg && msg.type === "terminated") handleEofTerminated(record, msg);
+      return;
+    }
     const resolver = record.pendingResolvers.get(key);
     if (resolver) {
       resolver.resolve(msg);
       return;
     }
     if (msg && msg.type === "spawned" && record.spawnRequestId !== null && String(msg.id) === String(record.spawnRequestId)) {
-      adoptSpawnedRecord(record, msg);
+      if (LATE_SPAWN_STATES.has(record.state)) handleLateSpawned(record, msg);
+      else adoptSpawnedRecord(record, msg);
+      return;
+    }
+    // SEC-P1F : erreur tardive de LA requete de lancement de ce harnais.
+    if (msg && msg.type === "error" && record.spawnRequestId !== null && String(msg.id) === String(record.spawnRequestId) && LATE_SPAWN_STATES.has(record.state)) {
+      handleLateSpawnError(record, msg);
       return;
     }
     // Reponse sans correspondance (retard apres un timeout de reponse deja
@@ -800,7 +875,8 @@ async function spawnTracked(command, args = [], options = {}) {
     if (msg && msg.type === "terminated" && msg.ok === true && !TERMINAL_STATES.has(record.state)) {
       applyConfirmedTermination(record, msg);
     }
-  });
+  };
+  record.rl.on("line", record.handleLine);
 
   // `close` s'est revele NE PAS toujours se declencher de facon fiable pour
   // ce processus (constate empiriquement : jamais recu apres un SIGKILL
@@ -830,12 +906,17 @@ async function spawnTracked(command, args = [], options = {}) {
     }
     record.pendingResolvers.clear();
 
-    setImmediate(() => {
+    // SEC-P1F : pendant un lancement tardif, la sortie du harnais peut
+    // suivre de peu un message decisif (not_started, terminated apres EOF)
+    // encore dans le flux stdout : on attend la fermeture des flux (`close`),
+    // bornee par launchConfirmMs, avant de conclure a une perte reelle.
+    const decide = () => {
       if (!TERMINAL_STATES.has(record.state)) {
         record.state = "ownership_lost";
         record.spawnPhase = "ownership_lost";
         record.stopResult = buildOwnershipLostResult(record);
       }
+      if (record.launch) finishLaunch(record);
       // SEC-P0.7 Blocker #3 : la mort REELLE du harnais (seule preuve
       // acceptee, voir l'en-tete du fichier) rend ses references de flux/
       // callback provablement inutiles, meme pour "ownership_lost" — le
@@ -845,7 +926,21 @@ async function spawnTracked(command, args = [], options = {}) {
       // fraction de tick plus tot (voir le commentaire sur `exit` plus haut),
       // releaseHeavyResources() est alors deja un no-op.
       releaseHeavyResources(record);
-    });
+    };
+    if (LATE_SPAWN_STATES.has(record.state)) {
+      let decided = false;
+      const once = () => {
+        if (decided) return;
+        decided = true;
+        clearTimeout(fallback);
+        setImmediate(decide);
+      };
+      const fallback = setTimeout(once, record.launch.launchConfirmMs);
+      if (fallback.unref) fallback.unref();
+      harnessProcess.once("close", once);
+    } else {
+      setImmediate(decide);
+    }
   });
 
   harnessProcess.stdin.on("error", () => {
@@ -860,6 +955,7 @@ async function spawnTracked(command, args = [], options = {}) {
     launcherSourcePath: path.join(__dirname, "windowsJobLauncher.cs"),
     testHooks: options.__testHooks && typeof options.__testHooks === "object" ? options.__testHooks : null,
     stdinFilePath: typeof options.stdinFilePath === "string" ? options.stdinFilePath : null,
+    cancelPath,
   };
 
   let spawnResponse;
@@ -867,16 +963,14 @@ async function spawnTracked(command, args = [], options = {}) {
   try {
     spawnResponse = await sendCommandRaw(record, spawnRequest, options.spawnTimeoutMs || 10000);
   } catch (err) {
-    record.spawnPhase = "spawn_reconciling";
-    record.state = record.harnessExited ? "ownership_lost" : "spawn_reconciling";
-    if (record.harnessExited) record.stopResult = buildOwnershipLostResult(record);
-    return { ownershipId, rootPid: record.rootPid, startedAt: record.startedAt, spawnState: record.state === "ownership_lost" ? "ownership_lost" : "spawn_reconciling", reasonCode: err && err.reasonCode };
+    return lateSpawnResult(record, err && err.reasonCode);
   }
 
   if (spawnResponse && spawnResponse.stage === "not_started") {
     record.spawnPhase = "not_started";
     record.state = "stopped";
     trees.delete(ownershipId);
+    removeLaunchArtifacts(record);
     const err = new Error("processTree.spawnTracked: bootstrap prouve sans creation de root");
     err.reasonCode = REASON_CODES.NOT_STARTED;
     err.provenNotStarted = true;
@@ -888,6 +982,7 @@ async function spawnTracked(command, args = [], options = {}) {
     record.spawnPhase = "terminated_verified";
     record.state = "stopped";
     trees.delete(ownershipId);
+    removeLaunchArtifacts(record);
     const err = new Error("processTree.spawnTracked: bootstrap termine avant publication de spawned");
     err.reasonCode = REASON_CODES.ALREADY_EXITED;
     err.provenTerminated = true;
@@ -896,16 +991,234 @@ async function spawnTracked(command, args = [], options = {}) {
   }
 
   if (!spawnResponse || spawnResponse.type !== "spawned" || !spawnResponse.ok) {
-    if (!(spawnResponse && SPAWN_PHASES.has(spawnResponse.stage))) record.spawnPhase = "spawn_reconciling";
-    record.state = record.harnessExited ? "ownership_lost" : "spawn_reconciling";
-    if (record.harnessExited) record.stopResult = buildOwnershipLostResult(record);
-    return { ownershipId, rootPid: record.rootPid, startedAt: record.startedAt, spawnState: record.state === "ownership_lost" ? "ownership_lost" : "spawn_reconciling", reasonCode: (spawnResponse && spawnResponse.reasonCode) || REASON_CODES.SPAWN_RECONCILING };
+    return lateSpawnResult(record, (spawnResponse && spawnResponse.reasonCode) || REASON_CODES.SPAWN_RECONCILING);
   }
 
   adoptSpawnedRecord(record, spawnResponse);
   record.state = "running";
+  // Le harnais a franchi la porte d'annulation (CreateProcess deja fait) :
+  // le marqueur prive n'a plus aucun role.
+  removeLaunchArtifacts(record);
 
   return { ownershipId, rootPid: record.rootPid, startedAt: record.startedAt, spawnState: "owned_running" };
+}
+
+// SEC-P1F : resultat de spawnTracked quand `spawned` n'est pas arrive dans
+// spawnTimeoutMs. Contrat PUBLIC inchange (`spawnState: "spawn_reconciling"`,
+// attendu par executionOwnership) ; l'etat interne explicite est expose en
+// plus via `launchState`. Un harnais deja sorti reste une perte reelle.
+function lateSpawnResult(record, reasonCode) {
+  if (record.harnessExited || TERMINAL_STATES.has(record.state)) {
+    if (!TERMINAL_STATES.has(record.state)) {
+      record.state = "ownership_lost";
+      record.spawnPhase = "ownership_lost";
+      record.stopResult = buildOwnershipLostResult(record);
+    }
+  } else {
+    enterSpawnLate(record);
+  }
+  return {
+    ownershipId: record.ownershipId,
+    rootPid: record.rootPid,
+    startedAt: record.startedAt,
+    spawnState: record.state === "ownership_lost" ? "ownership_lost" : "spawn_reconciling",
+    launchState: record.state,
+    reasonCode: reasonCode || REASON_CODES.SPAWN_RECONCILING,
+  };
+}
+
+function enterSpawnLate(record) {
+  if (TERMINAL_STATES.has(record.state) || LATE_SPAWN_STATES.has(record.state)) return;
+  const launch = record.launch;
+  record.state = "spawn_late";
+  record.spawnPhase = "spawn_late";
+  launch.deadlineAt = Date.now() + launch.lateSpawnDeadlineMs;
+  launch.deadlineTimer = setTimeout(() => abandonLaunch(record), launch.lateSpawnDeadlineMs);
+  if (launch.deadlineTimer.unref) launch.deadlineTimer.unref();
+}
+
+// Demande d'abandon (Stop pendant le lancement OU deadline expiree) :
+// 1. marqueur d'annulation prive, verifie par le harnais AVANT CreateProcess ;
+// 2. EOF sur le stdin PRIVE du harnais proprietaire : s'il a deja lance le
+//    processus, sa boucle termine alors SON PROPRE Job Object (Do-Terminate).
+// Jamais un succes en soi : seule une preuve ulterieure conclut.
+function abandonLaunch(record) {
+  if (!LATE_SPAWN_STATES.has(record.state)) return;
+  const launch = record.launch;
+  record.state = "spawn_abandoning";
+  record.spawnPhase = "spawn_abandoning";
+  if (!launch.cancelRequested) {
+    launch.cancelRequested = true;
+    try {
+      fs.writeFileSync(launch.cancelPath, "cancel", { flag: "wx" });
+    } catch {
+      /* deja present : meme intention */
+    }
+  }
+  if (!launch.eofSent && record.harnessProcess && !record.harnessExited) {
+    launch.eofSent = true;
+    try {
+      record.harnessProcess.stdin.end();
+    } catch {
+      /* flux deja ferme : l'evenement exit du harnais tranchera */
+    }
+  }
+  if (!launch.unresolvedTimer) {
+    const at = Math.max(launch.deadlineAt || Date.now(), Date.now()) + launch.launchConfirmMs;
+    launch.unresolvedTimer = setTimeout(() => markLaunchUnresolved(record), Math.max(1, at - Date.now()));
+    if (launch.unresolvedTimer.unref) launch.unresolvedTimer.unref();
+  }
+}
+
+// Bornes epuisees sans preuve : terminal pour Node (aucune attente infinie),
+// jamais un succes, jamais confondu avec HARNESS_LOST. Les ressources Node
+// sont liberees (le harnais ne retient plus le processus Node) ; le
+// marqueur d'annulation est CONSERVE tant que le harnais vit (il peut encore
+// atteindre la porte) et retire a sa sortie (voir l'evenement exit).
+function markLaunchUnresolved(record) {
+  if (!LATE_SPAWN_STATES.has(record.state)) return;
+  record.state = "launch_unresolved";
+  record.spawnPhase = "launch_unresolved";
+  record.stopResult = {
+    ok: false,
+    reasonCode: REASON_CODES.LAUNCH_UNRESOLVED,
+    ownershipId: record.ownershipId,
+    message:
+      "Lancement tardif non resolu dans ses bornes : aucune preuve de non-demarrage ni de terminaison verifiee. Jamais un succes ; aucune terminaison par PID/nom.",
+  };
+  clearLaunchTimers(record);
+  try {
+    if (record.harnessProcess && typeof record.harnessProcess.unref === "function") record.harnessProcess.unref();
+  } catch {
+    /* ignore */
+  }
+  rejectStalePending(record);
+  releaseHeavyResources(record);
+  settleLaunchWaiters(record);
+}
+
+function clearLaunchTimers(record) {
+  const launch = record.launch;
+  if (!launch) return;
+  if (launch.deadlineTimer) clearTimeout(launch.deadlineTimer);
+  if (launch.unresolvedTimer) clearTimeout(launch.unresolvedTimer);
+  launch.deadlineTimer = null;
+  launch.unresolvedTimer = null;
+}
+
+function settleLaunchWaiters(record) {
+  const launch = record.launch;
+  if (!launch || !launch.waiters.length) return;
+  const waiters = launch.waiters;
+  launch.waiters = [];
+  for (const w of waiters) w();
+}
+
+// Attend (au plus timeoutMs) que le lancement tardif quitte spawn_late /
+// spawn_abandoning. Jamais une attente infinie.
+function waitForLaunchSettled(record, timeoutMs) {
+  if (!LATE_SPAWN_STATES.has(record.state)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    record.launch.waiters.push(finish);
+  });
+}
+
+function removeLaunchArtifacts(record) {
+  const launch = record.launch;
+  if (!launch || !launch.cancelDir) return;
+  try {
+    fs.rmSync(launch.cancelDir, { recursive: true, force: true });
+  } catch {
+    /* best effort : dossier temporaire prive */
+  }
+  launch.cancelDir = null;
+}
+
+// Fin d'un lancement tardif sur une issue PROUVEE (adoption verifiee,
+// non-demarrage prouve, terminaison verifiee) ou une perte reelle.
+function finishLaunch(record) {
+  clearLaunchTimers(record);
+  removeLaunchArtifacts(record);
+  settleLaunchWaiters(record);
+}
+
+// `spawned` tardif (reponse a la requete de lancement arrivee apres
+// spawnTimeoutMs) : jamais adopte sur la seule foi du message. Le harnais
+// proprietaire doit confirmer par `status` que ce PID est dans SON Job
+// Object. Pendant un abandon, le PID n'est retenu que pour la verification
+// de la terminaison (jamais pour declarer l'execution en cours).
+function handleLateSpawned(record, msg) {
+  if (!msg || msg.ok !== true || !Number.isFinite(Number(msg.pid)) || Number(msg.pid) <= 0) return;
+  const pid = Number(msg.pid);
+  record.launch.lateSpawnedPid = pid;
+  if (record.state === "spawn_abandoning") {
+    if (!record.knownPids.includes(pid)) record.knownPids = [...record.knownPids, pid];
+    return;
+  }
+  sendCommandRaw(record, { cmd: "status" }, record.launch.launchConfirmMs)
+    .then((status) => {
+      if (record.state !== "spawn_late") return;
+      const pids = normalizePidList(status && status.pids);
+      if (status && status.type === "status" && pids.includes(pid)) {
+        record.rootPid = pid;
+        record.knownPids = pids;
+        record.spawnPhase = "owned_running";
+        record.state = "running";
+        finishLaunch(record);
+      } else if (status && status.type === "status" && pids.length === 0) {
+        applyConfirmedTermination(record, { pidsBefore: [], pidsAfter: [] });
+      }
+      // PID absent d'un Job non vide : anomalie, jamais une adoption ; la
+      // deadline tranchera (annulation + EOF).
+    })
+    .catch(() => {
+      /* pas de reponse : la deadline tranchera */
+    });
+}
+
+// Erreur tardive de la requete de lancement (`stage` calcule par le
+// harnais) : "not_started" = CreateProcess jamais appele (ex. porte
+// d'annulation) ; "terminated_verified" = racine deja terminee par le
+// lanceur. Toute autre etape reste a trancher par la sortie du harnais.
+function handleLateSpawnError(record, msg) {
+  if (msg && msg.stage === "not_started") {
+    record.spawnPhase = "not_started";
+    record.state = "stopped";
+    record.knownPids = [];
+    record.stopResult = { ok: true, reasonCode: REASON_CODES.NOT_STARTED, ownershipId: record.ownershipId, pidsBefore: [], pidsAfter: [] };
+    record.tombstonedAt = Date.now();
+    rejectStalePending(record);
+    finishLaunch(record);
+    return;
+  }
+  if (msg && msg.stage === "terminated_verified") {
+    applyConfirmedTermination(record, { pidsBefore: [], pidsAfter: [] });
+  }
+}
+
+// `terminated` sans id : emis UNIQUEMENT par la boucle du harnais apres EOF.
+// Accepte seulement si TOUT est etabli : message lu sur le flux prive de CE
+// harnais (correlation par construction), EOF envoye par Node pour CETTE
+// ownership, etat de lancement tardif, ok, Job vide (pidsAfter), et chaque
+// PID annonce (pidsBefore + PID tardif) verifie mort cote Node. Sinon
+// ignore (un PID reutilise encore vivant => jamais confirme).
+function handleEofTerminated(record, msg) {
+  if (!record.launch || !record.launch.eofSent || !LATE_SPAWN_STATES.has(record.state)) return;
+  if (!msg || msg.ok !== true || !Array.isArray(msg.pidsAfter) || !Array.isArray(msg.pidsBefore)) return;
+  const pidsAfter = normalizePidList(msg.pidsAfter);
+  if (pidsAfter.length !== 0) return;
+  const pidsBefore = normalizePidList(msg.pidsBefore);
+  const toCheck = [...new Set([...pidsBefore, ...(record.launch.lateSpawnedPid ? [record.launch.lateSpawnedPid] : [])])];
+  if (toCheck.some(isPidAlive)) return;
+  applyConfirmedTermination(record, { pidsBefore: toCheck, pidsAfter });
 }
 
 async function reconcileSpawn(ownershipId, options = {}) {
@@ -914,34 +1227,40 @@ async function reconcileSpawn(ownershipId, options = {}) {
   if (record.spawnReconcilePromise) return record.spawnReconcilePromise;
   if (record.spawnPhase === "not_started") return { ok: true, state: "not_started", ownershipId };
   if (record.state === "stopped" || record.spawnPhase === "terminated_verified") return { ok: true, state: "terminated_verified", ownershipId };
+  if (record.state === "launch_unresolved") return { ok: false, state: "launch_unresolved", reasonCode: REASON_CODES.LAUNCH_UNRESOLVED, ownershipId };
   if (record.state === "ownership_lost" || record.spawnPhase === "ownership_lost") return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId };
 
   const budgetMs = options.budgetMs || 3000;
   const pollMs = options.pollIntervalMs || 100;
   const commandTimeoutMs = options.commandTimeoutMs || 500;
-  record.spawnPhase = "spawn_reconciling";
-  record.state = "spawn_reconciling";
+  // SEC-P1F : jamais de retour arriere d'un etat explicite (spawn_late /
+  // spawn_abandoning / running) vers un etat generique.
+  if (record.state === "starting") enterSpawnLate(record);
   record.spawnReconcilePromise = (async () => {
     const deadline = Date.now() + budgetMs;
     while (Date.now() < deadline) {
       // SEC-P0.7 Blocker #3 : un stopTracked() concurrent peut avoir fait
-      // converger `record` vers "stopped" (applyConfirmedTermination) PENDANT
-      // cette boucle — closeHarness()/releaseHeavyResources() y mettent alors
-      // `record.harnessProcess` a null EXACTEMENT comme une mort reelle du
-      // harnais le ferait. Sans cette verification explicite de l'etat deja
-      // connu en premier, la simple absence de harnessProcess serait
-      // mal-interpretee comme HARNESS_LOST alors que l'arbre est en realite
-      // deja confirme VIDE (succes) — un faux "ownership_lost" qui verrouille
-      // inutilement le provider (Blocker #2). On reflete ici la verite deja
-      // etablie ailleurs, jamais une nouvelle decision.
+      // converger `record` vers un etat terminal PENDANT cette boucle — on
+      // reflete ici la verite deja etablie ailleurs, jamais une nouvelle
+      // decision.
       if (TERMINAL_STATES.has(record.state)) {
         if (record.state === "stopped") {
+          if (record.spawnPhase === "not_started") return { ok: true, state: "not_started", ownershipId, result: record.stopResult };
           record.spawnPhase = "terminated_verified";
           return { ok: true, state: "terminated_verified", ownershipId, result: record.stopResult };
+        }
+        if (record.state === "launch_unresolved") {
+          return { ok: false, state: "launch_unresolved", reasonCode: REASON_CODES.LAUNCH_UNRESOLVED, ownershipId, result: record.stopResult };
         }
         return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId, result: record.stopResult };
       }
       if (record.harnessExited || !record.harnessProcess) {
+        // Pendant un lancement tardif, l'evenement exit tranche lui-meme
+        // (apres lecture complete du flux) : on attend sa decision.
+        if (LATE_SPAWN_STATES.has(record.state)) {
+          await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+          continue;
+        }
         record.spawnPhase = "ownership_lost";
         record.state = "ownership_lost";
         record.stopResult = buildOwnershipLostResult(record);
@@ -952,20 +1271,27 @@ async function reconcileSpawn(ownershipId, options = {}) {
         if (status && status.type === "status" && Array.isArray(status.pids)) {
           const statusPids = normalizePidList(status.pids);
           if (statusPids.length > 0) {
-            record.rootPid = record.rootPid || statusPids[0];
-            record.knownPids = statusPids;
-            record.spawnPhase = "owned_running";
-            record.state = "running";
-            return { ok: true, state: "owned_running", ownershipId, rootPid: record.rootPid, pids: record.knownPids };
+            if (record.state === "spawn_abandoning") {
+              // Annulation en cours : PIDs retenus pour la verification de
+              // la terminaison, jamais une execution declaree en cours.
+              record.knownPids = statusPids;
+            } else {
+              record.rootPid = record.rootPid || statusPids[0];
+              record.knownPids = statusPids;
+              record.spawnPhase = "owned_running";
+              record.state = "running";
+              finishLaunch(record);
+              return { ok: true, state: "owned_running", ownershipId, rootPid: record.rootPid, pids: record.knownPids };
+            }
+          } else {
+            const result = applyConfirmedTermination(record, { pidsBefore: [], pidsAfter: [] });
+            record.spawnPhase = "terminated_verified";
+            return { ok: true, state: "terminated_verified", ownershipId, result };
           }
-          record.spawnPhase = "terminated_verified";
-          const result = applyConfirmedTermination(record, { pidsBefore: [], pidsAfter: [] });
-          record.spawnPhase = "terminated_verified";
-          return { ok: true, state: "terminated_verified", ownershipId, result };
         }
       } catch (err) {
         if (TERMINAL_STATES.has(record.state)) continue; // re-evalue au sommet de boucle, voir ci-dessus
-        if (record.harnessExited) {
+        if (record.harnessExited && !LATE_SPAWN_STATES.has(record.state)) {
           record.spawnPhase = "ownership_lost";
           record.state = "ownership_lost";
           record.stopResult = buildOwnershipLostResult(record);
@@ -974,10 +1300,22 @@ async function reconcileSpawn(ownershipId, options = {}) {
       }
       await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
     }
+    // SEC-P1F : budget epuise. Tant que le harnais est vivant, ce n'est
+    // JAMAIS une preuve de perte : resultat NON terminal (la deadline du
+    // lancement tardif reste l'unique borne qui tranche).
+    if (TERMINAL_STATES.has(record.state)) {
+      return { ok: record.state === "stopped", state: record.state === "stopped" ? "terminated_verified" : record.state, ownershipId, result: record.stopResult };
+    }
+    if (!record.harnessExited && record.harnessProcess) {
+      return { ok: false, state: record.state, reasonCode: REASON_CODES.SPAWN_RECONCILING, ownershipId };
+    }
+    if (LATE_SPAWN_STATES.has(record.state)) {
+      return { ok: false, state: record.state, reasonCode: REASON_CODES.SPAWN_RECONCILING, ownershipId };
+    }
     record.spawnPhase = "ownership_lost";
     record.state = "ownership_lost";
     record.stopResult = buildOwnershipLostResult(record);
-    return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.SPAWN_RECONCILING, ownershipId };
+    return { ok: false, state: "ownership_lost", reasonCode: REASON_CODES.HARNESS_LOST, ownershipId };
   })();
   try {
     return await record.spawnReconcilePromise;
@@ -994,6 +1332,24 @@ async function reconcileSpawn(ownershipId, options = {}) {
 // ulterieur re-essaiera sur EXACTEMENT le meme harnais/job.
 async function doStop(record, timeoutMs) {
   if (TERMINAL_STATES.has(record.state)) return record.stopResult;
+
+  // SEC-P1F : Stop pendant un lancement tardif = arret DIFFERE. Annulation
+  // (marqueur prive + EOF sur le stdin du harnais proprietaire), puis attente
+  // BORNEE (timeoutMs) d'une issue prouvee. Sans preuve : resultat
+  // explicitement en attente, jamais un succes, etat non modifie.
+  if (LATE_SPAWN_STATES.has(record.state)) {
+    abandonLaunch(record);
+    await waitForLaunchSettled(record, timeoutMs);
+    if (TERMINAL_STATES.has(record.state)) return record.stopResult;
+    return {
+      ok: false,
+      reasonCode: REASON_CODES.STOP_DEFERRED,
+      ownershipId: record.ownershipId,
+      state: record.state,
+      pending: true,
+      message: "Arret demande pendant un lancement tardif : annulation en cours, terminaison pas encore verifiee.",
+    };
+  }
 
   record.state = "stopping";
 
@@ -1180,6 +1536,17 @@ async function verifyTerminated(ownershipId, options = {}) {
     return { ok: false, reasonCode: REASON_CODES.UNTRACKED, ownershipId };
   }
 
+  // SEC-P1F : un lancement tardif ou non resolu n'a pas de liste de PIDs
+  // fiable — jamais une verification "vide" presentee comme un succes.
+  if (LATE_SPAWN_STATES.has(record.state) || record.state === "launch_unresolved") {
+    return {
+      ok: false,
+      reasonCode: record.state === "launch_unresolved" ? REASON_CODES.LAUNCH_UNRESOLVED : REASON_CODES.SPAWN_RECONCILING,
+      ownershipId,
+      state: record.state,
+    };
+  }
+
   const pidsToCheck = record.knownPids.length ? record.knownPids : record.rootPid ? [record.rootPid] : [];
   const deadline = Date.now() + timeoutMs;
   let remaining = pidsToCheck.filter(isPidAlive);
@@ -1297,6 +1664,11 @@ function __getRecordDebugForTests(ownershipId) {
     hasHarnessProcess: !!record.harnessProcess,
     pendingResolverCount: record.pendingResolvers.size,
     stderrTailLength: record.stderrTail.length,
+    // SEC-P1F : indicateurs du lancement tardif (jamais le chemin prive).
+    launchCancelRequested: !!(record.launch && record.launch.cancelRequested),
+    launchEofSent: !!(record.launch && record.launch.eofSent),
+    launchArtifactsPresent: !!(record.launch && record.launch.cancelDir),
+    launchTimersArmed: !!(record.launch && (record.launch.deadlineTimer || record.launch.unresolvedTimer)),
   };
 }
 
@@ -1304,6 +1676,16 @@ function __getRecordDebugForTests(ownershipId) {
 // sans creer des centaines d'executions ni attendre 15 minutes reelles.
 // Appeler sans argument (ou avec des valeurs non-finies) restaure les
 // defauts de production.
+// SEC-P1F : reserve aux tests (R6) — soumet une ligne au traitement reel
+// d'un record existant, exactement comme si le harnais l'avait ecrite.
+// N'est appele par aucun module de production.
+function __injectHarnessLineForTests(ownershipId, line) {
+  const record = trees.get(ownershipId);
+  if (!record || typeof record.handleLine !== "function") return false;
+  record.handleLine(line);
+  return true;
+}
+
 function __setRetentionLimitsForTests(overrides = {}) {
   retentionConfig.maxCount = Number.isFinite(overrides.maxCount) ? overrides.maxCount : DEFAULT_SAFE_TOMBSTONE_MAX_COUNT;
   retentionConfig.ttlMs = Number.isFinite(overrides.ttlMs) ? overrides.ttlMs : DEFAULT_SAFE_TOMBSTONE_TTL_MS;
@@ -1323,4 +1705,5 @@ module.exports = {
   __getRetentionSnapshotForTests,
   __getRecordDebugForTests,
   __setRetentionLimitsForTests,
+  __injectHarnessLineForTests,
 };

@@ -176,9 +176,10 @@ public sealed class PTTrackedProcess
   // contenu potentiellement dangereux (ex. le prompt Codex) SANS jamais le
   // faire transiter par la ligne de commande — voir server.js/AGENT_COMMANDS
   // .codex, qui passe desormais le marqueur litteral "-" plutot que le
-  // contenu reel. Absent/vide (comportement par defaut, tous les appelants
-  // existants) : comportement STRICTEMENT inchange (pipe stdin classique,
-  // jamais alimente, exactement comme avant ce correctif).
+  // contenu reel. Absent/vide : pipe stdin classique dont l'extremite
+  // d'ecriture parent est fermee immediatement apres CreateProcessW ;
+  // l'enfant non interactif recoit donc un EOF propre, jamais un pipe ouvert
+  // indefiniment (voir le Close(stdinWrite) avant ResumeThread ci-dessous).
   public int Start(IntPtr job, string command, string[] args, string cwd, IDictionary env, string readyPath, string releasePath, bool forceAssociationFailure, bool forceResumeFailure, string stdinFilePath)
   {
     jobAssociated = false;
@@ -218,7 +219,13 @@ public sealed class PTTrackedProcess
       var si = new STARTUPINFOEX(); si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX)); si.StartupInfo.dwFlags = (int)STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = stdinInheritedHandle; si.StartupInfo.hStdOutput = stdoutWrite; si.StartupInfo.hStdError = stderrWrite; si.lpAttributeList = attr;
       if (!CreateProcessW(app, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, envPtr, String.IsNullOrEmpty(cwd) ? null : cwd, ref si, out pi)) throw new InvalidOperationException("CreateProcessW failed: " + Marshal.GetLastWin32Error());
       StartStage = "owned_suspended";
-      Close(ref stdinRead); Close(ref stdinFileHandle); Close(ref stdoutWrite); Close(ref stderrWrite);
+      // Le parent n'alimente jamais le pipe stdin par defaut. Fermer son
+      // extremite d'ecriture DES que l'enfant a herite de stdinRead est donc
+      // indispensable : sinon l'enfant ne voit jamais EOF (Claude attend
+      // trois secondes puis affiche "no stdin data received") et le handle
+      // reste en plus ouvert jusqu'a la mort du harnais. Le transport fichier
+      // Codex reste strictement inchange : stdinWrite vaut alors zero.
+      Close(ref stdinRead); Close(ref stdinFileHandle); Close(ref stdinWrite); Close(ref stdoutWrite); Close(ref stderrWrite);
       bool inJob; if (!IsProcessInJob(pi.hProcess, job, out inJob) || !inJob) throw new InvalidOperationException("Job association verification failed: " + Marshal.GetLastWin32Error());
       jobAssociated = true;
       if (forceAssociationFailure) throw new InvalidOperationException("injected Job association failure");

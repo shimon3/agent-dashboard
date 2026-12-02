@@ -1,6 +1,41 @@
 # Current Project State
 
-> Last updated: 2026-10-01, by an AI agent session, based on `git status`, `git log`, `git rev-list --left-right --count origin/master...HEAD`, direct inspection of the source tree, and the full transcript of the gitAttributeGuard security fix (ISSUE-010) and its diagnostic follow-up (ISSUE-011). If this file is older than the latest commit on `master` **or** than the working-tree diff described below, re-verify against the actual repository before trusting it.
+> Last updated: 2026-12-02, from branch `sec-p1e-codex-sandbox-audit`. Older checkpoints below remain historical context and must not be read as the current branch state.
+
+## 2026-12-02 checkpoint — session fonctionnalités (branche `sec-p1e-codex-sandbox-audit`)
+
+Livré (voir [`ROADMAP.md`](./ROADMAP.md), section "DONE — session du 2026-12-02") : P1.5D sous-étape 4 (agent fantôme), nettoyage automatique et manuel des worktrees intégrés, diagnostic `UNEXPECTED_BRANCH`, badge d'intégration Git sur le Task Board, historique persistant de l'orchestration classique (`orchestrator/classicHistory.js`), test de parité ISSUE-003. Plan du jour : [`docs/plans/2026-12-02-plan-du-jour.md`](../plans/2026-12-02-plan-du-jour.md).
+
+Validation au 2026-12-02 :
+
+- `npm run test:ordinary` : **1 374 tests, 1 373 réussis, 0 échec, 1 ignoré** (2e run). Le 1er run avait 2 échecs non reproduits : `teamServiceEventAttribution` (7/7 seul puis vert au run suivant) et `vmExecutionRoutes` (`listen EACCES`, port réservé Windows).
+- Fichiers real-process lancés seuls : `teamServiceWorktree.test.js` **23/23**, `teamServiceIntegration.test.js` **40/40**, `processTree.test.js` **35/37** (1 échec = ISSUE-012, environnemental, présent aussi sur `81e87d3` ; 1 skip plateforme).
+- `npm run test:real-process` complet (relancé avec 5,3 Go de RAM libre) : **266 tests, 263 réussis, 1 échec, 2 ignorés**. Le seul échec est SEC-P1F R3 (ISSUE-012, environnemental). Un 1er essai avait été arrêté par manque de mémoire (1,9 Go libres).
+- UI vérifiée dans Chrome (profil isolé) : historique classique, aucune erreur console.
+
+## 2026-11-17 checkpoint — SEC-P1E and SEC-P1F
+
+The current branch is based on `81e87d3` (`fix(processTree): safely handle delayed Windows harness launches`) and includes the preceding SEC-P1E sandbox-audit work (`1bdb51d`). SEC-P1E detects a Codex sandbox downgrade or setup failure and prevents those conditions from being reported as successful execution.
+
+SEC-P1F F1 is committed in `81e87d3`: `processTree` now keeps ownership during delayed Windows launches, distinguishes late/abandoning/unresolved launch states, and never turns an ambiguous launch into a false success or an unproved provider release.
+
+SEC-P1F F2 is implemented in `orchestrator/executionOwnership.js` with its unit and real-Windows coverage in `test/executionOwnership.test.js` and the adjusted integration expectation in `test/processTree.test.js`. The ownership controller now:
+
+- keeps the provider occupied while a late launch is `launch_pending` or `launch_uncertain`;
+- waits within an explicit bound for `processTree` evidence, without retaining the Node event loop by itself;
+- adopts a late process only from a complete, matching ownership snapshot;
+- releases the provider only after proved non-start or verified termination;
+- deduplicates concurrent Stop/Stop-All requests during launch and preserves `expectedExecutionId` isolation;
+- remains fail-closed on unresolved launch, observation failure, or real harness loss.
+
+Validation on 2026-11-17:
+
+- `node --test test/executionOwnership.test.js`: 28 passed, 0 failed;
+- `node --test test/processTree.test.js`: 36 passed, 0 failed, 1 platform skip;
+- complete `npm test`: ordinary suite 1,367 passed / 0 failed / 1 skip; real-process suite 257 passed / 0 failed / 2 skips; **1,624 passed, 0 failed, 3 platform skips total**;
+- `git diff --check`: clean before this documentation update.
+
+Local-only runtime artifacts (`.claude/` and `Microsoft/`, including PowerShell's module-analysis cache) are ignored and are not project source.
 
 ## Current checkpoint
 

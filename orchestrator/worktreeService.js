@@ -259,7 +259,7 @@ function defaultWorktreesRoot() {
 
 function realpathOrSelf(p) {
   try {
-    return fs.realpathSync(p);
+    return fs.realpathSync.native(p);
   } catch {
     return null;
   }
@@ -292,9 +292,47 @@ function ensureRoot(root) {
 //     segment intermediaire qui aurait ete remplace par un symlink/jonction
 //     Windows pointant hors de la racine, meme si la partie qui n'existe pas
 //     encore semble textuellement correcte.
-function isPathContained(realRoot, targetPath) {
+//
+// `root` (forme BRUTE recue par ensureRoot) est fourni en plus de `realRoot`
+// (sa forme REELLE, deja verifiee identique par l'OS via realpathOrSelf()
+// dans ensureRoot) uniquement pour neutraliser un alias Windows 8.3 (ex.
+// "RUNNER~1" vs "runneradmin") qui peut diverger entre la racine et un
+// chemin cible construit sur cette meme racine avant resolution.
+//
+// path.relative() conserve la semantique native de la plateforme : les
+// variantes de casse d'un meme prefixe sont equivalentes sous Windows mais
+// restent distinctes sous Linux. Un chemin absolu, egal a ".." ou commencant
+// par "..<sep>" est toujours hors racine. Toute cible acceptee est ensuite
+// reconstruite sous `realRoot` : les operations Git recoivent donc la forme
+// canonique reelle de la racine, jamais son alias brut.
+// Le controle anti-jonction (deuxieme passe) n'est JAMAIS modifie : il
+// continue de s'executer sur le chemin (eventuellement retraduit) et
+// detecte toujours une jonction/symlink intermediaire pointant hors racine.
+function relativeIfContained(root, target) {
+  const relative = path.relative(root, target);
+  if (relative === "") return "";
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+    return null;
+  }
+  return relative;
+}
+
+function isPathContained(root, realRoot, targetPath) {
   const resolvedRoot = path.resolve(realRoot);
-  const resolvedTarget = path.resolve(targetPath);
+  const resolvedRawRoot = path.resolve(root);
+  let resolvedTarget = path.resolve(targetPath);
+
+  let relative = relativeIfContained(resolvedRawRoot, resolvedTarget);
+  if (relative === null) {
+    relative = relativeIfContained(resolvedRoot, resolvedTarget);
+  }
+  if (relative === null) {
+    return { ok: false, code: "PATH_OUTSIDE_ROOT" };
+  }
+
+  // Reconstruit toujours sous la racine canonique. Le controle textuel qui
+  // suit reste volontairement present comme defense en profondeur.
+  resolvedTarget = path.resolve(resolvedRoot, relative);
   if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
     return { ok: false, code: "PATH_OUTSIDE_ROOT" };
   }
@@ -317,7 +355,7 @@ function buildWorktreePath({ worktreesRoot, projectId, runId, taskId }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
   const target = path.join(root, projectId, shortId(runId), shortId(taskId));
-  return isPathContained(realRoot, target);
+  return isPathContained(root, realRoot, target);
 }
 
 // --- Creation ----------------------------------------------------------------
@@ -423,9 +461,12 @@ async function listWorktrees(projectDir) {
 // Windows : comparaison de chemins insensible a la casse (NTFS), toujours
 // via la forme REELLE (realpath) quand elle existe encore sur disque.
 function samePath(a, b) {
-  const ra = realpathOrSelf(a) || path.resolve(a);
-  const rb = realpathOrSelf(b) || path.resolve(b);
-  return ra.toLowerCase() === rb.toLowerCase();
+  const realA = realpathOrSelf(a);
+  const ra = realA || path.resolve(a);
+  const realB = realpathOrSelf(b);
+  const rb = realB || path.resolve(b);
+  const match = ra.toLowerCase() === rb.toLowerCase();
+  return match;
 }
 
 async function inspectWorktree({ projectDir, worktreePath }) {
@@ -450,7 +491,7 @@ async function inspectWorktree({ projectDir, worktreePath }) {
 async function removeWorktree({ projectDir, worktreePath, worktreesRoot }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
-  const containment = isPathContained(realRoot, worktreePath);
+  const containment = isPathContained(root, realRoot, worktreePath);
   if (!containment.ok) return containment;
   const resolvedTarget = containment.path;
 
@@ -542,7 +583,7 @@ function isValidCommitSha(sha) {
 async function inspectTaskWorktreeGitState({ projectDir, worktreePath, branchName, baseCommit, worktreesRoot, skipStatus = false }) {
   const root = worktreesRoot || defaultWorktreesRoot();
   const realRoot = ensureRoot(root);
-  const containment = isPathContained(realRoot, worktreePath);
+  const containment = isPathContained(root, realRoot, worktreePath);
   if (!containment.ok) return { ok: false, code: containment.code };
   const resolvedWorktreePath = containment.path;
 

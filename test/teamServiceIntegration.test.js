@@ -118,6 +118,162 @@ function makeProviderRoutedRunOnce(handlersByProvider) {
   return fn;
 }
 
+// CORRECTIF (diagnostic CI #28/#26) : makeQueuedRunOnce suppose que le
+// planificateur dispatche les taches SANS DEPENDANCE MUTUELLE dans un
+// ordre precis (ex: A avant B) -- rien dans teamService.js/dispatcher.js
+// ne garantit cet ordre (chaque prepareAndDispatchTask est lance en
+// parallele pour toutes les taches "ready" d'un meme passage, et la
+// REELLE course Git/IO determine laquelle atteint dispatcher.schedule en
+// premier). Sous certaines conditions, le handler destine a A peut donc
+// etre invoque par B (et reciproquement), voire par une tache totalement
+// differente une fois ready -- exactement le defaut deja corrige une fois
+// pour le provider (voir makeProviderRoutedRunOnce ci-dessus, meme classe
+// de bug, "~50% du temps"). Route desormais par l'IDENTITE REELLE de la
+// tache, jamais par ordre d'appel : buildTaskPrompt (orchestrator/
+// teamService.js) ecrit TOUJOURS litteralement
+// `Ta tache (type: ...) : <task.title>.` dans le prompt — un signal
+// reellement recu par runOnce (son 2e argument), jamais une supposition.
+// Le TOUT PREMIER appel (planification/analyze, AVANT le moindre dispatch
+// de tache) reste route par ordre : cette portion-la EST sequentielle par
+// construction du test (`await service.analyze(...)` termine avant
+// `service.start(...)`), aucune course possible a cet instant precis.
+function makeTaskRoutedRunOnce({ initial, handlersByTitle }) {
+  const calls = [];
+  let initialDone = false;
+  const nextIndex = {};
+  const titles = Object.keys(handlersByTitle);
+  const fn = async (provider, prompt, tools, continueSession, options) => {
+    calls.push({ provider, prompt, tools, continueSession, options });
+    if (!initialDone) {
+      initialDone = true;
+      return initial(provider, prompt, tools, continueSession, options);
+    }
+    const title = titles.find((t) => prompt.includes(`) : ${t}.`));
+    if (!title) {
+      throw new Error(`runOnce : impossible d'identifier la tache a partir du prompt recu (titres attendus : ${titles.join(", ")})`);
+    }
+    const list = handlersByTitle[title];
+    const idx = nextIndex[title] || 0;
+    if (idx >= list.length) {
+      throw new Error(`runOnce appele plus de fois que prevu pour la tache "${title}" (appel n°${idx + 1})`);
+    }
+    nextIndex[title] = idx + 1;
+    return list[idx](provider, prompt, tools, continueSession, options);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+// --- Regression : inversion de l'ordre de dispatch, attribution correcte --
+test("makeTaskRoutedRunOnce : route par l'identite REELLE de la tache (lue dans le prompt), jamais par l'ordre d'appel -- un dispatch B avant A n'attribue plus jamais a tort le handler d'une autre tache", async () => {
+  const seen = [];
+  const runOnce = makeTaskRoutedRunOnce({
+    initial: async () => ({ code: 0, output: "proposal" }),
+    handlersByTitle: {
+      A: [
+        async () => {
+          seen.push("A");
+          return { code: 0, output: "resultat A" };
+        },
+      ],
+      B: [
+        async () => {
+          seen.push("B");
+          return { code: 0, output: "resultat B" };
+        },
+      ],
+    },
+  });
+  // 1er appel : toujours la planification -- ordre garanti par CE test
+  // (sequentiel), jamais par le planificateur reel.
+  await runOnce("codex", "prompt de planification quelconque", "Read", false, { cwd: "/x" });
+  // Inversion DELIBEREE : B dispatchee et executee AVANT A -- reproduit
+  // exactement la course reelle observee (voir diagnostic CI #26/#28).
+  // Le prompt est EXACTEMENT la forme que buildTaskPrompt produit
+  // reellement pour une tache de titre "B".
+  await runOnce("codex", "Ta tache (type: create) : B.", "Read", false, { cwd: "/b" });
+  await runOnce("codex", "Ta tache (type: create) : A.", "Read", false, { cwd: "/a" });
+
+  assert.deepEqual(
+    seen,
+    ["B", "A"],
+    "chaque tache doit executer SON PROPRE handler selon l'ordre REEL de dispatch (B avant A ici) -- jamais invertis par une supposition sur l'ordre d'appel"
+  );
+});
+
+// CORRECTIF (diagnostic CI #28/#29, attente circulaire) : pour deux taches
+// SANS dependance mutuelle dont un test a besoin que L'UNE finisse vite
+// (pour pouvoir s'integrer) et que L'AUTRE reste "working" (verrou
+// explicite) -- SANS jamais supposer laquelle des deux sera reellement
+// dispatchee en premier (rien ne le garantit, voir diagnostic CI #28) --
+// la PREMIERE a etre REELLEMENT dispatchee (quelle qu'elle soit) recoit
+// toujours le comportement instantane ; la SECONDE recoit toujours le
+// comportement gate. Avec un seul agent (concurrence 1, voir
+// dispatcher.js), la seconde ne peut de toute facon JAMAIS etre dispatchee
+// avant que la premiere n'ait deja libere l'agent -- elimine donc TOUTE
+// possibilite d'attente circulaire, par construction, sans imposer le
+// moindre ordre au planificateur de production (lecture seule de ce que
+// le mock observe reellement, jamais une contrainte ajoutee dessus).
+function makeFirstDispatchedFastSecondGated(titles, { gate, onFast, onBeforeGate, onGated }) {
+  let firstTitle = null;
+  function handlerFor(title) {
+    return async (provider, prompt, tools, continueSession, options) => {
+      if (firstTitle === null) {
+        firstTitle = title;
+        await onFast(title, options);
+        return { code: 0, output: "ok" };
+      }
+      if (onBeforeGate) await onBeforeGate(title);
+      await gate.promise;
+      await onGated(title, options);
+      return { code: 0, output: "ok" };
+    };
+  }
+  const handlersByTitle = {};
+  for (const title of titles) handlersByTitle[title] = [handlerFor(title)];
+  return {
+    handlersByTitle,
+    getFirstTitle: () => firstTitle,
+    getSecondTitle: () => (firstTitle === null ? null : titles.find((t) => t !== firstTitle)),
+  };
+}
+
+// --- Controle (diagnostic CI #28/#29) : correction demontree dans LES DEUX
+// ordres de dispatch possibles, jamais une attente circulaire ------------
+test("makeFirstDispatchedFastSecondGated : la PREMIERE tache reellement dispatchee (quelle qu'elle soit, dans les DEUX ordres possibles) recoit toujours le comportement instantane, jamais d'attente circulaire", async () => {
+  for (const [first, second] of [
+    ["A2", "B2"],
+    ["B2", "A2"],
+  ]) {
+    const seenFast = [];
+    const seenGated = [];
+    const gate = deferred();
+    const pair = makeFirstDispatchedFastSecondGated(["A2", "B2"], {
+      gate,
+      onFast: async (title) => {
+        seenFast.push(title);
+      },
+      onGated: async (title) => {
+        seenGated.push(title);
+      },
+    });
+    // Invoque dans l'ordre teste -- simule un dispatch REEL dans CET ordre
+    // precis. Le "second" n'est invoque qu'une fois le "premier" termine,
+    // exactement comme l'impose un seul agent reel (concurrence 1) : il
+    // ne peut donc jamais y avoir d'attente circulaire, par construction.
+    await pair.handlersByTitle[first][0]("codex", "", "", false, { cwd: "/x" });
+    assert.equal(pair.getFirstTitle(), first, `la premiere tache reellement invoquee (${first}) doit etre identifiee comme telle`);
+    assert.deepEqual(seenFast, [first], "seule la PREMIERE doit recevoir le comportement instantane");
+    assert.deepEqual(seenGated, [], "la SECONDE ne doit pas encore avoir termine : elle attend le gate");
+
+    const secondPromise = pair.handlersByTitle[second][0]("codex", "", "", false, { cwd: "/y" });
+    assert.equal(pair.getSecondTitle(), second, `la seconde tache (${second}) doit etre identifiee comme telle avant meme sa fin`);
+    gate.resolve();
+    await secondPromise;
+    assert.deepEqual(seenGated, [second], "la SECONDE doit finalement recevoir le comportement gate, une fois le gate libere");
+  }
+});
+
 function baseDeps(overrides = {}) {
   const projectDir = overrides.projectDir || tempGitProjectDir();
   return {
@@ -273,6 +429,54 @@ test("QA verdict failed : la tache mutative n'est JAMAIS integree", async () => 
 // --- 3 : A + B -> C, attend les DEUX integrations -----------------------------
 
 test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant que les DEUX ne sont pas integrees, puis demarre en voyant les deux resultats", async () => {
+  // --- Instrumentation TEMPORAIRE (diagnostic chronometre CI #26) ---------
+  // performance.now() horodate chaque transition REELLEMENT observee (via
+  // broadcast, deja injectable sans toucher au code de production) ainsi
+  // que le debut/fin de chaque execution simulee (runOnce). Jamais de
+  // chemin ni de secret journalise -- uniquement titre de tache + champs
+  // d'etat + decalage de temps relatif. Sert a produire un diagnostic
+  // riche en cas de timeout ; n'affecte jamais les assertions existantes
+  // du chemin normal (succes).
+  const t0 = performance.now();
+  const timeline = [];
+  function mark(label) {
+    timeline.push({ t: Math.round(performance.now() - t0), label });
+  }
+  function formatTimeline() {
+    return timeline.map((e) => `  [+${e.t}ms] ${e.label}`).join("\n");
+  }
+  const lastSeenSignature = new Map(); // titre -> signature deja journalisee (dedoublonnage)
+  function onBroadcast(msg) {
+    if (!msg || msg.type !== "task-update" || !msg.task) return;
+    const { title, status, worktreeStatus, integrationStatus, result } = msg.task;
+    if (title !== "A" && title !== "B" && title !== "C") return;
+    const sig = `${status}|${worktreeStatus}|${integrationStatus}`;
+    if (lastSeenSignature.get(title) === sig) return;
+    lastSeenSignature.set(title, sig);
+    const blockedReason = result && result.blockedReason ? ` blockedReason=${result.blockedReason}` : "";
+    mark(`${title}: status=${status} worktreeStatus=${worktreeStatus} integrationStatus=${integrationStatus}${blockedReason}`);
+  }
+  function snapshotLine(state, title) {
+    const t = findTaskByTitle(state, title);
+    return t
+      ? `${title}: status=${t.status} worktreeStatus=${t.worktreeStatus} integrationStatus=${t.integrationStatus}`
+      : `${title}: introuvable`;
+  }
+  function timeoutDiagnostic(label) {
+    const finalState = service.getState();
+    const last = timeline[timeline.length - 1];
+    return (
+      `DIAGNOSTIC TIMEOUT (30000ms, inchange) -- ${label}\n` +
+      `Etats exacts au moment du timeout :\n` +
+      `  ${snapshotLine(finalState, "A")}\n` +
+      `  ${snapshotLine(finalState, "B")}\n` +
+      `  ${snapshotLine(finalState, "C")}\n` +
+      `Derniere operation connue : ${last ? `[+${last.t}ms] ${last.label}` : "aucune (timeline vide)"}\n` +
+      `Chronologie complete depuis le debut du scenario :\n${formatTimeline()}`
+    );
+  }
+  // --- fin instrumentation (declaration) -----------------------------------
+
   const projectDir = tempGitProjectDir();
   const proposal = JSON.stringify({
     complexity: "complex",
@@ -283,36 +487,89 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
       { id: "tC", title: "C", assignedAgentId: "a1", dependencies: ["tA", "tB"], files: ["c.txt"], taskType: "create" },
     ],
   });
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "a.txt"), "resultat A", "utf8");
-      return { code: 0, output: "ok" };
+  // CORRECTIF (diagnostic CI #26/#28) : route par l'identite REELLE de
+  // chaque tache (lue dans le prompt), jamais par l'ordre d'appel -- voir
+  // makeTaskRoutedRunOnce en tete de fichier. A/B n'ont aucune dependance
+  // mutuelle : rien ne garantit que A soit dispatchee avant B.
+  const runOnce = makeTaskRoutedRunOnce({
+    initial: async () => ({ code: 0, output: proposal }),
+    handlersByTitle: {
+      A: [
+        async (provider, prompt, tools, continueSession, options) => {
+          mark("exec_A_start (runOnce simule)");
+          fs.writeFileSync(path.join(options.cwd, "a.txt"), "resultat A", "utf8");
+          mark("exec_A_end (runOnce simule)");
+          return { code: 0, output: "ok" };
+        },
+      ],
+      B: [
+        async (provider, prompt, tools, continueSession, options) => {
+          mark("exec_B_start (runOnce simule)");
+          fs.writeFileSync(path.join(options.cwd, "b.txt"), "resultat B", "utf8");
+          mark("exec_B_end (runOnce simule)");
+          return { code: 0, output: "ok" };
+        },
+      ],
+      C: [
+        async (provider, prompt, tools, continueSession, options) => {
+          mark("exec_C_start (runOnce simule)");
+          const seesA = fs.existsSync(path.join(options.cwd, "a.txt"));
+          const seesB = fs.existsSync(path.join(options.cwd, "b.txt"));
+          assert.ok(seesA && seesB, "C doit voir A ET B des sa creation");
+          fs.writeFileSync(path.join(options.cwd, "c.txt"), "resultat C", "utf8");
+          mark("exec_C_end (runOnce simule)");
+          return { code: 0, output: "ok" };
+        },
+      ],
     },
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "b.txt"), "resultat B", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async (provider, prompt, tools, continueSession, options) => {
-      const seesA = fs.existsSync(path.join(options.cwd, "a.txt"));
-      const seesB = fs.existsSync(path.join(options.cwd, "b.txt"));
-      assert.ok(seesA && seesB, "C doit voir A ET B des sa creation");
-      fs.writeFileSync(path.join(options.cwd, "c.txt"), "resultat C", "utf8");
-      return { code: 0, output: "ok" };
-    },
-  ]);
-  const service = createTeamService(baseDeps({ projectDir, runOnce }));
+  });
+  const service = createTeamService(baseDeps({ projectDir, runOnce, broadcast: onBroadcast }));
+  mark("scenario_start (avant analyze)");
   const p = await service.analyze({ goal: "objectif" });
+  mark("analyze_done (avant start)");
   service.start({ proposalId: p.proposalId });
 
-  // A termine et s'integre en premier (ordre du plan) : C doit rester
-  // bloquee tant que B (la seconde dependance) n'est pas ELLE AUSSI integree.
-  await waitUntil(() => findTaskByTitle(service.getState(), "A").integrationStatus === "integrated");
+  // CORRECTIF (diagnostic run CI #24) : C ne devient "ready" que lorsque
+  // SES DEUX dependances ont `status === "completed"` (voir
+  // taskManager.dependenciesSatisfied, qui ne regarde jamais
+  // integrationStatus) — l'integration de A (operation Git reelle) et
+  // l'execution de B (dispatchee dès que l'agent se libere apres A) sont
+  // DEUX processus asynchrones concurrents, sans ordre garanti entre eux.
+  // Attendre UNIQUEMENT integrationStatus==="integrated" de A (comme avant
+  // ce correctif) pouvait observer C encore "pending" si B n'avait pas
+  // fini — jamais une regression de teamService.js, seulement un signal
+  // d'attente sans rapport causal direct.
+  //
+  // Second correctif empirique (le premier essai de ce correctif,
+  // attendre explicitement "A integree ET B completed" puis RELIRE l'etat
+  // separement, s'est revele LUI AUSSI intermittent : B peut s'integrer
+  // ET C peut etre debloquee entre la resolution de cette attente et la
+  // lecture suivante — "blocked" est par nature un etat qui peut etre
+  // BREF, voir taskManager.js:236-244, "blocked" n'est jamais reconsidere
+  // automatiquement MAIS unblockIntegrationDependents peut le faire sortir
+  // de cet etat des que la derniere dependance s'integre). On observe donc
+  // DIRECTEMENT la transition de C elle-meme comme condition d'attente —
+  // jamais un signal indirect — ce qui elimine toute fenetre de lecture
+  // intercalee ou la course pourrait se glisser.
+  const becameBlocked = await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "blocked");
+  if (!becameBlocked) {
+    throw new Error(timeoutDiagnostic('C n\'a jamais atteint "blocked" dans le delai attendu.'));
+  }
   let state = service.getState();
   const cTask = state.tasks.find((t) => t.title === "C");
-  assert.equal(cTask.status, "blocked", "C doit encore attendre B, meme si A est deja integree");
+  assert.equal(cTask.status, "blocked", "C doit encore attendre l'integration de B, meme si A est deja integree et B deja terminee");
+  assert.equal(
+    cTask.result && cTask.result.blockedReason,
+    "dependency_awaiting_integration",
+    "C doit etre bloquee PRECISEMENT pour l'integration manquante d'une dependance, jamais une autre raison"
+  );
+  assert.equal(findTaskByTitle(state, "B").status, "completed", "C ne peut etre consideree par le planificateur que si B a REELLEMENT termine");
+  assert.notEqual(findTaskByTitle(state, "B").integrationStatus, "integrated", "au moment precis ou C est bloquee, B ne doit pas encore etre integree — sinon ce n'est plus la cause reelle du blocage observe");
 
-  await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "completed");
+  const becameCompleted = await waitUntil(() => findTaskByTitle(service.getState(), "C").status === "completed");
+  if (!becameCompleted) {
+    throw new Error(timeoutDiagnostic('C n\'a jamais atteint "completed" apres son blocage.'));
+  }
   state = service.getState();
   const a = findTaskByTitle(state, "A");
   const b = findTaskByTitle(state, "B");
@@ -321,6 +578,203 @@ test("C depend de A et B (toutes deux mutatives isolees) : C reste bloquee tant 
   assert.equal(b.integrationStatus, "integrated");
   assert.equal(c.status, "completed");
   assert.equal(runOnce.calls.length, 4);
+
+  // Chemin normal (succes) : jamais d'echec ici -- visibilite uniquement,
+  // pour comparer les durees reelles d'un scenario sain a un diagnostic de
+  // timeout eventuel. Aucun chemin, aucun secret.
+  console.log(`[diagnostic chronometre A/B/C -- succes]\n${formatTimeline()}`);
+});
+
+// --- 3bis (diagnostic run CI #24, point 5) : B encore "working" au moment
+// ou A devient "integrated" -> C doit rester "pending" (jamais consideree
+// par le planificateur), jamais un demarrage premature -------------------
+// Force DETERMINISTIQUEMENT ce scenario via un verrou explicite
+// (deferred(), deja utilise ailleurs dans ce fichier) que B attend avant de
+// terminer — jamais un sleep fixe : B reste "working" exactement aussi
+// longtemps que necessaire pour que l'integration REELLE de A (vraie
+// operation Git) ait le temps de se terminer, puis le test libere B
+// lui-meme au moment de son choix.
+test("C depend de A et B : si A est integree alors que B est encore working, C reste pending (jamais un demarrage premature)", async () => {
+  // --- Instrumentation TEMPORAIRE (diagnostic chronometre CI #28) ---------
+  // Meme mecanisme que le scenario A/B/C precedent (performance.now() +
+  // broadcast injecte, deja utilise/committe pour ce fichier) : jamais de
+  // chemin ni de secret journalise -- uniquement titre de tache + champs
+  // d'etat + decalage de temps relatif.
+  const t0 = performance.now();
+  const timeline = [];
+  function mark(label) {
+    timeline.push({ t: Math.round(performance.now() - t0), label });
+  }
+  function formatTimeline() {
+    return timeline.map((e) => `  [+${e.t}ms] ${e.label}`).join("\n");
+  }
+  const lastSeenSignature = new Map(); // titre -> signature deja journalisee (dedoublonnage)
+  function onBroadcast(msg) {
+    if (!msg || msg.type !== "task-update" || !msg.task) return;
+    const { title, status, worktreeStatus, integrationStatus, result } = msg.task;
+    if (title !== "A2" && title !== "B2" && title !== "C2") return;
+    const sig = `${status}|${worktreeStatus}|${integrationStatus}`;
+    if (lastSeenSignature.get(title) === sig) return;
+    lastSeenSignature.set(title, sig);
+    const blockedReason = result && result.blockedReason ? ` blockedReason=${result.blockedReason}` : "";
+    mark(`${title}: status=${status} worktreeStatus=${worktreeStatus} integrationStatus=${integrationStatus}${blockedReason}`);
+  }
+  function snapshotLine(state, title) {
+    const t = findTaskByTitle(state, title);
+    if (!t) return `${title}: introuvable`;
+    const blockedReason = t.result && t.result.blockedReason ? t.result.blockedReason : "aucun";
+    return `${title}: status=${t.status} worktreeStatus=${t.worktreeStatus} integrationStatus=${t.integrationStatus} blockedReason=${blockedReason}`;
+  }
+  function timeoutDiagnostic(label) {
+    const finalState = service.getState();
+    const last = timeline[timeline.length - 1];
+    return (
+      `DIAGNOSTIC TIMEOUT (30000ms, inchange) -- ${label}\n` +
+      `Etats exacts au moment du timeout :\n` +
+      `  ${snapshotLine(finalState, "A2")}\n` +
+      `  ${snapshotLine(finalState, "B2")}\n` +
+      `  ${snapshotLine(finalState, "C2")}\n` +
+      `Derniere transition observee : ${last ? `[+${last.t}ms] ${last.label}` : "aucune (timeline vide)"}\n` +
+      `Chronologie complete (durees relatives depuis le debut du scenario) :\n${formatTimeline()}`
+    );
+  }
+  // --- fin instrumentation (declaration) -----------------------------------
+
+  const projectDir = tempGitProjectDir();
+  // Identifiants/titres/fichiers DELIBEREMENT distincts du scenario
+  // precedent (tA/tB/tC, A/B/C, a.txt/b.txt/c.txt) : une interference
+  // intermittente a ete observee empiriquement (echec non reproductible en
+  // isolation, uniquement quand ce test suit immediatement l'autre
+  // scenario reutilisant les memes identifiants) — jamais diagnostiquee
+  // plus avant dans teamService.js, hors perimetre de ce correctif (fichier
+  // de production non modifiable ici). Utiliser des identifiants distincts
+  // elimine ce facteur de risque sans avoir a modifier teamService.js.
+  const proposal = JSON.stringify({
+    complexity: "complex",
+    agents: [{ id: "a1", role: "backend", provider: "codex" }],
+    tasks: [
+      { id: "tA2", title: "A2", assignedAgentId: "a1", dependencies: [], files: ["a2.txt"], taskType: "create" },
+      { id: "tB2", title: "B2", assignedAgentId: "a1", dependencies: [], files: ["b2.txt"], taskType: "create" },
+      { id: "tC2", title: "C2", assignedAgentId: "a1", dependencies: ["tA2", "tB2"], files: ["c2.txt"], taskType: "create" },
+    ],
+  });
+  const gate = deferred();
+  // CORRECTIF (diagnostic CI #26/#28/#29) : route par l'identite REELLE de
+  // chaque tache (lue dans le prompt, voir makeTaskRoutedRunOnce), JAMAIS
+  // par l'ordre d'appel -- ET, en plus, ne suppose plus laquelle de A2/B2
+  // sera reellement dispatchee en premier (voir makeFirstDispatchedFast
+  // SecondGated ci-dessus) : auparavant, si B2 gagnait la course de
+  // dispatch, elle occupait indefiniment le seul agent disponible
+  // (concurrence 1) en attendant notre verrou, empechant A2 de meme
+  // demarrer -- attente circulaire, reproduite dans 4/20 executions. Ici,
+  // la PREMIERE des deux a etre reellement dispatchee (quelle qu'elle
+  // soit) recoit toujours le comportement instantane et libere l'agent ;
+  // la SECONDE (qui ne peut etre dispatchee qu'APRES, par construction du
+  // seul agent) recoit le verrou -- plus aucune attente circulaire
+  // possible, sans imposer le moindre ordre au planificateur reel.
+  const pair = makeFirstDispatchedFastSecondGated(["A2", "B2"], {
+    gate,
+    onFast: async (title, options) => {
+      mark(`${title}_start (PREMIERE tache reellement dispatchee -- instantane)`);
+      fs.writeFileSync(path.join(options.cwd, `${title.toLowerCase()}.txt`), `resultat ${title}`, "utf8");
+      mark(`${title}_end`);
+    },
+    onBeforeGate: async (title) => {
+      mark(`${title}_start (SECONDE tache reellement dispatchee -- attend le verrou)`);
+    },
+    onGated: async (title, options) => {
+      mark(`${title}_gate_released`);
+      fs.writeFileSync(path.join(options.cwd, `${title.toLowerCase()}.txt`), `resultat ${title}`, "utf8");
+      mark(`${title}_end`);
+    },
+  });
+  const runOnce = makeTaskRoutedRunOnce({
+    initial: async () => ({ code: 0, output: proposal }),
+    handlersByTitle: {
+      ...pair.handlersByTitle,
+      C2: [
+        async (provider, prompt, tools, continueSession, options) => {
+          mark("exec_C2_start (runOnce simule)");
+          const seesA = fs.existsSync(path.join(options.cwd, "a2.txt"));
+          const seesB = fs.existsSync(path.join(options.cwd, "b2.txt"));
+          assert.ok(seesA && seesB, "C2 doit voir A2 ET B2 des sa creation");
+          fs.writeFileSync(path.join(options.cwd, "c2.txt"), "resultat C2", "utf8");
+          mark("exec_C2_end (runOnce simule)");
+          return { code: 0, output: "ok" };
+        },
+      ],
+    },
+  });
+  const service = createTeamService(baseDeps({ projectDir, runOnce, broadcast: onBroadcast }));
+  mark("scenario_start (avant analyze)");
+  const p = await service.analyze({ goal: "objectif" });
+  mark("analyze_done (avant start)");
+  service.start({ proposalId: p.proposalId });
+
+  // Synchronisation explicite (jamais une attente temporelle aveugle) :
+  // observe laquelle des deux taches a REELLEMENT ete dispatchee en
+  // premier -- firstTitle est affecte de facon synchrone, a l'interieur
+  // meme du handler, des le premier appel reel. Ne peut jamais rester
+  // bloque indefiniment : le planificateur dispatche TOUJOURS l'une des
+  // deux rapidement (aucune des deux ne depend de l'autre).
+  const firstPicked = await waitUntil(() => pair.getFirstTitle() !== null);
+  if (!firstPicked) {
+    throw new Error(timeoutDiagnostic("Aucune des deux taches A2/B2 n'a jamais ete dispatchee."));
+  }
+  const firstTitle = pair.getFirstTitle();
+  const secondTitle = pair.getSecondTitle();
+  mark(`ordre reel observe : ${firstTitle} puis ${secondTitle}`);
+
+  // CORRECTIF (diagnostic CI #28) : les deux waitUntil ci-dessous exploitent
+  // desormais explicitement leur valeur de retour -- waitUntil (voir sa
+  // definition plus haut dans ce fichier) ne jette JAMAIS sur timeout, il
+  // renvoie silencieusement false apres 30000ms (timeout INCHANGE) ; sans
+  // cette verification, l'execution continuait silencieusement vers une
+  // assertion plus bas, produisant un message d'echec trompeur qui ne
+  // revelait jamais le vrai timeout. Le bloc try/finally garantit que le
+  // verrou est TOUJOURS libere (et donc la tache en attente jamais laissee
+  // bloquee pour de bon) meme si une attente echoue ici -- resolve() est
+  // idempotent, et le finally ne masque jamais l'erreur initiale levee
+  // dans le try.
+  try {
+    const firstIntegrated = await waitUntil(() => findTaskByTitle(service.getState(), firstTitle).integrationStatus === "integrated");
+    if (!firstIntegrated) {
+      throw new Error(timeoutDiagnostic(`${firstTitle} (premiere dispatchee) n'a jamais atteint integrationStatus "integrated" dans le delai attendu.`));
+    }
+    // Precondition du scenario, verifiee reellement (jamais supposee) : la
+    // tache dispatchee en SECOND doit encore etre en cours a cet instant
+    // precis, puisqu'elle attend notre verrou — si ce n'etait pas le cas,
+    // ce test ne verifierait rien. Ni A2 ni B2 n'est privilegiee : c'est
+    // l'ordre REEL, observe, qui determine laquelle des deux on attend ici.
+    assert.equal(
+      findTaskByTitle(service.getState(), secondTitle).status,
+      "working",
+      `precondition : ${secondTitle} (seconde dispatchee) doit encore etre en cours ici (bloquee sur le verrou), sinon ce test ne verifie plus le bon scenario`
+    );
+    const cTask = findTaskByTitle(service.getState(), "C2");
+    assert.equal(
+      cTask.status,
+      "pending",
+      `C2 ne doit pas encore etre consideree par le planificateur tant que ${secondTitle} n'a pas atteint completed — jamais un demarrage premature`
+    );
+
+    gate.resolve();
+    const cCompleted = await waitUntil(() => findTaskByTitle(service.getState(), "C2").status === "completed");
+    if (!cCompleted) {
+      throw new Error(timeoutDiagnostic('C2 n\'a jamais atteint "completed" apres son blocage.'));
+    }
+    const state = service.getState();
+    assert.equal(findTaskByTitle(state, "A2").integrationStatus, "integrated");
+    assert.equal(findTaskByTitle(state, "B2").integrationStatus, "integrated");
+    assert.equal(findTaskByTitle(state, "C2").status, "completed");
+    assert.equal(runOnce.calls.length, 4);
+
+    // Chemin normal (succes) : jamais d'echec ici -- visibilite uniquement.
+    // Aucun chemin, aucun secret.
+    console.log(`[diagnostic chronometre A2/B2/C2 -- succes, ordre reel : ${firstTitle} puis ${secondTitle}]\n${formatTimeline()}`);
+  } finally {
+    gate.resolve();
+  }
 });
 
 // --- 4 : deux taches independantes -> integrations serialisees ---------------
@@ -440,7 +894,10 @@ test("SEC-P0.7C : une exception brute echappee d'executeTask fait echouer la tac
   // La convergence est synchrone une fois l'exception recue (voir le
   // correctif) : budget deliberement court, pour que ce test echoue vite
   // si la regression (blocage en "executing") reapparait un jour.
-  await waitUntil(() => service.getState().run.status !== "executing", { timeoutMs: 5000 });
+  // Budget 30 s : la convergence attend aussi la creation de worktree et
+  // l'integration Git REELLE de Frontend (~7 s mesures sous Windows), pas
+  // seulement le chemin d'exception. Un vrai blocage reste detecte.
+  await waitUntil(() => service.getState().run.status !== "executing", { timeoutMs: 30000 });
 
   const state = service.getState();
   assert.equal(state.run.status, "failed", "le run doit converger vers failed (une tache a reellement echoue), jamais rester bloque executing");
@@ -912,39 +1369,52 @@ test("remediation ambigue : issue couvrant des fichiers de DEUX worktrees distin
       { id: "t3", title: "QA", assignedAgentId: "a3", dependencies: ["t1"], files: [], taskType: "verify" },
     ],
   });
-  const runOnce = makeQueuedRunOnce([
-    async () => ({ code: 0, output: proposal }),
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async (provider, prompt, tools, continueSession, options) => {
-      fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
-      return { code: 0, output: "ok" };
-    },
-    async () =>
-      ({
-        code: 0,
-        output: JSON.stringify({
-          taskResult: {
-            verdict: "failed",
-            summary: "incoherence entre backend et frontend",
-            checks: [],
-            issues: [
-              {
-                id: "issue-1",
-                severity: "high",
-                category: "bug",
-                description: "backend et frontend incoherents",
-                files: ["backend.txt", "frontend.txt"],
-              },
-            ],
-          },
+  // Backend (codex, t1) et Frontend (claude, t2) n'ont AUCUNE dependance
+  // entre eux : ils demarrent et appellent runOnce EN CONCURRENCE REELLE,
+  // sans ordre garanti. makeQueuedRunOnce (un seul index global, consomme
+  // dans l'ORDRE D'ARRIVEE REEL des appels plutot que dans l'ordre du plan)
+  // est donc incorrect ici — exactement le defaut deja identifie et corrige
+  // pour SEC-P0.7C plus haut dans ce fichier (voir makeProviderRoutedRunOnce :
+  // "intermittent ~50% du temps sur un test par ailleurs correct"). Router
+  // par provider (Backend+QA=codex, Frontend=claude) retrouve un ordre
+  // deterministe sans dependre du timing reel des deux worktrees.
+  const runOnce = makeProviderRoutedRunOnce({
+    claude: [
+      async () => ({ code: 0, output: proposal }),
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "frontend.txt"), "x", "utf8");
+        return { code: 0, output: "ok" };
+      },
+    ],
+    codex: [
+      async (provider, prompt, tools, continueSession, options) => {
+        fs.writeFileSync(path.join(options.cwd, "backend.txt"), "x", "utf8");
+        return { code: 0, output: "ok" };
+      },
+      async () =>
+        ({
+          code: 0,
+          output: JSON.stringify({
+            taskResult: {
+              verdict: "failed",
+              summary: "incoherence entre backend et frontend",
+              checks: [],
+              issues: [
+                {
+                  id: "issue-1",
+                  severity: "high",
+                  category: "bug",
+                  description: "backend et frontend incoherents",
+                  files: ["backend.txt", "frontend.txt"],
+                },
+              ],
+            },
+          }),
         }),
-      }),
-    // AUCUN 5e handler : si une tache de correction etait (a tort) creee et
-    // dispatchee, cet appel echouerait explicitement.
-  ]);
+      // AUCUN 3e handler codex : si une tache de correction etait (a tort)
+      // creee et dispatchee, cet appel echouerait explicitement.
+    ],
+  });
   const service = createTeamService(baseDeps({ projectDir, runOnce }));
   const p = await service.analyze({ goal: "objectif" });
   service.start({ proposalId: p.proposalId });
@@ -1358,6 +1828,9 @@ test("P1.5D sous-etape 2 (negatif) : branche principale changee entre le commit 
   const final = findTaskByTitle(service.getState(), "Dev");
   assert.equal(final.integrationStatus, "failed");
   assert.equal(final.integrationError && final.integrationError.code, "UNEXPECTED_BRANCH");
+  assert.ok(final.integrationError.expectedBranch, "branche attendue exposee pour le diagnostic");
+  assert.notEqual(final.integrationError.actualBranch, final.integrationError.expectedBranch);
+  assert.match(final.integrationError.message, /au lieu de/, "message lisible, pas un code opaque");
   assert.equal(final.integratedCommit, null, "jamais marquee integree");
   assert.equal(cherryPickCalls.length, 0, "cherryPickIntoMain ne doit jamais etre appelee : le refus a lieu avant, dans inspectMainIntegrationState");
 

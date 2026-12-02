@@ -28,6 +28,8 @@ const { createExecutionOwnershipController } = require("../orchestrator/executio
 const IS_WINDOWS = process.platform === "win32";
 const CMD_EXE = "C:\\Windows\\System32\\cmd.exe";
 const skipReason = "SEC-P0.7B-FIX1 cible le mecanisme Windows Job Object (via processTree.js) ; suite sautee ailleurs.";
+const STARTUP_TIMEOUT_MS = 15000;
+const CLEANUP_TIMEOUT_MS = 30000;
 
 function isAlive(pid) {
   if (typeof pid !== "number" || !Number.isFinite(pid)) return false;
@@ -88,6 +90,95 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout(promise, timeoutMs, label) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label}: delai de ${timeoutMs} ms depasse`)), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+let controllersThisTest = [];
+
+function cleanupDiagnostic(ctrl, provider, ownershipId) {
+  const execution = ctrl.getExecution(provider);
+  const effectiveOwnershipId = ownershipId || (execution && execution.ownershipId) || null;
+  return {
+    provider,
+    execution: execution
+      ? {
+          executionId: execution.executionId,
+          ownershipId: execution.ownershipId,
+          rootPid: execution.rootPid,
+          state: execution.state,
+          spawnPhase: execution.spawnPhase,
+          stopRequested: execution.stopRequested,
+          lastResult: execution.lastResult,
+        }
+      : null,
+    ownership: effectiveOwnershipId ? processTree.getOwnershipState(effectiveOwnershipId) : null,
+    resources: effectiveOwnershipId ? processTree.__getRecordDebugForTests(effectiveOwnershipId) : null,
+  };
+}
+
+async function cleanupControllerProvider(ctrl, provider) {
+  let execution = ctrl.getExecution(provider);
+  if (!execution) return;
+
+  let ownershipId = execution.ownershipId || null;
+  let stopResult = await withTimeout(ctrl.stopExecution(provider), CLEANUP_TIMEOUT_MS, `afterEach ${provider}: stopExecution initial`);
+
+  if (stopResult.outcome === "pending") {
+    const ownershipPublishedOrGone = await waitUntil(() => {
+      const current = ctrl.getExecution(provider);
+      if (current && current.ownershipId) ownershipId = current.ownershipId;
+      return current === null || !!(current && current.ownershipId);
+    }, { timeoutMs: STARTUP_TIMEOUT_MS });
+    assert.equal(
+      ownershipPublishedOrGone,
+      true,
+      `afterEach ${provider}: ownership non publiee apres un Stop pending: ${JSON.stringify(cleanupDiagnostic(ctrl, provider, ownershipId))}`
+    );
+
+    execution = ctrl.getExecution(provider);
+    if (execution && execution.state !== "ownership_lost") {
+      stopResult = await withTimeout(ctrl.stopExecution(provider), CLEANUP_TIMEOUT_MS, `afterEach ${provider}: stopExecution apres publication`);
+    }
+  }
+
+  execution = ctrl.getExecution(provider);
+  if (execution && execution.ownershipId) ownershipId = execution.ownershipId;
+
+  if (execution && execution.state === "ownership_lost") {
+    assert.ok(ownershipId, `afterEach ${provider}: ownership_lost sans ownershipId`);
+    const verified = await processTree.verifyTerminated(ownershipId, { timeoutMs: 5000 });
+    assert.equal(
+      verified.ok,
+      true,
+      `afterEach ${provider}: ownership_lost avec ressources encore actives: ${JSON.stringify({ verified, diagnostic: cleanupDiagnostic(ctrl, provider, ownershipId) })}`
+    );
+    return;
+  }
+
+  const converged = await waitUntil(() => ctrl.getExecution(provider) === null, { timeoutMs: CLEANUP_TIMEOUT_MS });
+  assert.equal(
+    converged,
+    true,
+    `afterEach ${provider}: terminaison non confirmee (${stopResult.outcome}): ${JSON.stringify(cleanupDiagnostic(ctrl, provider, ownershipId))}`
+  );
+
+  if (ownershipId) {
+    const verified = await processTree.verifyTerminated(ownershipId, { timeoutMs: 5000 });
+    assert.equal(
+      verified.ok,
+      true,
+      `afterEach ${provider}: processus encore actif apres convergence: ${JSON.stringify({ verified, diagnostic: cleanupDiagnostic(ctrl, provider, ownershipId) })}`
+    );
+  }
+}
+
 function createController(providers, opts = {}) {
   const busy = {};
   for (const p of providers) busy[p] = false;
@@ -99,13 +190,42 @@ function createController(providers, opts = {}) {
     logDebug: opts.logDebug || (() => {}),
     broadcast: opts.broadcast || ((msg) => events.push(msg)),
   });
+  controllersThisTest.push({ ctrl, providers: [...providers] });
   return { ctrl, busy, events };
 }
 
-async function runningState(ctrl, provider) {
-  await waitUntil(() => ctrl.getExecution(provider) && ctrl.getExecution(provider).state === "running");
+async function runningState(ctrl, provider, { timeoutMs = STARTUP_TIMEOUT_MS } = {}) {
+  const reachedRunning = await waitUntil(
+    () => ctrl.getExecution(provider) && ctrl.getExecution(provider).state === "running",
+    { timeoutMs }
+  );
+  assert.equal(
+    reachedRunning,
+    true,
+    `${provider}: l'execution doit atteindre running dans le delai borne: ${JSON.stringify(cleanupDiagnostic(ctrl, provider, null))}`
+  );
   return ctrl.getExecution(provider);
 }
+
+test.beforeEach(() => {
+  controllersThisTest = [];
+});
+
+test.afterEach(async () => {
+  const cleanupFailures = [];
+  for (const { ctrl, providers } of controllersThisTest) {
+    for (const provider of providers) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await cleanupControllerProvider(ctrl, provider);
+      } catch (err) {
+        cleanupFailures.push(`${provider}: ${err.message}`);
+      }
+    }
+  }
+  controllersThisTest = [];
+  assert.deepEqual(cleanupFailures, [], `afterEach: cleanup incomplet: ${cleanupFailures.join(" | ")}`);
+});
 
 // "start /b" seul rend la main quasi instantanement (cmd.exe root sort en
 // quelques ms) : trop rapide pour etre observe de facon fiable par un
@@ -538,6 +658,60 @@ test(
     const reconciled = await waitUntil(() => ctrl.getExecution("claude") === null, { timeoutMs: 3000 });
     assert.equal(reconciled, true);
     assert.equal(busy.claude, false);
+  }
+);
+
+test(
+  "16b. publication de spawn retardee : Stop pending converge sur le vrai Job Object sans fuite",
+  { skip: IS_WINDOWS ? false : skipReason },
+  async () => {
+    const originalSpawnTracked = processTree.spawnTracked;
+    let releasePublication;
+    let publicationReleased = false;
+    const publicationGate = new Promise((resolve) => {
+      releasePublication = () => {
+        if (publicationReleased) return;
+        publicationReleased = true;
+        resolve();
+      };
+    });
+    let realSpawned = null;
+
+    processTree.spawnTracked = async (...args) => {
+      realSpawned = await originalSpawnTracked(...args);
+      await publicationGate;
+      return realSpawned;
+    };
+
+    const { ctrl, busy } = createController(["claude"]);
+    let p;
+    try {
+      p = ctrl.startExecution("claude", CMD_EXE, ["/c", "ping -t 127.0.0.1 >NUL"]);
+      const realJobStarted = await waitUntil(() => realSpawned !== null, { timeoutMs: STARTUP_TIMEOUT_MS });
+      assert.equal(realJobStarted, true, "le vrai processus doit etre lance dans un Job Object avant de retarder sa publication");
+      assert.equal(isAlive(realSpawned.rootPid), true, "la fixture reelle doit etre vivante avant le Stop pending");
+      assert.equal(ctrl.getExecution("claude").state, "starting");
+      assert.equal(ctrl.getExecution("claude").ownershipId, null);
+
+      const pending = await ctrl.stopExecution("claude");
+      assert.equal(pending.outcome, "pending", JSON.stringify(pending));
+      assert.equal(busy.claude, true, "pending ne doit jamais liberer le provider avant confirmation");
+
+      releasePublication();
+      const final = await withTimeout(p, CLEANUP_TIMEOUT_MS, "16b: resolution de startExecution apres Stop pending");
+      assert.equal(final.stoppedByUser, true);
+
+      const converged = await waitUntil(() => ctrl.getExecution("claude") === null, { timeoutMs: CLEANUP_TIMEOUT_MS });
+      assert.equal(converged, true, "le Stop pending doit converger apres publication de l'ownership exacte");
+      assert.equal(busy.claude, false);
+
+      const verified = await processTree.verifyTerminated(realSpawned.ownershipId, { timeoutMs: 5000 });
+      assert.equal(verified.ok, true, `le vrai Job Object doit etre vide: ${JSON.stringify(verified)}`);
+      assert.equal(isAlive(realSpawned.rootPid), false, "la racine reelle doit etre terminee");
+    } finally {
+      releasePublication();
+      processTree.spawnTracked = originalSpawnTracked;
+    }
   }
 );
 

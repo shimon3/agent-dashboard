@@ -1,0 +1,26 @@
+{
+  "_fixtureKind": "configuration-diagnostic",
+  "_fixtureNote": "Extrait anonymise de `codex doctor --json` (check sandbox.helpers), laboratoire isole SEC-P1E, Codex 0.162.1. Diagnostic de CONFIGURATION uniquement : ne prouve PAS le sandbox reellement applique a une execution (doctor a rapporte `OnRequest` alors que `codex exec` appliquait `never`). La preuve par execution est l'en-tete stderr de `codex exec` (voir codex-0.162.1-exec-human-downgraded.stderr.txt).",
+  "codexVersion": "0.162.1",
+  "sandbox.helpers": {
+    "id": "sandbox.helpers",
+    "category": "sandbox",
+    "status": "ok",
+    "summary": "sandbox configuration is readable",
+    "details": {
+      "approval policy": "OnRequest",
+      "codex-linux-sandbox helper": "none",
+      "denied-read glob rules": "0",
+      "denied-read restrictions": "false",
+      "denied-read rules": "0",
+      "execve wrapper helper": "none",
+      "filesystem sandbox": "restricted",
+      "glob scan max depth": "unbounded",
+      "managed filesystem source": "none",
+      "network sandbox": "restricted",
+      "sandbox backend": "disabled"
+    },
+    "remediation": null,
+    "durationMs": 0
+  }
+}
