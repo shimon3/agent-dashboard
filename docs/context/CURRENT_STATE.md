@@ -10,7 +10,7 @@ Validation au 2026-12-02 :
 
 - `npm run test:ordinary` : **1 374 tests, 1 373 réussis, 0 échec, 1 ignoré** (2e run). Le 1er run avait 2 échecs non reproduits : `teamServiceEventAttribution` (7/7 seul puis vert au run suivant) et `vmExecutionRoutes` (`listen EACCES`, port réservé Windows).
 - Fichiers real-process lancés seuls : `teamServiceWorktree.test.js` **23/23**, `teamServiceIntegration.test.js` **40/40**, `processTree.test.js` **35/37** (1 échec = ISSUE-012, environnemental, présent aussi sur `81e87d3` ; 1 skip plateforme).
-- `npm run test:real-process` complet : **non terminé** — arrêté par manque de mémoire de la machine (1,9 Go libres sur 15,6 Go), pas par un échec. À relancer sur une machine moins chargée.
+- `npm run test:real-process` complet (relancé avec 5,3 Go de RAM libre) : **266 tests, 263 réussis, 1 échec, 2 ignorés**. Le seul échec est SEC-P1F R3 (ISSUE-012, environnemental). Un 1er essai avait été arrêté par manque de mémoire (1,9 Go libres).
 - UI vérifiée dans Chrome (profil isolé) : historique classique, aucune erreur console.
 
 ## 2026-11-17 checkpoint — SEC-P1E and SEC-P1F
