@@ -1,6 +1,17 @@
 # Current Project State
 
-> Last updated: 2026-11-17, from branch `sec-p1e-codex-sandbox-audit`, by direct inspection of the repository and a complete `npm test` run. Older checkpoints below remain historical context and must not be read as the current branch state.
+> Last updated: 2026-12-02, from branch `sec-p1e-codex-sandbox-audit`. Older checkpoints below remain historical context and must not be read as the current branch state.
+
+## 2026-12-02 checkpoint — session fonctionnalités (branche `sec-p1e-codex-sandbox-audit`)
+
+Livré (voir [`ROADMAP.md`](./ROADMAP.md), section "DONE — session du 2026-12-02") : P1.5D sous-étape 4 (agent fantôme), nettoyage automatique et manuel des worktrees intégrés, diagnostic `UNEXPECTED_BRANCH`, badge d'intégration Git sur le Task Board, historique persistant de l'orchestration classique (`orchestrator/classicHistory.js`), test de parité ISSUE-003. Plan du jour : [`docs/plans/2026-12-02-plan-du-jour.md`](../plans/2026-12-02-plan-du-jour.md).
+
+Validation au 2026-12-02 :
+
+- `npm run test:ordinary` : **1 374 tests, 1 373 réussis, 0 échec, 1 ignoré** (2e run). Le 1er run avait 2 échecs non reproduits : `teamServiceEventAttribution` (7/7 seul puis vert au run suivant) et `vmExecutionRoutes` (`listen EACCES`, port réservé Windows).
+- Fichiers real-process lancés seuls : `teamServiceWorktree.test.js` **23/23**, `teamServiceIntegration.test.js` **40/40**, `processTree.test.js` **35/37** (1 échec = ISSUE-012, environnemental, présent aussi sur `81e87d3` ; 1 skip plateforme).
+- `npm run test:real-process` complet : **non terminé** — arrêté par manque de mémoire de la machine (1,9 Go libres sur 15,6 Go), pas par un échec. À relancer sur une machine moins chargée.
+- UI vérifiée dans Chrome (profil isolé) : historique classique, aucune erreur console.
 
 ## 2026-11-17 checkpoint — SEC-P1E and SEC-P1F
 
