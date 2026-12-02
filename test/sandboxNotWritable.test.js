@@ -79,7 +79,10 @@ function runCasesInChildProcess() {
     const home = tempHomeDir();
     const child = spawn(process.execPath, ["-e", script], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, HOME: home, USERPROFILE: home },
+      // PORT=0 : port libre choisi par l'OS. Ce test n'appelle qu'une fonction
+      // pure ; sans cela, server.js prenait 4173 et echouait (EADDRINUSE)
+      // des que l'application Agent Dashboard etait ouverte sur la machine.
+      env: { ...process.env, HOME: home, USERPROFILE: home, PORT: "0" },
     });
     let out = "";
     let err = "";

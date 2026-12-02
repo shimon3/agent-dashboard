@@ -3421,6 +3421,29 @@ function createTeamService(deps) {
     );
   }
 
+  // Integration GitHub, brique 2 : trace PERSISTEE de la PR ouverte pour un
+  // run "done" du projet courant (voir orchestrator/githubPublish.js). Rend
+  // la publication idempotente (l'apercu suivant renvoie cette PR au lieu
+  // d'en proposer une seconde). Seuls des champs valides sont conserves.
+  function recordGithubPublication(runId, { url, branch, head } = {}) {
+    const run = findRun(runId);
+    if (!run || run.projectId !== currentProjectId() || run.status !== "done") {
+      throw apiError("RUN_NOT_FOUND", "Ce run n'existe pas (ou plus) pour ce projet.");
+    }
+    if (typeof url !== "string" || !/^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/\d+$/.test(url)) {
+      throw apiError("INVALID_PUBLICATION", "URL de Pull Request invalide.");
+    }
+    run.githubPublication = {
+      url,
+      branch: typeof branch === "string" ? branch.slice(0, 200) : null,
+      head: typeof head === "string" && /^[0-9a-f]{40}$/.test(head) ? head : null,
+      at: new Date().toISOString(),
+    };
+    decisions.logEvent(run.id, "github_pr_opened", { url, branch: run.githubPublication.branch });
+    persistNow();
+    return run.githubPublication;
+  }
+
   function getRunDetail(runId) {
     const run = findRun(runId);
     // Un run "planning"/"executing" est traite EXACTEMENT comme un run
@@ -4558,6 +4581,7 @@ function createTeamService(deps) {
     getHistory,
     getRunDetail,
     cleanupRunWorktrees,
+    recordGithubPublication,
     getConfig,
     stopRun,
     resumeRun,
