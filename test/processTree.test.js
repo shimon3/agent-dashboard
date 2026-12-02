@@ -1089,8 +1089,15 @@ test(
   async () => {
     const fixture = launchMarkerFixture("sec-p1f-r3-");
     try {
+      // ISSUE-012 : launchConfirmMs EXPLICITE. Le harnais doit atteindre sa
+      // porte d'annulation (demarrage PowerShell + compilation C# + 2500 ms
+      // injectes) avant deadline + launchConfirmMs. Avec la valeur par defaut
+      // (5000 ms), ce test dependait de la vitesse de la machine : demarrage
+      // du harnais mesure a ~4 s le 2026-12-02 (antivirus actif) -> 6,5 s >
+      // 5,4 s -> launch_unresolved (fail-closed, mais pas ce que R3 verifie).
+      // R4 couvre deja le cas "bornes epuisees" avec une fenetre courte.
       const { code, result } = await runLateLaunchChild(
-        { spawnTimeoutMs: 100, lateSpawnDeadlineMs: 300, __testHooks: { delayBeforeSpawnMs: 2500 } },
+        { spawnTimeoutMs: 100, lateSpawnDeadlineMs: 300, launchConfirmMs: 20000, __testHooks: { delayBeforeSpawnMs: 2500 } },
         fixture.marker,
         40000
       );

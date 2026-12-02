@@ -343,14 +343,14 @@ Deux tentatives de capture ETW (`Microsoft-Windows-Kernel-File`, PowerShell éle
 
 ## ISSUE-012 — `test/processTree.test.js` « SEC-P1F R3 » échoue systématiquement sur cette machine (2026-12-02)
 
-**Status:** OPEN — environnemental, pas une régression du code.
+**Status:** CLOSED (2026-12-02) — cause mesurée : le harnais PowerShell met ~4 s à démarrer sur cette machine (3 mesures : 4,3 / 4,0 / 4,1 s, antivirus actif), donc 4 s + 2,5 s injectées = 6,5 s > borne implicite de 5,4 s (`launchConfirmMs` par défaut 5000). Correctif test uniquement : R3 passe `launchConfirmMs: 20000` explicitement (R4 couvre déjà le cas bornes épuisées). Aucun code produit modifié. `processTree.test.js` : 36/37, 0 échec, 1 skip plateforme ; SEC-P1F R1-R8 : 3/3 runs verts.
 **Severity:** Low (comportement observé = fail-closed, jamais un faux succès)
 
 **Observation :** le test attend qu'un lancement tardif annulé (`lateSpawnDeadlineMs: 300`, hook `delayBeforeSpawnMs: 2500`) soit **prouvé** non démarré (`state: "stopped"`, `spawnPhase: "not_started"`). Sur la machine de développement, le 2026-12-02, l'état final est `launch_unresolved` (harnais vivant, `rootPid: null`) : la preuve d'annulation n'arrive pas dans le délai, l'ownership reste donc retenue (fail-closed). 3 échecs sur 3 en isolé (`--test-name-pattern="SEC-P1F R3"`).
 
 **Pas une régression :** échoue à l'identique sur `81e87d3` (le commit qui l'a introduit et validé vert le 2026-11-17, worktree détaché dédié). Aucun commit depuis ne touche `processTree.js`/`windowsJobLauncher.cs`. Le reste de `processTree.test.js` passe (35/37, 1 skip plateforme).
 
-**Hypothèse (non prouvée) :** délai de démarrage/réponse du harnais PowerShell plus long aujourd'hui (état machine, mise à jour Windows/Defender) que la marge du test (300 ms).
+**Hypothèse (confirmée, voir Status) :** délai de démarrage/réponse du harnais PowerShell plus long aujourd'hui (état machine, mise à jour Windows/Defender) que la marge du test (300 ms).
 
 **Direction proposée :** mesurer le temps d'aller-retour réel de la commande d'annulation du harnais avant de toucher au code ; si la marge du test est seule en cause, l'élargir (le comportement produit reste fail-closed dans tous les cas).
 

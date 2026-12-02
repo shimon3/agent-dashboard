@@ -514,12 +514,20 @@ test(
     // (celle declenchee automatiquement par la sortie de la racine) pour
     // garantir une fenetre de reconciliation observable de facon
     // deterministe (meme technique que la revue independante SEC-P0.7B-FIX1).
+    // Verrou explicite (pas un delai fixe) : la premiere tentative reste
+    // suspendue jusqu'a ce que Stop All ait REELLEMENT ete appele. Un
+    // sleep(400) laissait l'arret automatique conclure avant Stop All sur un
+    // runner CI lent (terminated: [] au lieu de ["claude"]).
     const original = processTree.stopTracked;
     let intercepted = false;
+    let releaseGate;
+    const gate = new Promise((resolve) => {
+      releaseGate = resolve;
+    });
     processTree.stopTracked = async (id, opts) => {
       if (!intercepted && id === ownershipId) {
         intercepted = true;
-        await sleep(400);
+        await gate;
       }
       return original(id, opts);
     };
@@ -528,8 +536,11 @@ test(
     try {
       await waitFor(() => !isAlive(rootPid), 3000);
       assert.notEqual(ctrl.getExecution("claude"), null, "l'ownership doit rester adressable pendant la reconciliation");
-      result = await service.stopAll({ requestId: "D" });
+      const stopAllPromise = service.stopAll({ requestId: "D" });
+      releaseGate();
+      result = await stopAllPromise;
     } finally {
+      releaseGate();
       processTree.stopTracked = original;
     }
 
